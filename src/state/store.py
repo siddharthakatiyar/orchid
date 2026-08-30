@@ -778,6 +778,75 @@ class StateStore:
         finally:
             conn.close()
 
+    def attach_execution_configuration_snapshot(
+        self,
+        execution_id: str,
+        *,
+        snapshot: Mapping[str, Any],
+        artifact_id: str,
+        artifact_sha256: str,
+        snapshot_hash: str,
+    ) -> dict[str, Any]:
+        """Idempotently attach a verified snapshot while preserving unrelated metadata keys.
+
+        Snapshot verification remains in ``config.snapshot`` so the state layer does not acquire
+        configuration or resolver dependencies.  This method only enforces immutable attachment
+        and existing artifact linkage; it does not alter lifecycle state or create a result.
+        """
+
+        self._require_non_empty("execution_id", execution_id)
+        self._require_non_empty("artifact_id", artifact_id)
+        if not isinstance(snapshot, Mapping):
+            raise ValidationError("configuration snapshot must be a mapping")
+        if not _SHA256_RE.fullmatch(artifact_sha256):
+            raise ValidationError("snapshot artifact sha256 must be lowercase hexadecimal")
+        if not _SHA256_RE.fullmatch(snapshot_hash):
+            raise ValidationError("snapshot hash must be lowercase hexadecimal")
+        snapshot_payload = dict(snapshot)
+        artifact_reference = {
+            "id": artifact_id,
+            "sha256": artifact_sha256,
+            "snapshot_hash": snapshot_hash,
+        }
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            row = conn.execute(
+                "SELECT * FROM executions WHERE id = ?", (execution_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"execution {execution_id} does not exist")
+            artifact = conn.execute(
+                "SELECT * FROM supervisor_artifacts WHERE id = ?", (artifact_id,)
+            ).fetchone()
+            if artifact is None:
+                raise NotFoundError(f"snapshot artifact {artifact_id} does not exist")
+            if artifact["sha256"] != artifact_sha256:
+                raise ValidationError("snapshot artifact hash does not match persisted artifact")
+            metadata = _json_from_db(row["metadata_json"])
+            if not isinstance(metadata, dict):
+                raise ValidationError("execution metadata must be a mapping")
+            expected = {
+                "configuration_snapshot": snapshot_payload,
+                "configuration_snapshot_artifact": artifact_reference,
+            }
+            for key, value in expected.items():
+                if key in metadata and metadata[key] != value:
+                    raise ValidationError(
+                        f"execution configuration snapshot attachment {key!r} conflicts"
+                    )
+            metadata.update(expected)
+            conn.execute(
+                "UPDATE executions SET metadata_json = ? WHERE id = ?",
+                (_json(metadata), execution_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM executions WHERE id = ?", (execution_id,)
+            ).fetchone()
+            assert updated is not None
+            return self._execution_from_row(updated)
+
+        return self._write(operation)
+
     def list_reviews(self, task_id: str) -> list[dict[str, Any]]:
         """Return the immutable review history for one task."""
 

@@ -7,6 +7,7 @@ import math
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ from ruamel.yaml.constructor import DuplicateKeyError
 from ruamel.yaml.tokens import AliasToken, AnchorToken, DirectiveToken, ScalarToken, TagToken
 
 from .schema import (
+    AppliedEnvironmentOverride,
     CONFIG_VERSION,
     ConfigDiagnostic,
     EnvironmentOverrideDeclaration,
@@ -22,6 +24,7 @@ from .schema import (
     LoadedConfiguration,
     LoadedLayerSources,
     RuntimeOverrideDocument,
+    RuntimeOverrideMetadata,
     validate_alias,
 )
 from .validation import ConfigError, build_control_plane_config, is_allowed_narrowing_path
@@ -85,7 +88,7 @@ SAFE_DEFAULTS: dict[str, Any] = {
 }
 
 
-def _read_utf8(path: Path, *, max_bytes: int = MAX_CONFIG_BYTES) -> str:
+def _read_utf8_bytes(path: Path, *, max_bytes: int = MAX_CONFIG_BYTES) -> tuple[str, bytes]:
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -95,7 +98,7 @@ def _read_utf8(path: Path, *, max_bytes: int = MAX_CONFIG_BYTES) -> str:
     if len(raw) > max_bytes:
         raise ConfigError("CFG_INPUT_TOO_LARGE", str(path), f"configuration exceeds {max_bytes} bytes")
     try:
-        return raw.decode("utf-8", errors="strict")
+        return raw.decode("utf-8", errors="strict"), raw
     except UnicodeDecodeError:
         raise ConfigError("CFG_INVALID_UTF8", str(path), "configuration is not valid UTF-8") from None
 
@@ -149,11 +152,9 @@ def _detach(value: Any, path: str, depth: int = 0) -> Any:
     raise ConfigError("CFG_YAML_SCALAR", path, "unsupported YAML scalar type")
 
 
-def load_yaml_primitives(path: str | Path) -> dict[str, Any]:
-    """Strictly load one YAML mapping into detached ordinary primitives."""
-
+def _load_yaml_primitives_with_raw(path: str | Path) -> tuple[dict[str, Any], bytes]:
     source = Path(path)
-    text = _read_utf8(source)
+    text, raw = _read_utf8_bytes(source)
     _scan_yaml(text, source)
     yaml = YAML(typ="safe", pure=True)
     yaml.version = (1, 2)
@@ -170,6 +171,13 @@ def load_yaml_primitives(path: str | Path) -> dict[str, Any]:
     document = _detach(documents[0], "$")
     if not isinstance(document, dict):
         raise ConfigError("CFG_TYPE", "$", "top-level configuration must be a mapping")
+    return document, raw
+
+
+def load_yaml_primitives(path: str | Path) -> dict[str, Any]:
+    """Strictly load one YAML mapping into detached ordinary primitives."""
+
+    document, _ = _load_yaml_primitives_with_raw(path)
     return document
 
 
@@ -314,8 +322,10 @@ def _apply_narrowing(document: dict[str, Any], path: str, value: Any) -> None:
     _set_path(document, path, value)
 
 
-def _load_runtime_override(path: Path, *, previous_revision: int | None) -> RuntimeOverrideDocument:
-    text = _read_utf8(path)
+def _load_runtime_override(
+    path: Path, *, previous_revision: int | None
+) -> tuple[RuntimeOverrideDocument, bytes]:
+    text, source_bytes = _read_utf8_bytes(path)
 
     def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -378,7 +388,7 @@ def _load_runtime_override(path: Path, *, previous_revision: int | None) -> Runt
         created_at=raw["created_at"],
         expires_at=expires_raw,
         patch=patch,
-    )
+    ), source_bytes
 
 
 def _parse_timestamp(value: Any, path: str) -> datetime:
@@ -420,7 +430,7 @@ def load_configuration(
 
     environment = environment if environment is not None else {}
     base_path = Path(base_path)
-    base_raw = load_yaml_primitives(base_path)
+    base_raw, base_source_bytes = _load_yaml_primitives_with_raw(base_path)
     if "config_version" not in base_raw:
         raise ConfigError("CFG_MISSING_FIELD", "$.config_version", "base configuration version is required")
     if type(base_raw["config_version"]) is not int or base_raw["config_version"] != CONFIG_VERSION:
@@ -433,6 +443,7 @@ def load_configuration(
         raise ConfigError("CFG_PROFILE_CONFLICT", "ORCHID_CONFIG_PROFILE", "explicit and environment profile selections conflict")
     selected = profile_name if profile_name is not None else selected_from_environment
     profile_path: Path | None = None
+    profile_source_bytes: bytes | None = None
     merged = base_merged
     if selected is not None:
         try:
@@ -440,25 +451,44 @@ def load_configuration(
         except ValueError:
             raise ConfigError("CFG_PROFILE_NAME", "ORCHID_CONFIG_PROFILE", "unsafe profile name") from None
         profile_path = base_path.parent / "profiles" / f"{selected}.yaml"
-        profile_raw = _profile_document(load_yaml_primitives(profile_path), selected, base_raw)
+        loaded_profile, profile_source_bytes = _load_yaml_primitives_with_raw(profile_path)
+        profile_raw = _profile_document(loaded_profile, selected, base_raw)
         merged = _merge(merged, profile_raw)
         build_control_plane_config(merged)
 
     applied_environment: list[str] = []
+    applied_environment_records: list[AppliedEnvironmentOverride] = []
     for name, declaration in sorted(base_config.environment_overrides.items()):
         if name in environment:
             value = parse_environment_value(declaration.type, environment[name], name)
             _apply_narrowing(merged, declaration.path, value)
             applied_environment.append(name)
+            applied_environment_records.append(
+                AppliedEnvironmentOverride(
+                    name=name,
+                    target_path=declaration.path,
+                    parsed_value=value,
+                )
+            )
     build_control_plane_config(merged)
 
     diagnostics: list[ConfigDiagnostic] = []
     runtime_path = Path(runtime_override_path) if runtime_override_path is not None else None
     runtime_revision: int | None = None
     runtime_applied = False
+    runtime_source_bytes: bytes | None = None
+    runtime_metadata: RuntimeOverrideMetadata | None = None
     if runtime_path is not None and runtime_path.exists():
-        override = _load_runtime_override(runtime_path, previous_revision=previous_runtime_revision)
+        override, runtime_source_bytes = _load_runtime_override(
+            runtime_path, previous_revision=previous_runtime_revision
+        )
         runtime_revision = override.revision
+        runtime_metadata = RuntimeOverrideMetadata(
+            actor=override.actor,
+            created_at=override.created_at,
+            expires_at=override.expires_at,
+            reason_sha256=sha256(override.reason.encode("utf-8")).hexdigest(),
+        )
         current_time = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         expires = None if override.expires_at is None else _parse_timestamp(override.expires_at, "$.expires_at")
         if expires is not None and expires <= current_time:
@@ -479,6 +509,17 @@ def load_configuration(
         runtime_override_path=None if runtime_path is None or not runtime_path.exists() else str(runtime_path),
         runtime_override_revision=runtime_revision,
         runtime_override_applied=runtime_applied,
+        base_sha256=sha256(base_source_bytes).hexdigest(),
+        profile_sha256=(
+            None if profile_source_bytes is None else sha256(profile_source_bytes).hexdigest()
+        ),
+        runtime_override_sha256=(
+            None
+            if runtime_source_bytes is None or not runtime_applied
+            else sha256(runtime_source_bytes).hexdigest()
+        ),
+        environment_overrides=tuple(applied_environment_records),
+        runtime_override_metadata=runtime_metadata,
     )
     return LoadedConfiguration(config=config, sources=sources, diagnostics=tuple(diagnostics))
 

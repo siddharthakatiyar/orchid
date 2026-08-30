@@ -4,8 +4,28 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from copy import deepcopy
 from pathlib import Path
 
+from config import (
+    AdapterCapabilityView,
+    ExecutionRoutingRequest,
+    ExecutionSnapshotReadState,
+    LifecycleRole,
+    RetryContext,
+    SnapshotError,
+    attach_execution_snapshot_to_metadata,
+    build_execution_snapshot,
+    build_ready_availability_view,
+    build_resolved_control_plane_config,
+    load_configuration,
+    load_persisted_execution_snapshot,
+    persist_execution_snapshot,
+    read_execution_snapshot_metadata,
+    resolve_execution_target,
+    snapshot_to_primitive,
+)
+from config.schema import LogicalRole, TaskRisk
 from state import (
     ClaimUnavailableError,
     DependencyBlockedError,
@@ -19,6 +39,43 @@ from state import (
 
 BASE_SHA = "a" * 40
 CANDIDATE_SHA = "b" * 40
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def configuration_snapshot(execution_id: str = "exec-store-snapshot"):
+    loaded = load_configuration(
+        ROOT / "config" / "control-plane.yaml",
+        profile_name="mock_a",
+        environment={},
+        runtime_override_path=None,
+    )
+    resolved = build_resolved_control_plane_config(
+        loaded, reload_generation=1, repository_root=ROOT
+    )
+    adapters = AdapterCapabilityView(frozenset({"deterministic_mock_v1"}))
+    availability = build_ready_availability_view(loaded.config, adapters)
+    request = ExecutionRoutingRequest(
+        routing_request_version=1,
+        execution_id=execution_id,
+        project_id="truth-slice-demo",
+        logical_role=LogicalRole.IMPLEMENTATION_WORKER,
+        lifecycle_role=LifecycleRole.IMPLEMENT,
+        risk=TaskRisk.ORDINARY,
+        required_capabilities=frozenset(),
+        contributors=(),
+        prior_failures=(),
+        escalation_authorized=False,
+        retry_context=RetryContext({}, 0, 0),
+    )
+    selected = resolve_execution_target(loaded.config, request, availability, adapters)
+    return build_execution_snapshot(
+        resolved,
+        request,
+        selected,
+        availability,
+        invocation_id=f"invoke-{execution_id}",
+        created_at="2026-08-31T12:34:56Z",
+    )
 
 
 def evidence(identifier: str = "evidence") -> list[dict[str, str | None]]:
@@ -421,6 +478,111 @@ class StateStoreTestCase(unittest.TestCase):
         changed = {**result, "candidate_sha": "e" * 40}
         with self.assertRaises(ValidationError):
             self.store.record_test_result(changed)
+
+    def test_configuration_snapshot_artifact_is_pre_call_idempotent_and_verified(self) -> None:
+        task_id = "CP-snapshot-artifact"
+        self.create_task(task_id)
+        snapshot = configuration_snapshot()
+        provider_callbacks: list[str] = []
+
+        artifact = persist_execution_snapshot(
+            self.store, task_id=task_id, snapshot=snapshot
+        )
+
+        def simulated_provider_call() -> None:
+            self.assertIsNotNone(self.store.get_artifact(snapshot.snapshot_id))
+            provider_callbacks.append("called")
+
+        simulated_provider_call()
+        duplicate = persist_execution_snapshot(
+            self.store, task_id=task_id, snapshot=snapshot
+        )
+        restored = load_persisted_execution_snapshot(self.store, snapshot.snapshot_id)
+
+        self.assertEqual(provider_callbacks, ["called"])
+        self.assertEqual(artifact, duplicate)
+        self.assertEqual(restored, snapshot)
+        self.assertEqual(artifact["stage"], "pre_provider_invocation")
+        self.assertEqual(artifact["payload"]["execution_id"], snapshot.execution_id)
+        self.assertEqual(artifact["payload"]["invocation_id"], snapshot.invocation_id)
+
+        conflicting = deepcopy(snapshot_to_primitive(snapshot))
+        conflicting["created_at"] = "2026-08-31T12:34:57Z"
+        with self.assertRaises(SnapshotError):
+            persist_execution_snapshot(
+                self.store, task_id=task_id, snapshot=conflicting
+            )
+
+    def test_snapshot_metadata_attachment_preserves_unknown_keys_and_is_idempotent(self) -> None:
+        task_id = "CP-snapshot-metadata"
+        self.create_task(task_id)
+        self.ready_task(task_id)
+        claim = self.store.claim_task(task_id, "worker-snapshot")
+        attempt_id = claim["claim"]["attempt_id"]  # type: ignore[index]
+        snapshot = configuration_snapshot()
+        artifact = persist_execution_snapshot(
+            self.store, task_id=task_id, snapshot=snapshot
+        )
+        execution = self.store.record_execution(
+            task_id,
+            attempt_id,
+            role="implement",
+            status="SUCCEEDED",
+            provider="mock_b_provider",
+            provider_org="mock_group_b",
+            model="mock-b",
+            metadata={"unrelated_existing_key": {"kept": True}},
+        )
+
+        attached = attach_execution_snapshot_to_metadata(
+            self.store,
+            execution_record_id=execution["id"],
+            snapshot=snapshot,
+            artifact=artifact,
+        )
+        duplicate = attach_execution_snapshot_to_metadata(
+            self.store,
+            execution_record_id=execution["id"],
+            snapshot=snapshot,
+            artifact=artifact,
+        )
+
+        self.assertEqual(attached, duplicate)
+        self.assertEqual(attached["metadata"]["unrelated_existing_key"], {"kept": True})
+        self.assertEqual(
+            attached["metadata"]["configuration_snapshot"]["snapshot_id"],
+            snapshot.snapshot_id,
+        )
+        encoded = str(attached["metadata"])
+        for secret in (
+            "FAKE_OPENAI_SECRET",
+            "FAKE_ANTHROPIC_SECRET",
+            "FAKE_DEEPSEEK_SECRET",
+            "UNRELATED_SECRET",
+        ):
+            self.assertNotIn(secret, encoded)
+
+    def test_legacy_execution_metadata_remains_readable_without_alias_inference(self) -> None:
+        task_id = "CP-legacy-snapshot"
+        self.create_task(task_id)
+        self.ready_task(task_id)
+        claim = self.store.claim_task(task_id, "worker-legacy")
+        execution = self.store.record_execution(
+            task_id,
+            claim["claim"]["attempt_id"],  # type: ignore[index]
+            role="implement",
+            status="UNKNOWN",
+            provider="historic-provider",
+            model="historic-native-model",
+            metadata={"legacy": True},
+        )
+
+        result = read_execution_snapshot_metadata(execution["metadata"])
+        self.assertEqual(result.state, ExecutionSnapshotReadState.LEGACY_UNRESOLVED)
+        self.assertFalse(result.automatic_redispatch_allowed)
+        self.assertEqual(
+            self.store.list_executions(task_id)[0]["provider"], "historic-provider"
+        )
 
 
 if __name__ == "__main__":

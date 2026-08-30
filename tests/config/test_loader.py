@@ -361,3 +361,23 @@ def test_unrelated_and_credential_environment_values_are_never_accessed_or_seria
         assert name not in encoded
     for value in ("unrelated-value", "aws-value", "openai-value", "anthropic-value", "credential-value"):
         assert value not in encoded
+
+
+def test_loaded_sources_capture_raw_hashes_and_safe_declared_override_metadata():
+    loaded = load_configuration(
+        BASE,
+        profile_name="mock_a",
+        environment={"ORCHID_GLOBAL_MAX_CONCURRENCY": "2"},
+        runtime_override_path=None,
+    )
+    assert loaded.sources.base_sha256 is not None
+    assert loaded.sources.profile_sha256 is not None
+    assert loaded.sources.runtime_override_sha256 is None
+    assert loaded.sources.environment_override_names == (
+        "ORCHID_GLOBAL_MAX_CONCURRENCY",
+    )
+    assert len(loaded.sources.environment_overrides) == 1
+    applied = loaded.sources.environment_overrides[0]
+    assert applied.name == "ORCHID_GLOBAL_MAX_CONCURRENCY"
+    assert applied.target_path == "/runtime/concurrency/global"
+    assert applied.parsed_value == 2

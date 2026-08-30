@@ -627,9 +627,41 @@ class LoadedLayerSources:
     runtime_override_path: str | None
     runtime_override_revision: int | None
     runtime_override_applied: bool
+    base_sha256: str | None = None
+    profile_sha256: str | None = None
+    runtime_override_sha256: str | None = None
+    environment_overrides: tuple["AppliedEnvironmentOverride", ...] = ()
+    runtime_override_metadata: "RuntimeOverrideMetadata | None" = None
 
     def __post_init__(self) -> None:
         _freeze_field(self, "environment_override_names")
+        _freeze_field(self, "environment_overrides")
+
+
+@dataclass(frozen=True)
+class AppliedEnvironmentOverride:
+    """Safe, declared override fact; credential environment references are never values here."""
+
+    name: str
+    target_path: str
+    parsed_value: Any
+
+    def __post_init__(self) -> None:
+        if CREDENTIAL_ENV_PATTERN.fullmatch(self.name) is None:
+            raise ValueError("environment override name has invalid syntax")
+        if not isinstance(self.target_path, str) or not self.target_path.startswith("/"):
+            raise ValueError("environment override target_path must be a JSON pointer")
+        _freeze_field(self, "parsed_value")
+
+
+@dataclass(frozen=True)
+class RuntimeOverrideMetadata:
+    """Redacted operational metadata for one loaded runtime override revision."""
+
+    actor: str
+    created_at: str
+    expires_at: str | None
+    reason_sha256: str
 
 
 @dataclass(frozen=True)
