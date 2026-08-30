@@ -1,0 +1,45 @@
+config_version: 1
+profile: claude_max_active
+engines:
+  claude_code:
+    enabled: true
+  codex_cli:
+    enabled: true
+  opencode:
+    enabled: true
+providers:
+  anthropic_primary:
+    enabled: true
+  openai_primary:
+    enabled: true
+  deepseek_primary:
+    enabled: true
+models:
+  anthropic_premium:
+    enabled: true
+  openai_general:
+    enabled: true
+  deepseek_general:
+    enabled: true
+roles:
+  parent_orchestrator:
+    selection:
+      candidate_order: [claude_parent, mock_parent]
+    candidates:
+      claude_parent: {enabled: true, engine: claude_code, model: anthropic_premium, billing_mode: subscription, activation: normal, allowed_risks: [ordinary, high_risk], required_capabilities: [], timeout_seconds: 2400, qualification_required: false}
+  implementation_worker:
+    selection:
+      candidate_order: [deepseek_implementation, claude_difficult_implementation, mock_implementation]
+    candidates:
+      deepseek_implementation: {enabled: true, engine: opencode, model: deepseek_general, billing_mode: api, activation: normal, allowed_risks: [ordinary], required_capabilities: [], timeout_seconds: 1800, qualification_required: false}
+      claude_difficult_implementation: {enabled: true, engine: claude_code, model: anthropic_premium, billing_mode: subscription, activation: escalation_only, allowed_risks: [ordinary], required_capabilities: [backend_complex], timeout_seconds: 2400, qualification_required: false}
+  standard_reviewer:
+    selection:
+      candidate_order: [codex_independent_review, mock_reviewer]
+    candidates:
+      codex_independent_review: {enabled: true, engine: codex_cli, model: openai_general, billing_mode: subscription, activation: normal, allowed_risks: [ordinary], required_capabilities: [], timeout_seconds: 1200, qualification_required: false}
+  critical_reviewer:
+    selection:
+      candidate_order: [codex_critical_review, mock_critical]
+    candidates:
+      codex_critical_review: {enabled: true, engine: codex_cli, model: openai_general, billing_mode: subscription, activation: normal, allowed_risks: [high_risk], required_capabilities: [security_sensitive], timeout_seconds: 1800, qualification_required: false}

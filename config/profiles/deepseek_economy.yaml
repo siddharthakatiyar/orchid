@@ -1,0 +1,42 @@
+config_version: 1
+profile: deepseek_economy
+engines:
+  codex_cli:
+    enabled: true
+  opencode:
+    enabled: true
+  direct_api:
+    enabled: true
+providers:
+  openai_primary:
+    enabled: true
+  deepseek_primary:
+    enabled: true
+  anthropic_primary:
+    enabled: true
+models:
+  openai_orchestrator:
+    enabled: true
+  openai_general:
+    enabled: true
+  deepseek_general:
+    enabled: true
+  anthropic_premium:
+    enabled: true
+roles:
+  parent_orchestrator:
+    selection:
+      candidate_order: [codex_parent, mock_parent]
+    candidates:
+      codex_parent: {enabled: true, engine: codex_cli, model: openai_orchestrator, billing_mode: subscription, activation: normal, allowed_risks: [ordinary, high_risk], required_capabilities: [], timeout_seconds: 1800, qualification_required: false}
+  implementation_worker:
+    selection:
+      candidate_order: [deepseek_implementation, anthropic_api_escalation, mock_implementation]
+    candidates:
+      deepseek_implementation: {enabled: true, engine: opencode, model: deepseek_general, billing_mode: api, activation: normal, allowed_risks: [ordinary], required_capabilities: [], timeout_seconds: 1800, qualification_required: false}
+      anthropic_api_escalation: {enabled: true, engine: direct_api, model: anthropic_premium, billing_mode: api, activation: escalation_only, allowed_risks: [ordinary], required_capabilities: [backend_complex], timeout_seconds: 2400, qualification_required: false}
+  standard_reviewer:
+    selection:
+      candidate_order: [codex_independent_review, mock_reviewer]
+    candidates:
+      codex_independent_review: {enabled: true, engine: codex_cli, model: openai_general, billing_mode: subscription, activation: normal, allowed_risks: [ordinary], required_capabilities: [], timeout_seconds: 1200, qualification_required: false}

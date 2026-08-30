@@ -1,0 +1,21 @@
+config_version: 1
+profile: mock_b
+roles:
+  parent_orchestrator:
+    selection:
+      candidate_order: [mock_parent]
+    candidates:
+      mock_parent:
+        model: mock_model_c
+  implementation_worker:
+    selection:
+      candidate_order: [mock_implementation]
+    candidates:
+      mock_implementation:
+        model: mock_model_a
+  standard_reviewer:
+    selection:
+      candidate_order: [mock_reviewer]
+    candidates:
+      mock_reviewer:
+        model: mock_model_b

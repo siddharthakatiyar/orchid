@@ -1,0 +1,43 @@
+config_version: 1
+profile: codex_heavy
+engines:
+  codex_cli:
+    enabled: true
+  claude_code:
+    enabled: true
+  opencode:
+    enabled: true
+providers:
+  openai_primary:
+    enabled: true
+  anthropic_primary:
+    enabled: true
+  deepseek_primary:
+    enabled: true
+models:
+  openai_orchestrator:
+    enabled: true
+  openai_general:
+    enabled: true
+  anthropic_premium:
+    enabled: true
+  deepseek_general:
+    enabled: true
+roles:
+  parent_orchestrator:
+    selection:
+      candidate_order: [codex_parent, mock_parent]
+    candidates:
+      codex_parent: {enabled: true, engine: codex_cli, model: openai_orchestrator, billing_mode: subscription, activation: normal, allowed_risks: [ordinary, high_risk], required_capabilities: [], timeout_seconds: 1800, qualification_required: false}
+  implementation_worker:
+    selection:
+      candidate_order: [codex_implementation, deepseek_implementation, mock_implementation]
+    candidates:
+      codex_implementation: {enabled: true, engine: codex_cli, model: openai_general, billing_mode: subscription, activation: normal, allowed_risks: [ordinary], required_capabilities: [], timeout_seconds: 1800, qualification_required: false}
+      deepseek_implementation: {enabled: true, engine: opencode, model: deepseek_general, billing_mode: api, activation: fallback_only, allowed_risks: [ordinary], required_capabilities: [], timeout_seconds: 1800, qualification_required: false}
+  standard_reviewer:
+    selection:
+      candidate_order: [claude_review, codex_review, mock_reviewer]
+    candidates:
+      claude_review: {enabled: true, engine: claude_code, model: anthropic_premium, billing_mode: subscription, activation: normal, allowed_risks: [ordinary], required_capabilities: [], timeout_seconds: 1200, qualification_required: false}
+      codex_review: {enabled: true, engine: codex_cli, model: openai_general, billing_mode: subscription, activation: fallback_only, allowed_risks: [ordinary], required_capabilities: [], timeout_seconds: 1200, qualification_required: false}
