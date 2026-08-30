@@ -18,6 +18,7 @@ from .schema import (
     CandidateConfig,
     Capability,
     CapacityShadowCost,
+    ConfigDiagnostic,
     ControlPlaneConfig,
     EngineConfig,
     EngineEnvironment,
@@ -59,10 +60,18 @@ from .schema import (
 class ConfigError(ValueError):
     """A redacted, stable configuration error."""
 
-    def __init__(self, code: str, path: str, message: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        path: str,
+        message: str,
+        *,
+        errors: tuple[ConfigDiagnostic, ...] | None = None,
+    ) -> None:
         self.code = code
         self.path = path
         self.message = message
+        self.errors = errors or (ConfigDiagnostic(code, path, message),)
         super().__init__(f"{code} {path}: {message}")
 
 
@@ -135,6 +144,12 @@ def _number(value: Any, path: str, *, positive: bool = True) -> float:
     if positive and number <= 0:
         _error("CFG_NUMERIC_BOUND", path, "number must be positive")
     return number
+
+
+def _optional_number(value: Any, path: str) -> float | None:
+    if value is None:
+        return None
+    return _number(value, path)
 
 
 def _enum(enum_type: type[T], value: Any, path: str) -> T:
@@ -414,7 +429,7 @@ def _candidate(value: Any, path: str) -> CandidateConfig:
         activation=_enum(CandidateActivation, value["activation"], f"{path}.activation"),
         allowed_risks=_enum_set(TaskRisk, value["allowed_risks"], f"{path}.allowed_risks"),
         required_capabilities=_enum_set(Capability, value["required_capabilities"], f"{path}.required_capabilities"),
-        timeout_seconds=_number(value["timeout_seconds"], f"{path}.timeout_seconds"),
+        timeout_seconds=_optional_number(value["timeout_seconds"], f"{path}.timeout_seconds"),
         qualification_required=_boolean(value["qualification_required"], f"{path}.qualification_required"),
     )
 
@@ -439,7 +454,7 @@ def _roles(value: Any, path: str) -> dict[LogicalRole, RolePolicy]:
             required_at_startup=_boolean(raw["required_at_startup"], f"{role_path}.required_at_startup"),
             required_capabilities=_enum_set(Capability, raw["required_capabilities"], f"{role_path}.required_capabilities"),
             allowed_risks=_enum_set(TaskRisk, raw["allowed_risks"], f"{role_path}.allowed_risks"),
-            timeout_seconds=_number(raw["timeout_seconds"], f"{role_path}.timeout_seconds"),
+            timeout_seconds=_optional_number(raw["timeout_seconds"], f"{role_path}.timeout_seconds"),
             selection=SelectionPolicy(
                 strategy=strategy,
                 candidate_order=order,
@@ -556,72 +571,328 @@ def build_control_plane_config(document: Mapping[str, Any]) -> ControlPlaneConfi
             if not isinstance(current, Mapping) or part not in current:
                 _error("CFG_OVERRIDE_TARGET", f"$.environment_overrides.{name}.path", "override target does not exist")
             current = current[part]
-    _validate_cross_references(config)
+    errors = validate_cross_catalog(config)
+    if errors:
+        first = errors[0]
+        raise ConfigError(first.code, first.path, first.message, errors=errors)
     return config
 
 
-def _validate_cross_references(config: ControlPlaneConfig) -> None:
+def validate_cross_catalog(config: ControlPlaneConfig) -> tuple[ConfigDiagnostic, ...]:
+    """Collect safe whole-set errors in stable path/code/message order."""
+
+    diagnostics: list[ConfigDiagnostic] = []
+
+    def add(code: str, path: str, message: str) -> None:
+        diagnostics.append(ConfigDiagnostic(code=code, path=path, message=message))
+
+    def check_aliases(catalog: Mapping[str, Any], path: str) -> None:
+        for alias in sorted(catalog):
+            try:
+                validate_alias(alias)
+            except ValueError:
+                add("CFG_ALIAS", f"{path}.{alias}", "invalid internal alias")
+
+    check_aliases(config.engines, "$.engines")
+    check_aliases(config.providers, "$.providers")
+    check_aliases(config.models, "$.models")
+
+    for alias in sorted(config.providers):
+        provider = config.providers[alias]
+        mode = provider.billing.modes.get(provider.billing.default_mode)
+        if mode is None:
+            add(
+                "CFG_BILLING_MODE",
+                f"$.providers.{alias}.billing.default_mode",
+                "default billing mode is not declared",
+            )
+        elif not mode.enabled:
+            add(
+                "CFG_BILLING_MODE",
+                f"$.providers.{alias}.billing.default_mode",
+                "default billing mode is not enabled",
+            )
+
     for alias in sorted(config.models):
         model = config.models[alias]
         if model.provider not in config.providers:
-            _error("CFG_MODEL_PROVIDER", f"$.models.{alias}.provider", "unknown provider alias")
+            add("CFG_MODEL_PROVIDER", f"$.models.{alias}.provider", "unknown provider alias")
+
+    for role in sorted(config.runtime.concurrency.per_role, key=lambda item: item.value):
+        if role not in config.roles:
+            add(
+                "CFG_CONCURRENCY_REFERENCE",
+                f"$.runtime.concurrency.per_role.{role.value}",
+                "unknown logical role",
+            )
     for alias in sorted(config.runtime.concurrency.per_engine):
         if alias not in config.engines:
-            _error("CFG_CONCURRENCY_REFERENCE", f"$.runtime.concurrency.per_engine.{alias}", "unknown engine alias")
+            add(
+                "CFG_CONCURRENCY_REFERENCE",
+                f"$.runtime.concurrency.per_engine.{alias}",
+                "unknown engine alias",
+            )
     for alias in sorted(config.runtime.concurrency.per_provider):
         if alias not in config.providers:
-            _error("CFG_CONCURRENCY_REFERENCE", f"$.runtime.concurrency.per_provider.{alias}", "unknown provider alias")
-    policies = [("defaults", config.projects.defaults), *sorted(config.projects.entries.items())]
-    for project_id, policy in policies:
-        for provider in sorted(policy.provider_allowlist):
-            if provider not in config.providers:
-                _error("CFG_PROJECT_PROVIDER", f"$.projects.{project_id}.provider_allowlist", "unknown provider alias")
+            add(
+                "CFG_CONCURRENCY_REFERENCE",
+                f"$.runtime.concurrency.per_provider.{alias}",
+                "unknown provider alias",
+            )
+
+    policies = [
+        ("$.projects.defaults", config.projects.defaults),
+        *(
+            (f"$.projects.entries.{project_id}", project)
+            for project_id, project in sorted(config.projects.entries.items())
+        ),
+    ]
+    for project_path, project in policies:
+        for provider_alias in sorted(project.provider_allowlist):
+            if provider_alias not in config.providers:
+                add(
+                    "CFG_PROJECT_PROVIDER",
+                    f"{project_path}.provider_allowlist",
+                    f"unknown provider alias: {provider_alias}",
+                )
+        for role in sorted(project.required_capabilities_by_role, key=lambda item: item.value):
+            if role not in config.roles:
+                add(
+                    "CFG_PROJECT_ROLE",
+                    f"{project_path}.required_capabilities_by_role.{role.value}",
+                    "unknown logical role",
+                )
+
+    active_routes: dict[LogicalRole, list[tuple[str, CandidateConfig]]] = {}
     for role, policy in sorted(config.roles.items(), key=lambda pair: pair[0].value):
         role_path = f"$.roles.{role.value}"
-        if policy.timeout_seconds > config.runtime.limits.provider_timeout_seconds_max:
-            _error("CFG_TIMEOUT_BOUND", f"{role_path}.timeout_seconds", "role timeout exceeds runtime maximum")
-        for candidate_alias in policy.selection.candidate_order:
+        order = policy.selection.candidate_order
+        if len(order) != len(set(order)):
+            add(
+                "CFG_CANDIDATE_ORDER_DUPLICATE",
+                f"{role_path}.selection.candidate_order",
+                "candidate order contains duplicate aliases",
+            )
+        for candidate_alias in order:
             if candidate_alias not in policy.candidates:
-                _error("CFG_CANDIDATE_ORDER", f"{role_path}.selection.candidate_order", "candidate order references an unknown candidate")
-        structurally_active = 0
+                add(
+                    "CFG_CANDIDATE_ORDER",
+                    f"{role_path}.selection.candidate_order",
+                    f"unknown candidate alias: {candidate_alias}",
+                )
+
+        if (
+            policy.timeout_seconds is not None
+            and policy.timeout_seconds > config.runtime.limits.provider_timeout_seconds_max
+        ):
+            add(
+                "CFG_TIMEOUT_BOUND",
+                f"{role_path}.timeout_seconds",
+                "role timeout exceeds runtime maximum",
+            )
+
+        active_routes[role] = []
         for candidate_alias, candidate in sorted(policy.candidates.items()):
             candidate_path = f"{role_path}.candidates.{candidate_alias}"
-            if candidate.engine not in config.engines:
-                _error("CFG_CANDIDATE_ENGINE", f"{candidate_path}.engine", "unknown engine alias")
-            if candidate.model not in config.models:
-                _error("CFG_CANDIDATE_MODEL", f"{candidate_path}.model", "unknown model alias")
-            engine = config.engines[candidate.engine]
-            model = config.models[candidate.model]
+            try:
+                validate_alias(candidate_alias)
+            except ValueError:
+                add("CFG_ALIAS", candidate_path, "invalid candidate alias")
+            active = policy.enabled and candidate.enabled and candidate_alias in order
+            if active:
+                active_routes[role].append((candidate_alias, candidate))
+
+            engine = config.engines.get(candidate.engine)
+            model = config.models.get(candidate.model)
+            if engine is None:
+                add(
+                    "CFG_CANDIDATE_ENGINE",
+                    f"{candidate_path}.engine",
+                    "unknown engine alias",
+                )
+            if model is None:
+                add(
+                    "CFG_CANDIDATE_MODEL",
+                    f"{candidate_path}.model",
+                    "unknown model alias",
+                )
+            if engine is None or model is None:
+                continue
             provider = config.providers.get(model.provider)
             if provider is None:
                 continue
             if provider.family not in engine.supported_provider_families:
-                _error("CFG_ENGINE_PROVIDER_MISMATCH", candidate_path, "engine does not declare the model provider family")
+                add(
+                    "CFG_ENGINE_PROVIDER_MISMATCH",
+                    candidate_path,
+                    "engine does not declare the model provider family",
+                )
             if candidate.billing_mode not in engine.supported_billing_modes:
-                _error("CFG_ENGINE_BILLING_MISMATCH", f"{candidate_path}.billing_mode", "engine does not support the billing mode")
+                add(
+                    "CFG_ENGINE_BILLING_MISMATCH",
+                    f"{candidate_path}.billing_mode",
+                    "engine does not support the billing mode",
+                )
             mode = provider.billing.modes.get(candidate.billing_mode)
-            if mode is None or not mode.enabled:
-                _error("CFG_PROVIDER_BILLING_MISMATCH", f"{candidate_path}.billing_mode", "provider billing mode is not enabled")
+            if mode is None:
+                add(
+                    "CFG_PROVIDER_BILLING_MISMATCH",
+                    f"{candidate_path}.billing_mode",
+                    "provider billing mode is not declared",
+                )
+            elif active and not mode.enabled:
+                add(
+                    "CFG_PROVIDER_BILLING_MISMATCH",
+                    f"{candidate_path}.billing_mode",
+                    "provider billing mode is not enabled",
+                )
+            if not active:
+                continue
             required = policy.required_capabilities | candidate.required_capabilities
             if not required.issubset(model.capabilities):
-                _error("CFG_CAPABILITY_MISMATCH", candidate_path, "model lacks explicitly required capabilities")
+                add(
+                    "CFG_CAPABILITY_MISMATCH",
+                    candidate_path,
+                    "model lacks explicitly required capabilities",
+                )
             if not (policy.allowed_risks & candidate.allowed_risks & model.allowed_risks):
-                _error("CFG_RISK_MISMATCH", candidate_path, "role, candidate, and model risks have an empty intersection")
-            if candidate.timeout_seconds > config.runtime.limits.provider_timeout_seconds_max:
-                _error("CFG_TIMEOUT_BOUND", f"{candidate_path}.timeout_seconds", "candidate timeout exceeds runtime maximum")
+                add(
+                    "CFG_RISK_MISMATCH",
+                    candidate_path,
+                    "role, candidate, and model risks have an empty intersection",
+                )
+            timeout = (
+                candidate.timeout_seconds
+                if candidate.timeout_seconds is not None
+                else policy.timeout_seconds
+                if policy.timeout_seconds is not None
+                else config.runtime.limits.provider_timeout_seconds_default
+            )
+            if timeout <= 0 or timeout > config.runtime.limits.provider_timeout_seconds_max:
+                add(
+                    "CFG_TIMEOUT_BOUND",
+                    f"{candidate_path}.timeout_seconds",
+                    "effective candidate timeout exceeds runtime bounds",
+                )
             if candidate.qualification_required:
-                _error("CFG_FUTURE_ROUTING", f"{candidate_path}.qualification_required", "qualification enforcement is disabled in version 1")
-            if candidate.enabled and candidate_alias in policy.selection.candidate_order:
-                structurally_active += 1
-        if policy.enabled and policy.required_at_startup and structurally_active == 0:
-            _error("CFG_ROLE_NO_CANDIDATE", role_path, "required role has no active ordered candidate")
+                add(
+                    "CFG_FUTURE_ROUTING",
+                    f"{candidate_path}.qualification_required",
+                    "qualification enforcement is disabled in version 1",
+                )
+
+        if (
+            policy.enabled
+            and policy.required_at_startup
+            and not any(
+                candidate.activation is CandidateActivation.NORMAL
+                for _, candidate in active_routes[role]
+            )
+        ):
+            add(
+                "CFG_ROLE_NO_CANDIDATE",
+                role_path,
+                "required role has no normally activatable ordered candidate",
+            )
+
     for project_id, project in sorted(config.projects.entries.items()):
-        for role, required in sorted(project.required_capabilities_by_role.items(), key=lambda pair: pair[0].value):
-            policy = config.roles[role]
-            for candidate_alias in policy.selection.candidate_order:
-                candidate = policy.candidates[candidate_alias]
-                model = config.models[candidate.model]
-                if candidate.enabled and model.provider in project.provider_allowlist:
-                    complete = required | policy.required_capabilities | candidate.required_capabilities
-                    if not complete.issubset(model.capabilities):
-                        _error("CFG_PROJECT_CAPABILITY_MISMATCH", f"$.roles.{role.value}.candidates.{candidate_alias}", "model lacks explicit project capability requirements")
+        for role, required in sorted(
+            project.required_capabilities_by_role.items(), key=lambda pair: pair[0].value
+        ):
+            policy = config.roles.get(role)
+            if policy is None:
+                continue
+            for candidate_alias, candidate in active_routes.get(role, []):
+                model = config.models.get(candidate.model)
+                if model is None or model.provider not in project.provider_allowlist:
+                    continue
+                complete = required | policy.required_capabilities | candidate.required_capabilities
+                if not complete.issubset(model.capabilities):
+                    add(
+                        "CFG_PROJECT_CAPABILITY_MISMATCH",
+                        f"$.roles.{role.value}.candidates.{candidate_alias}",
+                        f"model lacks explicit requirements for project {project_id}",
+                    )
+
+    reviewer_policies = {
+        LogicalRole.STANDARD_REVIEWER: config.review_independence.standard_reviewer,
+        LogicalRole.CRITICAL_REVIEWER: config.review_independence.critical_reviewer,
+    }
+    for reviewer_role, independence_policy in reviewer_policies.items():
+        for contributor_role in sorted(
+            independence_policy.compare_against_roles, key=lambda item: item.value
+        ):
+            if contributor_role not in config.roles:
+                add(
+                    "CFG_REVIEW_ROLE_REFERENCE",
+                    f"$.review_independence.{reviewer_role.value}.compare_against_roles",
+                    f"unknown contributor role: {contributor_role.value}",
+                )
+        reviewer_role_policy = config.roles.get(reviewer_role)
+        if (
+            reviewer_role_policy is None
+            or not reviewer_role_policy.enabled
+            or not reviewer_role_policy.required_at_startup
+        ):
+            continue
+
+        reviewers: list[tuple[str, str, str, str]] = []
+        for _, candidate in active_routes.get(reviewer_role, []):
+            model = config.models.get(candidate.model)
+            provider = None if model is None else config.providers.get(model.provider)
+            if model is not None and provider is not None:
+                reviewers.append(
+                    (provider.independence_group, model.provider, candidate.model, candidate.engine)
+                )
+        contributors: list[tuple[str, str, str, str]] = []
+        for contributor_role in independence_policy.compare_against_roles:
+            contributor_policy = config.roles.get(contributor_role)
+            if contributor_policy is None or not contributor_policy.required_at_startup:
+                continue
+            for _, candidate in active_routes.get(contributor_role, []):
+                model = config.models.get(candidate.model)
+                provider = None if model is None else config.providers.get(model.provider)
+                if model is not None and provider is not None:
+                    contributors.append(
+                        (provider.independence_group, model.provider, candidate.model, candidate.engine)
+                    )
+
+        def independent(
+            reviewer: tuple[str, str, str, str],
+            contributor: tuple[str, str, str, str],
+        ) -> bool:
+            if reviewer[0] == contributor[0]:
+                return False
+            if independence_policy.require_different_provider_alias and reviewer[1] == contributor[1]:
+                return False
+            if independence_policy.require_different_model_alias and reviewer[2] == contributor[2]:
+                return False
+            if independence_policy.require_different_engine_alias and reviewer[3] == contributor[3]:
+                return False
+            return True
+
+        if not reviewers or any(
+            not any(independent(reviewer, contributor) for reviewer in reviewers)
+            for contributor in contributors
+        ):
+            add(
+                "CFG_REVIEW_NO_INDEPENDENT_ROUTE",
+                f"$.roles.{reviewer_role.value}",
+                "required reviewer role lacks a potentially independent route",
+            )
+
+    unique = {
+        (item.path, item.code, item.message): item
+        for item in diagnostics
+    }
+    return tuple(unique[key] for key in sorted(unique))
+
+
+def require_valid_cross_catalog(config: ControlPlaneConfig) -> None:
+    """Raise the first stable diagnostic while retaining the complete set on the error."""
+
+    errors = validate_cross_catalog(config)
+    if not errors:
+        return
+    first = errors[0]
+    raise ConfigError(first.code, first.path, first.message, errors=errors)

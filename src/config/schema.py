@@ -17,11 +17,18 @@ from typing import Any, Mapping
 CONFIG_VERSION = 1
 ALIAS_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 CREDENTIAL_ENV_PATTERN = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+PROJECT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 def validate_alias(value: str, *, field_name: str = "alias") -> str:
     if not isinstance(value, str) or ALIAS_PATTERN.fullmatch(value) is None:
         raise ValueError(f"{field_name} must match {ALIAS_PATTERN.pattern}")
+    return value
+
+
+def validate_project_id(value: str) -> str:
+    if not isinstance(value, str) or PROJECT_ID_PATTERN.fullmatch(value) is None:
+        raise ValueError(f"project_id must match {PROJECT_ID_PATTERN.pattern}")
     return value
 
 
@@ -48,6 +55,16 @@ def _require_positive(value: int | float, name: str) -> None:
         raise ValueError(f"{name} must be numeric")
     if not math.isfinite(float(value)) or value <= 0:
         raise ValueError(f"{name} must be finite and positive")
+
+
+def _require_non_negative_integer(value: int, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+
+
+def _require_positive_integer(value: int, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
 
 
 def to_primitive(value: Any) -> Any:
@@ -160,12 +177,20 @@ class FallbackCondition(str, Enum):
     DISABLED = "disabled"
     UNAVAILABLE = "unavailable"
     MISCONFIGURED = "misconfigured"
+    COOLDOWN = "cooldown"
     CIRCUIT_OPEN = "circuit_open"
     TRANSIENT_FAILURE = "transient_failure"
     TIMEOUT = "timeout"
     CAPACITY_EXHAUSTED = "capacity_exhausted"
     BILLING_UNAVAILABLE = "billing_unavailable"
     QUALIFICATION_UNAVAILABLE = "qualification_unavailable"
+    ADAPTER_UNAVAILABLE = "adapter_unavailable"
+    PROJECT_DISALLOWED = "project_disallowed"
+    RISK_DISALLOWED = "risk_disallowed"
+    CAPABILITY_MISMATCH = "capability_mismatch"
+    INDEPENDENCE_CONFLICT = "independence_conflict"
+    ENGINE_PROVIDER_MISMATCH = "engine_provider_mismatch"
+    BILLING_MODE_UNSUPPORTED = "billing_mode_unsupported"
 
 
 class RetryableFailureKind(str, Enum):
@@ -189,6 +214,53 @@ class EnvironmentValueType(str, Enum):
 
 class ReloadFailureBehavior(str, Enum):
     PAUSE_NEW_DISPATCH = "pause_new_dispatch"
+
+
+class LifecycleRole(str, Enum):
+    IMPLEMENT = "implement"
+    REVISE = "revise"
+    REVIEW = "review"
+
+
+class AvailabilityStatus(str, Enum):
+    READY = "ready"
+    DISABLED = "disabled"
+    UNAVAILABLE = "unavailable"
+    MISCONFIGURED = "misconfigured"
+    COOLDOWN = "cooldown"
+    CIRCUIT_OPEN = "circuit_open"
+    CAPACITY_EXHAUSTED = "capacity_exhausted"
+
+
+class RoutingReasonCode(str, Enum):
+    DISABLED = "disabled"
+    UNAVAILABLE = "unavailable"
+    MISCONFIGURED = "misconfigured"
+    COOLDOWN = "cooldown"
+    CIRCUIT_OPEN = "circuit_open"
+    BILLING_UNAVAILABLE = "billing_unavailable"
+    ADAPTER_UNAVAILABLE = "adapter_unavailable"
+    TRANSIENT_FAILURE = "transient_failure"
+    TIMEOUT = "timeout"
+    CAPACITY_EXHAUSTED = "capacity_exhausted"
+    QUALIFICATION_UNAVAILABLE = "qualification_unavailable"
+    PROJECT_DISALLOWED = "project_disallowed"
+    RISK_DISALLOWED = "risk_disallowed"
+    CAPABILITY_MISMATCH = "capability_mismatch"
+    INDEPENDENCE_CONFLICT = "independence_conflict"
+    ENGINE_PROVIDER_MISMATCH = "engine_provider_mismatch"
+    BILLING_MODE_UNSUPPORTED = "billing_mode_unsupported"
+    ACTIVATION_NOT_SATISFIED = "activation_not_satisfied"
+    RETRY_LIMIT_EXHAUSTED = "retry_limit_exhausted"
+    CANDIDATE_SWITCH_LIMIT_EXHAUSTED = "candidate_switch_limit_exhausted"
+    TOTAL_INVOCATION_LIMIT_EXHAUSTED = "total_invocation_limit_exhausted"
+    UNCERTAIN_PRIOR_INVOCATION = "uncertain_prior_invocation"
+
+
+class CandidateEvaluationOutcome(str, Enum):
+    SELECTED = "selected"
+    REJECTED = "rejected"
+    NOT_REACHED = "not_reached"
 
 
 @dataclass(frozen=True)
@@ -452,13 +524,14 @@ class CandidateConfig:
     activation: CandidateActivation
     allowed_risks: frozenset[TaskRisk]
     required_capabilities: frozenset[Capability]
-    timeout_seconds: float
+    timeout_seconds: float | None
     qualification_required: bool
 
     def __post_init__(self) -> None:
         _freeze_field(self, "allowed_risks")
         _freeze_field(self, "required_capabilities")
-        _require_positive(self.timeout_seconds, "timeout_seconds")
+        if self.timeout_seconds is not None:
+            _require_positive(self.timeout_seconds, "timeout_seconds")
 
 
 @dataclass(frozen=True)
@@ -467,7 +540,7 @@ class RolePolicy:
     required_at_startup: bool
     required_capabilities: frozenset[Capability]
     allowed_risks: frozenset[TaskRisk]
-    timeout_seconds: float
+    timeout_seconds: float | None
     selection: SelectionPolicy
     retries: RetryPolicy
     candidates: Mapping[str, CandidateConfig]
@@ -475,7 +548,8 @@ class RolePolicy:
     def __post_init__(self) -> None:
         for name in ("required_capabilities", "allowed_risks", "candidates"):
             _freeze_field(self, name)
-        _require_positive(self.timeout_seconds, "timeout_seconds")
+        if self.timeout_seconds is not None:
+            _require_positive(self.timeout_seconds, "timeout_seconds")
 
 
 @dataclass(frozen=True)
@@ -573,3 +647,293 @@ class LoadedConfiguration:
 
     def __post_init__(self) -> None:
         _freeze_field(self, "diagnostics")
+
+
+@dataclass(frozen=True)
+class ContributorIdentity:
+    """Authoritative identity copied from a previously persisted execution fact."""
+
+    snapshot_id: str
+    logical_role: LogicalRole
+    engine_alias: str
+    provider_alias: str
+    independence_group: str
+    model_alias: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.snapshot_id, str) or not self.snapshot_id:
+            raise ValueError("snapshot_id must be a non-empty string")
+        for name in ("engine_alias", "provider_alias", "independence_group", "model_alias"):
+            validate_alias(getattr(self, name), field_name=name)
+        if not isinstance(self.logical_role, LogicalRole):
+            raise ValueError("logical_role must be a LogicalRole")
+
+    @classmethod
+    def from_selected_target(
+        cls,
+        snapshot_id: str,
+        target: "SelectedExecutionTarget",
+    ) -> "ContributorIdentity":
+        return cls(
+            snapshot_id=snapshot_id,
+            logical_role=target.logical_role,
+            engine_alias=target.engine_alias,
+            provider_alias=target.provider_alias,
+            independence_group=target.independence_group,
+            model_alias=target.model_alias,
+        )
+
+
+@dataclass(frozen=True)
+class PriorFailure:
+    candidate_alias: str
+    failure_kind: RoutingReasonCode
+    candidate_invocation_number: int
+    candidate_index: int
+    known_terminal: bool
+
+    def __post_init__(self) -> None:
+        validate_alias(self.candidate_alias, field_name="candidate_alias")
+        if not isinstance(self.failure_kind, RoutingReasonCode):
+            raise ValueError("failure_kind must be a RoutingReasonCode")
+        _require_positive_integer(self.candidate_invocation_number, "candidate_invocation_number")
+        _require_non_negative_integer(self.candidate_index, "candidate_index")
+        if type(self.known_terminal) is not bool:
+            raise ValueError("known_terminal must be a boolean")
+
+
+@dataclass(frozen=True)
+class RetryContext:
+    candidate_invocation_counts: Mapping[str, int]
+    candidate_switch_count: int
+    total_invocation_count: int
+
+    def __post_init__(self) -> None:
+        _freeze_field(self, "candidate_invocation_counts")
+        for alias, count in self.candidate_invocation_counts.items():
+            validate_alias(alias, field_name="candidate alias")
+            _require_non_negative_integer(count, f"candidate invocation count for {alias}")
+        _require_non_negative_integer(self.candidate_switch_count, "candidate_switch_count")
+        _require_non_negative_integer(self.total_invocation_count, "total_invocation_count")
+
+
+@dataclass(frozen=True)
+class ExecutionRoutingRequest:
+    routing_request_version: int
+    execution_id: str
+    project_id: str
+    logical_role: LogicalRole
+    lifecycle_role: LifecycleRole
+    risk: TaskRisk
+    required_capabilities: frozenset[Capability]
+    contributors: tuple[ContributorIdentity, ...]
+    prior_failures: tuple[PriorFailure, ...]
+    escalation_authorized: bool
+    retry_context: RetryContext
+
+    def __post_init__(self) -> None:
+        if type(self.routing_request_version) is not int or self.routing_request_version != 1:
+            raise ValueError("unsupported routing request version")
+        if not isinstance(self.execution_id, str) or not self.execution_id:
+            raise ValueError("execution_id must be a non-empty string")
+        validate_project_id(self.project_id)
+        for name in ("required_capabilities", "contributors", "prior_failures"):
+            _freeze_field(self, name)
+        if not isinstance(self.logical_role, LogicalRole):
+            raise ValueError("logical_role must be a LogicalRole")
+        if not isinstance(self.lifecycle_role, LifecycleRole):
+            raise ValueError("lifecycle_role must be a LifecycleRole")
+        if not isinstance(self.risk, TaskRisk):
+            raise ValueError("risk must be a TaskRisk")
+        if any(not isinstance(item, Capability) for item in self.required_capabilities):
+            raise ValueError("required_capabilities must contain only Capability values")
+        if any(not isinstance(item, ContributorIdentity) for item in self.contributors):
+            raise ValueError("contributors must contain only ContributorIdentity values")
+        if any(not isinstance(item, PriorFailure) for item in self.prior_failures):
+            raise ValueError("prior_failures must contain only PriorFailure values")
+        if not isinstance(self.retry_context, RetryContext):
+            raise ValueError("retry_context must be a RetryContext")
+        if type(self.escalation_authorized) is not bool:
+            raise ValueError("escalation_authorized must be a boolean")
+
+
+@dataclass(frozen=True)
+class AvailabilityRecord:
+    status: AvailabilityStatus
+    reason_code: RoutingReasonCode | None = None
+    retry_at: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, AvailabilityStatus):
+            raise ValueError("status must be an AvailabilityStatus")
+        if self.reason_code is not None and not isinstance(self.reason_code, RoutingReasonCode):
+            raise ValueError("reason_code must be a RoutingReasonCode")
+        if self.status is AvailabilityStatus.READY:
+            if self.reason_code is not None or self.retry_at is not None:
+                raise ValueError("ready availability cannot carry a reason or retry time")
+        if self.retry_at is not None and (not isinstance(self.retry_at, str) or not self.retry_at):
+            raise ValueError("retry_at must be a non-empty supplied value")
+
+
+@dataclass(frozen=True)
+class AvailabilityView:
+    engines: Mapping[str, AvailabilityRecord]
+    providers: Mapping[str, AvailabilityRecord]
+    models: Mapping[str, AvailabilityRecord]
+    adapters: Mapping[str, AvailabilityRecord]
+
+    def __post_init__(self) -> None:
+        for name in ("engines", "providers", "models", "adapters"):
+            _freeze_field(self, name)
+            for alias, record in getattr(self, name).items():
+                validate_alias(alias, field_name=f"{name} alias")
+                if not isinstance(record, AvailabilityRecord):
+                    raise ValueError(f"{name} must contain only AvailabilityRecord values")
+
+
+@dataclass(frozen=True)
+class AdapterCapabilityView:
+    """Installed adapter implementation aliases, without adapter instances or SDK imports."""
+
+    aliases: frozenset[str]
+
+    def __post_init__(self) -> None:
+        _freeze_field(self, "aliases")
+        for alias in self.aliases:
+            validate_alias(alias, field_name="adapter alias")
+
+    def supports(self, adapter_alias: str) -> bool:
+        return adapter_alias in self.aliases
+
+
+@dataclass(frozen=True)
+class CandidateEvaluation:
+    candidate_alias: str
+    candidate_index: int
+    outcome: CandidateEvaluationOutcome
+    reason_codes: tuple[RoutingReasonCode, ...]
+    retry_at: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        validate_alias(self.candidate_alias, field_name="candidate_alias")
+        _require_non_negative_integer(self.candidate_index, "candidate_index")
+        if not isinstance(self.outcome, CandidateEvaluationOutcome):
+            raise ValueError("outcome must be a CandidateEvaluationOutcome")
+        _freeze_field(self, "reason_codes")
+        _freeze_field(self, "retry_at")
+        if any(not isinstance(item, RoutingReasonCode) for item in self.reason_codes):
+            raise ValueError("reason_codes must contain only RoutingReasonCode values")
+        if len(self.reason_codes) != len(set(self.reason_codes)):
+            raise ValueError("candidate reason codes must be unique")
+        if tuple(sorted(self.reason_codes, key=lambda item: item.value)) != self.reason_codes:
+            raise ValueError("candidate reason codes must be deterministically ordered")
+        if tuple(sorted(set(self.retry_at))) != self.retry_at:
+            raise ValueError("candidate retry times must be unique and ordered")
+
+
+@dataclass(frozen=True)
+class SelectedExecutionTarget:
+    logical_role: LogicalRole
+    candidate_alias: str
+    candidate_index: int
+    engine_alias: str
+    engine_kind: EngineKind
+    adapter_alias: str
+    provider_alias: str
+    provider_family: ProviderFamily
+    independence_group: str
+    model_alias: str
+    native_model_id: str
+    billing_mode: BillingMode
+    timeout_seconds: float
+    credential_env_refs: tuple[str, ...]
+    subscription_capacity_shadow_cost: CapacityShadowCost | None
+    effective_required_capabilities: frozenset[Capability]
+    risk: TaskRisk
+    candidate_evaluation: tuple[CandidateEvaluation, ...]
+
+    def __post_init__(self) -> None:
+        for name in (
+            "candidate_alias",
+            "engine_alias",
+            "adapter_alias",
+            "provider_alias",
+            "independence_group",
+            "model_alias",
+        ):
+            validate_alias(getattr(self, name), field_name=name)
+        _require_non_negative_integer(self.candidate_index, "candidate_index")
+        _require_positive(self.timeout_seconds, "timeout_seconds")
+        for name in (
+            "credential_env_refs",
+            "effective_required_capabilities",
+            "candidate_evaluation",
+        ):
+            _freeze_field(self, name)
+
+
+@dataclass(frozen=True)
+class RouteExhaustedDecision:
+    logical_role: LogicalRole
+    on_exhausted_action: ExhaustedBehavior
+    candidate_evaluation: tuple[CandidateEvaluation, ...]
+    effective_required_capabilities: frozenset[Capability]
+    project_allowlist: frozenset[str]
+    recovery_required: bool = False
+
+    def __post_init__(self) -> None:
+        for name in (
+            "candidate_evaluation",
+            "effective_required_capabilities",
+            "project_allowlist",
+        ):
+            _freeze_field(self, name)
+
+
+@dataclass(frozen=True)
+class PreflightProviderRoute:
+    provider_alias: str
+    billing_mode: BillingMode
+    auth_kind: AuthenticationKind
+    credential_env_refs: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        validate_alias(self.provider_alias, field_name="provider_alias")
+        _freeze_field(self, "credential_env_refs")
+
+
+@dataclass(frozen=True)
+class PreflightPlan:
+    adapters: tuple[str, ...]
+    engines: tuple[str, ...]
+    provider_routes: tuple[PreflightProviderRoute, ...]
+    required_startup_roles: tuple[LogicalRole, ...]
+
+    def __post_init__(self) -> None:
+        for name in ("adapters", "engines", "provider_routes", "required_startup_roles"):
+            _freeze_field(self, name)
+
+
+@dataclass(frozen=True)
+class RoleReadiness:
+    logical_role: LogicalRole
+    required_at_startup: bool
+    available: bool
+    candidate_evaluation: tuple[CandidateEvaluation, ...]
+
+    def __post_init__(self) -> None:
+        _freeze_field(self, "candidate_evaluation")
+
+
+@dataclass(frozen=True)
+class OperationalReadinessReport:
+    ready: bool
+    roles: tuple[RoleReadiness, ...]
+    errors: tuple[ConfigDiagnostic, ...]
+
+    def __post_init__(self) -> None:
+        _freeze_field(self, "roles")
+        _freeze_field(self, "errors")
+
+
+ResolutionResult = SelectedExecutionTarget | RouteExhaustedDecision

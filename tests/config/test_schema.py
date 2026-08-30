@@ -47,7 +47,7 @@ BASE = ROOT / "config" / "control-plane.yaml"
         (ShadowCostBasis, {"per_execution", "per_active_minute", "per_active_hour"}),
         (QualificationStatus, {"unassessed", "provisional", "qualified", "disqualified"}),
         (CandidateActivation, {"normal", "fallback_only", "escalation_only"}),
-        (FallbackCondition, {"disabled", "unavailable", "misconfigured", "circuit_open", "transient_failure", "timeout", "capacity_exhausted", "billing_unavailable", "qualification_unavailable"}),
+        (FallbackCondition, {"disabled", "unavailable", "misconfigured", "cooldown", "circuit_open", "transient_failure", "timeout", "capacity_exhausted", "billing_unavailable", "qualification_unavailable", "adapter_unavailable", "project_disallowed", "risk_disallowed", "capability_mismatch", "independence_conflict", "engine_provider_mismatch", "billing_mode_unsupported"}),
         (RetryableFailureKind, {"provider_transient", "timeout"}),
         (ExhaustedBehavior, {"provider_wait", "block", "escalate"}),
         (EnvironmentValueType, {"string", "integer", "number", "boolean", "string_array"}),

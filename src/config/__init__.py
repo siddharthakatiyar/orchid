@@ -1,12 +1,65 @@
-"""Typed, provider-neutral control-plane configuration."""
+"""Typed, provider-neutral control-plane configuration and pure routing."""
 
 from .loader import ConfigError, load_configuration
-from .schema import ControlPlaneConfig, LoadedConfiguration, to_primitive
+from .resolver import (
+    ResolverInputError,
+    build_preflight_plan,
+    build_ready_availability_view,
+    resolve_execution_target,
+    validate_operational_readiness,
+)
+from .schema import (
+    AdapterCapabilityView,
+    AvailabilityRecord,
+    AvailabilityStatus,
+    AvailabilityView,
+    CandidateEvaluation,
+    CandidateEvaluationOutcome,
+    ContributorIdentity,
+    ControlPlaneConfig,
+    ExecutionRoutingRequest,
+    LifecycleRole,
+    LoadedConfiguration,
+    OperationalReadinessReport,
+    PreflightPlan,
+    PriorFailure,
+    ResolutionResult,
+    RetryContext,
+    RouteExhaustedDecision,
+    RoutingReasonCode,
+    SelectedExecutionTarget,
+    to_primitive,
+)
+from .validation import require_valid_cross_catalog, validate_cross_catalog
 
 __all__ = [
+    "AdapterCapabilityView",
+    "AvailabilityRecord",
+    "AvailabilityStatus",
+    "AvailabilityView",
+    "CandidateEvaluation",
+    "CandidateEvaluationOutcome",
     "ConfigError",
+    "ContributorIdentity",
     "ControlPlaneConfig",
+    "ExecutionRoutingRequest",
+    "LifecycleRole",
     "LoadedConfiguration",
+    "OperationalReadinessReport",
+    "PreflightPlan",
+    "PriorFailure",
+    "ResolutionResult",
+    "ResolverInputError",
+    "RetryContext",
+    "RouteExhaustedDecision",
+    "RoutingReasonCode",
+    "SelectedExecutionTarget",
+    "build_preflight_plan",
+    "build_ready_availability_view",
     "load_configuration",
+    "require_valid_cross_catalog",
+    "resolve_execution_target",
     "to_primitive",
+    "validate_cross_catalog",
+    "validate_operational_readiness",
 ]
