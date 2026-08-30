@@ -101,6 +101,25 @@ class WorktreeManagerTests(unittest.TestCase):
         stale = self.manager.stale_worktrees()
         self.assertEqual([item.record.task_id for item in stale], ["CP-103"])
 
+    def test_review_read_only_policy_does_not_chmod_symlink_targets(self) -> None:
+        outside = Path(self.temporary_directory.name) / "outside.txt"
+        outside.write_text("must remain writable\n", encoding="utf-8")
+        outside.chmod(0o600)
+        (self.repo / "outside-link").symlink_to(outside)
+        self.git("add", "outside-link")
+        self.git("commit", "-m", "add symlink fixture")
+        candidate = self.git("rev-parse", "HEAD").stdout.strip()
+
+        self.manager.create_execution_worktree(
+            task_id="CP-104",
+            execution_id="review-1",
+            role="review",
+            base_sha=candidate,
+        )
+        self.manager.make_execution_read_only("CP-104", "review-1")
+
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o600)
+
     def git(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["git", "-C", str(self.repo), *args],

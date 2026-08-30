@@ -14,6 +14,7 @@ from .worker import CONTRACT_VERSION, ContractValidationError, WORKER_OUTPUT_SCH
 
 
 _FULL_SHA = re.compile(r"^[0-9a-f]{40,64}$")
+_SAFE_TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _REQUIRED_FIELDS = {
     "contract_version",
     "task_id",
@@ -77,6 +78,10 @@ def validate_task_contract(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise ContractValidationError("unsupported task contract version")
     for name in ("task_id", "project_id", "default_branch", "objective"):
         _non_empty_string(name, task[name])
+    if not _SAFE_TASK_ID.fullmatch(task["task_id"]) or ".." in task["task_id"]:
+        raise ContractValidationError(
+            "task task_id must be safe for the required branch and worktree names"
+        )
     repo_path = Path(_non_empty_string("repo_path", task["repo_path"]))
     if not repo_path.is_absolute():
         raise ContractValidationError("task repo_path must be absolute")

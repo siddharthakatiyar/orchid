@@ -125,7 +125,11 @@ class ProviderRequest:
         if self.model_class not in {"cheap", "strong"}:
             raise ContractValidationError("model_class must be cheap or strong")
         output = self.output_path or self.worker.worktree_path / ".orchid" / "worker-output.json"
-        object.__setattr__(self, "output_path", Path(output).resolve())
+        resolved_output = Path(output).resolve()
+        worktree = self.worker.worktree_path
+        if resolved_output == worktree or worktree not in resolved_output.parents:
+            raise ContractValidationError("provider output_path must stay inside the assigned worktree")
+        object.__setattr__(self, "output_path", resolved_output)
 
 
 @dataclass(frozen=True)

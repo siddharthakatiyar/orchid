@@ -14,6 +14,7 @@ from contracts import (
     NormalizedOutcome,
     ProviderExecutionResult,
     ProviderRequest,
+    ProviderUsage,
     validate_worker_output,
 )
 from .registry import ProviderRegistry
@@ -52,6 +53,9 @@ class ProviderGateway:
         if request.model_class not in identity.qualified_model_classes:
             return ProviderExecutionResult(NormalizedOutcome.NEEDS_HUMAN, _finished(audit),
                                            failure_reason="model_class_not_qualified")
+        if request.model_class not in identity.model_by_class:
+            return ProviderExecutionResult(NormalizedOutcome.NEEDS_HUMAN, _finished(audit),
+                                           failure_reason="model_class_not_configured")
         preflight = adapter.preflight()
         if preflight.status != "ready":
             return ProviderExecutionResult(NormalizedOutcome.NEEDS_HUMAN, _finished(audit),
@@ -71,8 +75,41 @@ class ProviderGateway:
             executor.shutdown(wait=True, cancel_futures=True)
             return ProviderExecutionResult(NormalizedOutcome.FAILED, _finished(audit), failure_reason=f"adapter_error:{type(exc).__name__}")
         executor.shutdown(wait=True, cancel_futures=True)
+        if not isinstance(raw, ProviderExecutionResult) or not isinstance(raw.outcome, NormalizedOutcome):
+            return ProviderExecutionResult(
+                NormalizedOutcome.INVALID_OUTPUT,
+                _finished(audit),
+                failure_reason="invalid_provider_result",
+            )
+        if not isinstance(raw.usage, ProviderUsage):
+            return ProviderExecutionResult(
+                NormalizedOutcome.INVALID_OUTPUT,
+                _finished(audit),
+                failure_reason="invalid_provider_usage",
+            )
+        for output_path in (raw.stdout_path, raw.stderr_path):
+            if output_path is not None and not Path(output_path).is_file():
+                return ProviderExecutionResult(
+                    NormalizedOutcome.INVALID_OUTPUT,
+                    _finished(audit),
+                    failure_reason="invalid_provider_artifact_path",
+                )
+        # Provider/model identity is control-plane configuration. Never accept
+        # adapter-returned audit identity as authority: doing so lets a review
+        # adapter forge organizational independence.
+        raw = replace(raw, audit=_finished(audit))
         if raw.outcome is not NormalizedOutcome.SUCCESS:
-            return replace(raw, audit=_finished(raw.audit))
+            return replace(raw, worker_output=None)
+        if raw.exit_code is not None and raw.exit_code != 0:
+            return ProviderExecutionResult(
+                NormalizedOutcome.INVALID_OUTPUT,
+                raw.audit,
+                failure_reason="success_with_nonzero_exit",
+                exit_code=raw.exit_code,
+                stdout_path=raw.stdout_path,
+                stderr_path=raw.stderr_path,
+                usage=raw.usage,
+            )
         try:
             output = raw.worker_output
             if output is None:
@@ -84,4 +121,11 @@ class ProviderGateway:
             return ProviderExecutionResult(NormalizedOutcome.INVALID_OUTPUT, _finished(audit),
                                            failure_reason=f"invalid_worker_output:{type(exc).__name__}", exit_code=raw.exit_code,
                                            stdout_path=raw.stdout_path, stderr_path=raw.stderr_path, usage=raw.usage)
-        return replace(raw, audit=_finished(raw.audit), worker_output=output)
+        if output.status != "completed":
+            return replace(
+                raw,
+                outcome=NormalizedOutcome.FAILED,
+                worker_output=output,
+                failure_reason=f"worker_{output.status}",
+            )
+        return replace(raw, worker_output=output)

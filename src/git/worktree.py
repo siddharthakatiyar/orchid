@@ -299,11 +299,13 @@ class WorktreeManager:
             relative = child.relative_to(record.path)
             if relative.parts and relative.parts[0] == ".orchid":
                 continue
+            # chmod follows symlinks on supported platforms. A candidate may
+            # legitimately contain a symlink, but making a review checkout
+            # read-only must never mutate its out-of-worktree target.
+            if child.is_symlink():
+                continue
             mode = child.stat().st_mode
-            if child.is_dir():
-                child.chmod(mode & ~0o222)
-            else:
-                child.chmod(mode & ~0o222)
+            child.chmod(mode & ~0o222)
         record.path.chmod(record.path.stat().st_mode & ~0o222)
         return record
 

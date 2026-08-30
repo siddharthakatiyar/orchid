@@ -41,6 +41,18 @@ class DeterministicIntegrator:
         prior = self.store.get_integration_result(task_id)
         if prior is not None and prior["candidate_sha"] == candidate_sha:
             return prior
+        if self._cancelled(task_id, cancellation):
+            return self._record(
+                task,
+                candidate_sha,
+                expected_default_sha,
+                None,
+                "cancelled",
+                False,
+                False,
+                False,
+                {},
+            )
         self.store.acquire_integration_lock(task_id, execution_id)
         try:
             record = self.worktrees.create_execution_worktree(
@@ -125,6 +137,18 @@ class DeterministicIntegrator:
                     False,
                     {"test_result_ids": [test["id"] for test in tests]},
                 )
+            if self._cancelled(task_id, cancellation):
+                return self._record(
+                    task,
+                    candidate_sha,
+                    expected_default_sha,
+                    integrated_sha,
+                    "cancelled",
+                    True,
+                    False,
+                    False,
+                    {"test_result_ids": [test["id"] for test in tests]},
+                )
 
             current_default = self._git(
                 self.worktrees.repo_path,
@@ -190,9 +214,28 @@ class DeterministicIntegrator:
                         cwd=self.worktrees.repo_path,
                         timeout_seconds=60,
                     )
-                    merge_result = self.runner.wait(merge, timeout_seconds=65)
+                    while True:
+                        merge_result = self.runner.poll(merge)
+                        if merge_result is not None:
+                            break
+                        if self._cancelled(task_id, cancellation):
+                            merge_result = self.runner.cancel(merge)
+                            break
+                        time.sleep(0.01)
                     fast_forwarded = merge_result.state is ProcessState.SUCCEEDED
                 else:
+                    if self._cancelled(task_id, cancellation):
+                        return self._record(
+                            task,
+                            candidate_sha,
+                            expected_default_sha,
+                            integrated_sha,
+                            "cancelled",
+                            True,
+                            False,
+                            False,
+                            {"test_result_ids": [test["id"] for test in tests]},
+                        )
                     update = subprocess.run(
                         [
                             "git",
@@ -255,6 +298,13 @@ class DeterministicIntegrator:
                 "details": dict(details),
             }
         )
+
+    def _cancelled(self, task_id: str, cancellation: CancellationToken) -> bool:
+        if cancellation.cancelled:
+            return True
+        if self.store.get_control_mode()["mode"] != "RUNNING":
+            return True
+        return self.store.get_task(task_id)["state"] != "INTEGRATION"
 
     @staticmethod
     def _git(repo: Path, *args: str) -> str:

@@ -610,10 +610,22 @@ class StateStore:
         if not all(isinstance(finding, Mapping) for finding in findings_list):
             raise ValidationError("findings must contain JSON objects")
         inferred_blocking = sum(1 for finding in findings_list if finding.get("blocking") is True)
+        if any(
+            finding.get("severity") in {"critical", "major"}
+            and finding.get("blocking") is not True
+            for finding in findings_list
+        ):
+            raise ValidationError("critical and major review findings must be blocking")
         if blocking_count is None:
             blocking_count = inferred_blocking
         if blocking_count < 0:
             raise ValidationError("blocking_count must be zero or greater")
+        if blocking_count != inferred_blocking:
+            raise ValidationError("blocking_count must match the persisted findings")
+        if verdict == "APPROVED" and blocking_count != 0:
+            raise ValidationError("an approved review cannot contain blocking findings")
+        if candidate_sha is None or not _GIT_SHA_RE.fullmatch(candidate_sha):
+            raise ValidationError("a review requires a full candidate_sha")
         if execution_id is not None:
             self._require_non_empty("execution_id", execution_id)
         if reviewer_org is not None:
@@ -625,7 +637,7 @@ class StateStore:
                 raise ValidationError("a review must cite its persisted review execution")
             execution = conn.execute(
                 """
-                SELECT id, role, provider_org FROM executions
+                SELECT id, role, status, provider_org, input_sha, output_sha FROM executions
                  WHERE id = ? AND task_id = ?
                 """,
                 (execution_id, task_id),
@@ -634,6 +646,10 @@ class StateStore:
                 raise NotFoundError(f"execution {execution_id} does not belong to task {task_id}")
             if execution["role"].casefold() != "review":
                 raise ValidationError("a review must cite an execution whose role is review")
+            if execution["status"].casefold() != "succeeded":
+                raise ValidationError("a review must cite a successful review execution")
+            if execution["input_sha"] != candidate_sha or execution["output_sha"] != candidate_sha:
+                raise ValidationError("review execution input and output must match candidate_sha")
             execution_org = execution["provider_org"]
             if not execution_org:
                 raise ValidationError("a review execution must persist its provider organization")
@@ -1192,7 +1208,16 @@ class StateStore:
                 "SELECT * FROM supervisor_test_results WHERE id = ?", (result["id"],)
             ).fetchone()
             if row is not None:
-                return self._test_result_from_row(row)
+                existing = self._test_result_from_row(row)
+                expected = {
+                    key: list(value) if key == "command" else value
+                    for key, value in result.items()
+                    if key in required
+                }
+                observed = {key: existing[key] for key in required}
+                if observed != expected:
+                    raise ValidationError(f"test result id {result['id']!r} was reused")
+                return existing
             conn.execute(
                 """
                 INSERT INTO supervisor_test_results(
@@ -1266,6 +1291,24 @@ class StateStore:
         details = result.get("details", {})
         if not isinstance(details, Mapping):
             raise ValidationError("integration result details must be an object")
+        for name in ("candidate_sha", "previous_default_sha"):
+            if not _GIT_SHA_RE.fullmatch(str(result[name])):
+                raise ValidationError(f"integration result {name} must be a full git object id")
+        if result["integrated_sha"] is not None and not _GIT_SHA_RE.fullmatch(
+            str(result["integrated_sha"])
+        ):
+            raise ValidationError("integration result integrated_sha must be a full git object id or null")
+        for name in ("tests_passed", "fast_forwarded", "default_head_verified"):
+            if not isinstance(result[name], bool):
+                raise ValidationError(f"integration result {name} must be a boolean")
+        if result["default_head_verified"] and not (
+            result["tests_passed"]
+            and result["fast_forwarded"]
+            and result["integrated_sha"] is not None
+        ):
+            raise ValidationError(
+                "verified default head requires tests, fast-forward, and an integrated SHA"
+            )
 
         def operation(conn: sqlite3.Connection) -> dict[str, Any]:
             self._task_row(conn, str(result["task_id"]))
@@ -1274,7 +1317,24 @@ class StateStore:
                 (result["task_id"], result["candidate_sha"]),
             ).fetchone()
             if existing is not None:
-                return self._integration_from_row(existing)
+                observed = self._integration_from_row(existing)
+                expected = {
+                    "id": result["id"],
+                    "task_id": result["task_id"],
+                    "candidate_sha": result["candidate_sha"],
+                    "previous_default_sha": result["previous_default_sha"],
+                    "integrated_sha": result["integrated_sha"],
+                    "rebase_status": result["rebase_status"],
+                    "tests_passed": result["tests_passed"],
+                    "fast_forwarded": result["fast_forwarded"],
+                    "default_head_verified": result["default_head_verified"],
+                    "details": dict(details),
+                }
+                if any(observed[key] != value for key, value in expected.items()):
+                    raise ValidationError(
+                        "integration result candidate was reused for different evidence"
+                    )
+                return observed
             conn.execute(
                 """
                 INSERT INTO integration_results(
@@ -1500,6 +1560,27 @@ class StateStore:
             raise ValidationError("REVIEW -> INTEGRATION requires a persisted review")
         if review["verdict"] != "APPROVED" or review["blocking_count"] != 0:
             raise ValidationError("REVIEW -> INTEGRATION requires an approved non-blocking review")
+        candidate = conn.execute(
+            """
+            SELECT output_sha FROM executions
+             WHERE task_id = ?
+               AND lower(role) IN ('implement', 'implementation', 'revise')
+               AND lower(status) = 'succeeded'
+             ORDER BY started_at DESC, id DESC LIMIT 1
+            """,
+            (task_id,),
+        ).fetchone()
+        if candidate is None or not candidate["output_sha"]:
+            raise ValidationError("REVIEW -> INTEGRATION requires a successful candidate execution")
+        reviewed_candidate = conn.execute(
+            """
+            SELECT candidate_sha FROM reviews
+             WHERE task_id = ? ORDER BY created_at DESC, id DESC LIMIT 1
+            """,
+            (task_id,),
+        ).fetchone()
+        if reviewed_candidate["candidate_sha"] != candidate["output_sha"]:
+            raise ValidationError("review does not match the current implementation candidate")
         implementation_orgs = {
             row["provider_org"]
             for row in conn.execute(

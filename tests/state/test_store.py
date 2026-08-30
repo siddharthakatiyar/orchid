@@ -83,6 +83,7 @@ class StateStoreTestCase(unittest.TestCase):
             model="review-model",
             external_id=f"{task_id}-review-1",
             input_sha=CANDIDATE_SHA,
+            output_sha=CANDIDATE_SHA,
         )
         self.store.record_review(
             task_id,
@@ -202,14 +203,71 @@ class StateStoreTestCase(unittest.TestCase):
             provider="review-provider",
             provider_org="same-org",
             external_id="review-run",
+            input_sha=CANDIDATE_SHA,
+            output_sha=CANDIDATE_SHA,
         )
         self.store.record_review(
-            "CP-review", verdict="APPROVED", execution_id=review_execution["id"]
+            "CP-review",
+            verdict="APPROVED",
+            execution_id=review_execution["id"],
+            candidate_sha=CANDIDATE_SHA,
         )
 
         with self.assertRaises(ValidationError):
             self.store.transition_task(
                 "CP-review", TaskState.INTEGRATION, evidence=evidence("integration")
+            )
+
+    def test_review_of_stale_candidate_cannot_approve_current_candidate(self) -> None:
+        task_id = "CP-stale-review"
+        stale_sha = "e" * 40
+        self.create_task(task_id)
+        self.ready_task(task_id)
+        claim = self.store.claim_task(task_id, "worker-1")
+        attempt_id = claim["claim"]["attempt_id"]  # type: ignore[index]
+        self.store.record_execution(
+            task_id,
+            attempt_id,
+            role="implement",
+            status="succeeded",
+            provider_org="implementation-org",
+            external_id="implementation-current",
+            input_sha=BASE_SHA,
+            output_sha=CANDIDATE_SHA,
+        )
+        self.store.transition_task(task_id, TaskState.SELF_TEST, evidence=evidence("self-test"))
+        self.store.transition_task(task_id, TaskState.REVIEW, evidence=evidence("review"))
+        review_execution = self.store.record_execution(
+            task_id,
+            attempt_id,
+            role="review",
+            status="succeeded",
+            provider_org="independent-org",
+            external_id="review-stale",
+            input_sha=stale_sha,
+            output_sha=stale_sha,
+        )
+        self.store.record_review(
+            task_id,
+            verdict="APPROVED",
+            execution_id=review_execution["id"],
+            candidate_sha=stale_sha,
+        )
+        self.store.plan_action(
+            action_id="action-stale-approval",
+            idempotency_key="stale-approval",
+            task_id=task_id,
+            kind="APPROVE_INTEGRATION",
+            from_state="REVIEW",
+            to_state="INTEGRATION",
+            candidate_sha=stale_sha,
+            reason_code="stale_fixture",
+            evidence=evidence("stale-approval"),
+        )
+
+        with self.assertRaises(ValidationError):
+            self.store.transition_task(
+                task_id, TaskState.INTEGRATION, evidence=evidence("integration")
             )
 
     def test_concurrent_claims_allow_exactly_one_worker(self) -> None:
@@ -340,6 +398,29 @@ class StateStoreTestCase(unittest.TestCase):
             "CP-6", TaskState.SELF_TEST, evidence=evidence("after-restart")
         )
         self.assertEqual(next_state["state"], TaskState.SELF_TEST.value)
+
+    def test_test_result_id_cannot_be_reused_for_different_evidence(self) -> None:
+        self.create_task("CP-test-evidence")
+        result = {
+            "id": "test-result-stable-id",
+            "task_id": "CP-test-evidence",
+            "stage": "candidate",
+            "candidate_sha": CANDIDATE_SHA,
+            "test_id": "unit",
+            "command": ["python", "-m", "unittest"],
+            "status": "succeeded",
+            "exit_code": 0,
+            "duration_seconds": 1.0,
+            "stdout_path": "/tmp/stdout",
+            "stdout_sha256": "c" * 64,
+            "stderr_path": "/tmp/stderr",
+            "stderr_sha256": "d" * 64,
+        }
+        self.store.record_test_result(result)
+
+        changed = {**result, "candidate_sha": "e" * 40}
+        with self.assertRaises(ValidationError):
+            self.store.record_test_result(changed)
 
 
 if __name__ == "__main__":

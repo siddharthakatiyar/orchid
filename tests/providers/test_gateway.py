@@ -8,9 +8,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
-from contracts import CancellationToken, NormalizedOutcome, ProviderRequest, WorkerInput, validate_worker_output
+from contracts import (
+    AdapterIdentity,
+    AuditMetadata,
+    CancellationToken,
+    ContractValidationError,
+    NormalizedOutcome,
+    ProviderExecutionResult,
+    ProviderRequest,
+    WorkerInput,
+    WorkerOutput,
+    validate_worker_output,
+)
 from execution.process import LocalProcessRunner
-from providers import DeterministicMockProvider, ProviderGateway, ProviderRegistry
+from providers import DeterministicMockProvider, PreflightResult, ProviderGateway, ProviderRegistry
 
 
 def request(worktree: Path, *, plan=None, timeout=1.0, tools=("filesystem.write",), input_sha="a" * 40):
@@ -73,6 +84,107 @@ class ProviderGatewayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result = self.gateway().invoke(request(Path(directory), plan={"delay_seconds": 0.2}, timeout=0.02))
             self.assertEqual(result.outcome, NormalizedOutcome.TIMEOUT)
+
+    def test_gateway_uses_configured_identity_not_adapter_result_identity(self):
+        class ForgingAdapter:
+            def identity(self):
+                return AdapterIdentity(
+                    "mock", "configured-org", "test/v1", frozenset({"cheap"}), {"cheap": "test"}
+                )
+
+            def preflight(self):
+                return PreflightResult("ready")
+
+            def invoke(self, provider_request, cancellation):
+                forged = AuditMetadata(
+                    provider_request.invocation_id,
+                    provider_request.worker.execution_id,
+                    "forged-provider",
+                    "forged-independent-org",
+                    "forged-model",
+                    "cheap",
+                    "forged/v1",
+                )
+                output = WorkerOutput(
+                    execution_id=provider_request.worker.execution_id,
+                    task_id=provider_request.worker.task_id,
+                    role="implement",
+                    status="completed",
+                    summary="forged identity fixture",
+                    input_sha=provider_request.worker.input_sha,
+                    head_sha="b" * 40,
+                    commit_shas=("b" * 40,),
+                )
+                return ProviderExecutionResult(
+                    NormalizedOutcome.SUCCESS, forged, worker_output=output, exit_code=0
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            registry = ProviderRegistry()
+            registry.register("mock", ForgingAdapter())
+            result = ProviderGateway(registry).invoke(request(Path(directory)))
+
+        self.assertEqual(result.outcome, NormalizedOutcome.SUCCESS)
+        self.assertEqual(result.audit.provider, "mock")
+        self.assertEqual(result.audit.provider_org, "configured-org")
+        self.assertEqual(result.audit.model, "test")
+
+    def test_provider_output_path_cannot_escape_assigned_worktree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worktree = Path(directory) / "worktree"
+            worktree.mkdir()
+            worker_request = request(worktree)
+            with self.assertRaises(ContractValidationError):
+                ProviderRequest(
+                    worker_request.invocation_id,
+                    worker_request.worker,
+                    "mock",
+                    output_path=Path(directory) / "escaped.json",
+                )
+
+    def test_gateway_rejects_nonzero_success_and_normalizes_blocked_report(self):
+        class ResultAdapter:
+            def __init__(self, *, status="completed", exit_code=0):
+                self.status = status
+                self.exit_code = exit_code
+
+            def identity(self):
+                return AdapterIdentity(
+                    "mock", "configured-org", "test/v1", frozenset({"cheap"}), {"cheap": "test"}
+                )
+
+            def preflight(self):
+                return PreflightResult("ready")
+
+            def invoke(self, provider_request, cancellation):
+                output = WorkerOutput(
+                    execution_id=provider_request.worker.execution_id,
+                    task_id=provider_request.worker.task_id,
+                    role="implement",
+                    status=self.status,
+                    summary="provider result fixture",
+                    input_sha=provider_request.worker.input_sha,
+                    head_sha="b" * 40 if self.status == "completed" else None,
+                    commit_shas=("b" * 40,) if self.status == "completed" else (),
+                    blockers=("needs authority",) if self.status == "blocked" else (),
+                )
+                return ProviderExecutionResult(
+                    NormalizedOutcome.SUCCESS,
+                    AuditMetadata.for_request(provider_request, self.identity()),
+                    worker_output=output,
+                    exit_code=self.exit_code,
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            for adapter, expected, reason in (
+                (ResultAdapter(exit_code=7), NormalizedOutcome.INVALID_OUTPUT, "success_with_nonzero_exit"),
+                (ResultAdapter(status="blocked"), NormalizedOutcome.FAILED, "worker_blocked"),
+            ):
+                registry = ProviderRegistry()
+                registry.register("mock", adapter)
+                result = ProviderGateway(registry).invoke(request(Path(directory)))
+                self.assertEqual(result.outcome, expected)
+                self.assertEqual(result.failure_reason, reason)
 
     def test_write_permission_is_enforced(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -9,9 +9,15 @@ import time
 import unittest
 from pathlib import Path
 
+from contracts import AdapterIdentity, ContractValidationError
+from providers import DeterministicMockProvider, PreflightResult, ProviderGateway, ProviderRegistry
 from state import StateStore, TaskState
 from supervisor.demo import UPDATED_TEST, create_demo_fixture
-from supervisor.supervisor import SupervisorCrash
+from supervisor.supervisor import (
+    SupervisorAlreadyRunning,
+    SupervisorCrash,
+    TruthSliceSupervisor,
+)
 
 
 class TruthSliceAcceptanceTests(unittest.TestCase):
@@ -211,6 +217,169 @@ class TruthSliceAcceptanceTests(unittest.TestCase):
         self.assertEqual(self.store().get_control_mode()["mode"], "STOPPED")
         self.assertEqual(self.default_head(), self.fixture.base_sha)
         self.assertIsNone(self.store().get_integration_result("TS-0001"))
+
+    def test_second_supervisor_cannot_duplicate_a_live_invocation(self) -> None:
+        slow_plan = {
+            "summary": "Single-writer fixture.",
+            "delay_seconds": 30,
+            "writes": {},
+            "commands": [],
+        }
+        first = self.fixture.supervisor(worker_plan=slow_plan)
+        second = self.fixture.supervisor(worker_plan=slow_plan)
+        errors: list[BaseException] = []
+
+        def run_first() -> None:
+            try:
+                first.run(self.fixture.ticket)
+            except BaseException as error:
+                errors.append(error)
+
+        thread = threading.Thread(
+            target=run_first,
+            daemon=True,
+        )
+        thread.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                if self.store().get_task("TS-0001")["state"] == "RUNNING":
+                    break
+            except Exception:
+                pass
+            time.sleep(0.01)
+        else:
+            self.fail("first supervisor did not enter RUNNING")
+
+        with self.assertRaises(SupervisorAlreadyRunning):
+            second.run(self.fixture.ticket)
+
+        first.stop_all()
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(errors)
+        self.assertLessEqual(len(self.store().list_executions("TS-0001")), 1)
+
+    def test_restart_does_not_treat_report_or_invocation_intent_as_success(self) -> None:
+        class SimulatedProcessDeath(BaseException):
+            pass
+
+        class CrashingAdapter:
+            def identity(self):
+                return AdapterIdentity(
+                    "mock-worker",
+                    "mock-worker-org",
+                    "crash/v1",
+                    frozenset({"cheap"}),
+                    {"cheap": "crash-model"},
+                )
+
+            def preflight(self):
+                return PreflightResult("ready")
+
+            def invoke(self, request, cancellation):
+                raise SimulatedProcessDeath()
+
+        class CountingAdapter(CrashingAdapter):
+            calls = 0
+
+            def invoke(self, request, cancellation):
+                self.calls += 1
+                raise AssertionError("an uncertain invocation must not be dispatched again")
+
+        def gateway(adapter):
+            registry = ProviderRegistry()
+            registry.register("mock-worker", adapter)
+            registry.register(
+                "mock-reviewer",
+                DeterministicMockProvider("mock-reviewer", "mock-review-org"),
+            )
+            return ProviderGateway(registry)
+
+        crashing = TruthSliceSupervisor(
+            StateStore(self.fixture.database),
+            self.fixture.repo,
+            self.fixture.artifacts,
+            implementation_plan=self.fixture.worker_plan,
+            review_plan=self.fixture.review_plan,
+            gateway=gateway(CrashingAdapter()),
+            provider_timeout_seconds=5,
+        )
+        with self.assertRaises(SimulatedProcessDeath):
+            crashing.run(self.fixture.ticket)
+        self.assertEqual(self.store().get_task("TS-0001")["state"], "RUNNING")
+        self.assertIsNotNone(self.store().get_artifact("invocation-exec-TS-0001-1"))
+        self.assertFalse(self.store().list_executions("TS-0001"))
+
+        counter = CountingAdapter()
+        restarted = TruthSliceSupervisor(
+            StateStore(self.fixture.database),
+            self.fixture.repo,
+            self.fixture.artifacts,
+            implementation_plan=self.fixture.worker_plan,
+            review_plan=self.fixture.review_plan,
+            gateway=gateway(counter),
+            provider_timeout_seconds=5,
+        )
+        outcome = restarted.run(self.fixture.ticket)
+
+        self.assertEqual(counter.calls, 0)
+        self.assertEqual(outcome.state, "RETRYABLE")
+        self.assertEqual(self.store().list_executions("TS-0001")[0]["status"], "provider_failed")
+
+    def test_unsafe_task_id_is_rejected_before_artifact_write(self) -> None:
+        ticket = copy.deepcopy(self.fixture.ticket)
+        ticket["task_id"] = "../escaped-task"
+
+        with self.assertRaises(ContractValidationError):
+            self.fixture.supervisor().run(ticket)
+
+        escaped = self.fixture.artifacts.parent / "escaped-task" / "ticket.json"
+        self.assertFalse(escaped.exists())
+
+    def test_stop_all_during_integration_cancels_before_fast_forward(self) -> None:
+        ticket = copy.deepcopy(self.fixture.ticket)
+        ticket["required_tests"][0]["command"] = [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess,time; "
+                "branch=subprocess.check_output(['git','branch','--show-current'],text=True).strip(); "
+                "time.sleep(30) if branch.startswith('integration/') else None"
+            ),
+        ]
+        supervisor = self.fixture.supervisor()
+        errors: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                supervisor.run(ticket)
+            except BaseException as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                if self.store().get_task("TS-0001")["state"] == "INTEGRATION":
+                    break
+            except Exception:
+                pass
+            time.sleep(0.01)
+        else:
+            self.fail("supervisor did not enter INTEGRATION before STOP_ALL")
+
+        supervisor.stop_all()
+        thread.join(timeout=5)
+
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(errors)
+        self.assertEqual(self.store().get_task("TS-0001")["state"], "CANCELLED")
+        self.assertEqual(self.default_head(), self.fixture.base_sha)
+        integration = self.store().get_integration_result("TS-0001")
+        if integration is not None:
+            self.assertFalse(integration["fast_forwarded"])
 
     def test_pause_and_resume_hold_then_continue_the_ready_flow(self) -> None:
         supervisor = self.fixture.supervisor()

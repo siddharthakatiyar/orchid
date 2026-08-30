@@ -185,7 +185,20 @@ class DeterministicVerifier:
                 continue
             test_id = str(test["test_id"])
             if test_id in existing:
-                results.append(existing[test_id])
+                recovered = existing[test_id]
+                if list(recovered["command"]) != list(test["command"]):
+                    raise RuntimeError(
+                        f"persisted test command does not match ticket for {stage}:{test_id}"
+                    )
+                for path_key, hash_key in (
+                    ("stdout_path", "stdout_sha256"),
+                    ("stderr_path", "stderr_sha256"),
+                ):
+                    if self.file_sha256(recovered[path_key]) != recovered[hash_key]:
+                        raise RuntimeError(
+                            f"persisted test artifact hash mismatch for {stage}:{test_id}"
+                        )
+                results.append(recovered)
                 continue
             if cancellation.cancelled:
                 break
@@ -203,7 +216,7 @@ class DeterministicVerifier:
                     break
                 time.sleep(0.01)
             result = {
-                "id": f"test-{task['task_id']}-{stage}-{candidate_sha[:12]}-{test_id}",
+                "id": f"test-{task['task_id']}-{stage}-{candidate_sha}-{test_id}",
                 "task_id": task["task_id"],
                 "stage": stage,
                 "candidate_sha": candidate_sha,

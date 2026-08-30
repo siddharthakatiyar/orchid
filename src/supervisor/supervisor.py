@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import fcntl
+import os
 import subprocess
 import threading
 import time
@@ -13,6 +15,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from contracts import (
+    AuditMetadata,
     CancellationToken,
     NormalizedOutcome,
     ProviderExecutionResult,
@@ -35,6 +38,10 @@ from .verification import DeterministicVerifier
 
 class SupervisorCrash(RuntimeError):
     """Deterministic test hook that simulates termination after a durable stage."""
+
+
+class SupervisorAlreadyRunning(RuntimeError):
+    """Raised when a second writer tries to drive the same durable store."""
 
 
 @dataclass(frozen=True)
@@ -113,6 +120,25 @@ class TruthSliceSupervisor:
 
     def run(self, ticket: Mapping[str, Any]) -> SupervisorOutcome:
         """Create/load and advance one ticket until success or a safe stopping state."""
+
+        lock_path = self.store.database_path.resolve().with_name(
+            f"{self.store.database_path.name}.supervisor.lock"
+        )
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+        descriptor = os.open(lock_path, flags, 0o600)
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise SupervisorAlreadyRunning(
+                    f"another supervisor is already driving {self.store.database_path}"
+                ) from exc
+            return self._run_owned(ticket)
+        finally:
+            os.close(descriptor)
+
+    def _run_owned(self, ticket: Mapping[str, Any]) -> SupervisorOutcome:
+        """Advance a ticket while holding the process-level single-writer lease."""
 
         task = validate_task_contract(ticket)
         if Path(task["repo_path"]).resolve() != self.repo_path:
@@ -758,6 +784,8 @@ class TruthSliceSupervisor:
             )
         finally:
             self._unregister_token(execution_id)
+        if self.store.get_task(task_id)["state"] == TaskState.CANCELLED.value:
+            return "STOP_ALL"
         integration_artifact = self.store.record_artifact(
             artifact_id=f"integration-result-{task_id}-{candidate[:12]}",
             task_id=task_id,
@@ -877,57 +905,85 @@ class TruthSliceSupervisor:
         artifact_id = f"execution-result-{request.worker.execution_id}"
         existing = self.store.get_artifact(artifact_id)
         if existing is not None:
-            payload = json.loads(Path(existing["path"]).read_text(encoding="utf-8"))
+            expected_result_path = (
+                self._task_artifacts(task_id)
+                / request.worker.execution_id
+                / "execution-result.json"
+            ).resolve()
+            if Path(existing["path"]).resolve() != expected_result_path:
+                raise RuntimeError("persisted execution result path does not match its invocation")
+            payload = self._read_json_hashed(expected_result_path, existing["sha256"])
+            if (
+                payload.get("invocation_id") != request.invocation_id
+                or payload.get("execution_id") != request.worker.execution_id
+                or payload.get("task_id") != task_id
+                or payload.get("role") != request.worker.role
+            ):
+                raise RuntimeError("persisted execution result identity does not match recovery request")
             output = None
             report_path = payload["worker_report"]["path"]
-            if payload["worker_report"]["schema_valid"] and Path(report_path).is_file():
-                output = validate_worker_output(json.loads(Path(report_path).read_text(encoding="utf-8")), request)
+            if Path(report_path).resolve() != Path(request.output_path):
+                raise RuntimeError("persisted worker report path does not match recovery request")
+            if payload["worker_report"]["schema_valid"]:
+                report_payload = self._read_json_hashed(
+                    Path(report_path), payload["worker_report"]["sha256"]
+                )
+                output = validate_worker_output(report_payload, request)
             return payload, output, existing
 
-        invocation_path, invocation_hash = self._write_json_immutable(
-            self._task_artifacts(task_id) / request.worker.execution_id / "invocation.json",
-            {
-                "contract_version": "1",
-                "invocation_id": request.invocation_id,
-                "execution_id": request.worker.execution_id,
-                "task_id": task_id,
-                "role": request.worker.role,
-                "provider": request.provider_name,
-                "model_class": request.model_class,
-                "cwd": str(request.worker.worktree_path),
-                "output_path": str(request.output_path),
-                "deadline_at": request.worker.deadline_at,
-            },
-        )
-        self.store.record_artifact(
-            artifact_id=f"invocation-{request.worker.execution_id}",
-            task_id=task_id,
-            kind="provider_invocation",
-            stage=request.worker.role,
-            sha256=invocation_hash,
-            path=str(invocation_path),
-            payload={"invocation_id": request.invocation_id},
-        )
-
-        if request.output_path.is_file():
-            output = validate_worker_output(
-                json.loads(request.output_path.read_text(encoding="utf-8")), request
+        prior_invocation = self.store.get_artifact(f"invocation-{request.worker.execution_id}")
+        if prior_invocation is not None:
+            invocation_payload = self._read_json_hashed(
+                Path(prior_invocation["path"]), prior_invocation["sha256"]
             )
+            if invocation_payload.get("invocation_id") != request.invocation_id:
+                raise RuntimeError("persisted invocation identity does not match recovery request")
             identity = self.gateway.identity(request.provider_name)
-            if identity is None:
-                raise RuntimeError(f"provider {request.provider_name!r} disappeared during recovery")
-            normalized = self._normalized_payload(
-                task,
-                request,
-                None,
-                output,
-                provider=identity.provider,
-                provider_org=identity.provider_org,
-                model=identity.model_by_class[request.model_class],
-                adapter_version=identity.adapter_version,
-                recovered=True,
+            audit = (
+                AuditMetadata.for_request(request, identity)
+                if identity is not None
+                else AuditMetadata(
+                    request.invocation_id,
+                    request.worker.execution_id,
+                    request.provider_name,
+                    "unconfigured",
+                    "unconfigured",
+                    request.model_class,
+                    "none",
+                )
             )
+            raw = ProviderExecutionResult(
+                NormalizedOutcome.FAILED,
+                audit,
+                failure_reason="invocation_outcome_missing_after_restart",
+            )
+            output = None
+            normalized = self._normalized_payload(task, request, raw, output)
         else:
+            invocation_path, invocation_hash = self._write_json_immutable(
+                self._task_artifacts(task_id) / request.worker.execution_id / "invocation.json",
+                {
+                    "contract_version": "1",
+                    "invocation_id": request.invocation_id,
+                    "execution_id": request.worker.execution_id,
+                    "task_id": task_id,
+                    "role": request.worker.role,
+                    "provider": request.provider_name,
+                    "model_class": request.model_class,
+                    "cwd": str(request.worker.worktree_path),
+                    "output_path": str(request.output_path),
+                    "deadline_at": request.worker.deadline_at,
+                },
+            )
+            self.store.record_artifact(
+                artifact_id=f"invocation-{request.worker.execution_id}",
+                task_id=task_id,
+                kind="provider_invocation",
+                stage=request.worker.role,
+                sha256=invocation_hash,
+                path=str(invocation_path),
+                payload={"invocation_id": request.invocation_id},
+            )
             token = CancellationToken()
             self._register_token(request.worker.execution_id, token)
             try:
@@ -1006,6 +1062,9 @@ class TruthSliceSupervisor:
             NormalizedOutcome.FAILED: ("provider_failed", "unknown_provider_failure"),
         }
         status, failure_kind = ("succeeded", None) if recovered else status_map[result.outcome]  # type: ignore[union-attr]
+        if result is not None and result.failure_reason in {"worker_blocked", "worker_failed"}:
+            status = "provider_failed"
+            failure_kind = result.failure_reason
         report_path = Path(request.output_path)
         report_hash = self.verifier.file_sha256(report_path) if report_path.is_file() else None
         observed_head = output.head_sha if output is not None else None
@@ -1293,6 +1352,19 @@ class TruthSliceSupervisor:
         if not target.exists():
             target.write_bytes(content)
         return target, hashlib.sha256(content).hexdigest()
+
+    @staticmethod
+    def _read_json_hashed(path: Path, expected_sha256: str | None) -> dict[str, Any]:
+        if expected_sha256 is None:
+            raise RuntimeError(f"persisted JSON artifact has no content hash: {path}")
+        content = path.read_bytes()
+        observed = hashlib.sha256(content).hexdigest()
+        if observed != expected_sha256:
+            raise RuntimeError(f"persisted JSON artifact hash mismatch: {path}")
+        payload = json.loads(content)
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"persisted JSON artifact is not an object: {path}")
+        return payload
 
     @staticmethod
     def _git(repo: Path, *args: str) -> str:
