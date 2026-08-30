@@ -18,18 +18,29 @@ from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from .schema import (
+    ALIAS_PATTERN,
+    CREDENTIAL_ENV_PATTERN,
     AppliedEnvironmentOverride,
     AvailabilityRecord,
     AvailabilityStatus,
     AvailabilityView,
+    BillingMode,
+    CandidateEvaluationOutcome,
+    Capability,
     ContributorIdentity,
     ControlPlaneConfig,
+    EngineKind,
     ExecutionRoutingRequest,
     LoadedConfiguration,
+    LifecycleRole,
     LogicalRole,
+    ProviderFamily,
     RetryContext,
+    RoutingReasonCode,
     RuntimeOverrideMetadata,
     SelectedExecutionTarget,
+    ShadowCostBasis,
+    TaskRisk,
     to_primitive,
 )
 
@@ -593,6 +604,30 @@ def _integer(value: Any, path: str, *, nullable: bool = False) -> int | None:
     return value
 
 
+def _alias(value: Any, path: str) -> str:
+    parsed = _string(value, path)
+    if ALIAS_PATTERN.fullmatch(parsed) is None:
+        raise SnapshotError("SNAPSHOT_INVALID_FIELD", path, "expected safe alias")
+    return parsed
+
+
+def _enum_value(value: Any, enum_type: type[Enum], path: str) -> str:
+    parsed = _string(value, path)
+    try:
+        enum_type(parsed)
+    except ValueError:
+        raise SnapshotError("SNAPSHOT_INVALID_FIELD", path, "unknown closed-enum value") from None
+    return parsed
+
+
+def _string_sequence(value: Any, path: str) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)) or any(
+        not isinstance(item, str) or not item for item in value
+    ):
+        raise SnapshotError("SNAPSHOT_INVALID_FIELD", path, "expected string sequence")
+    return tuple(value)
+
+
 def snapshot_from_primitive(value: Mapping[str, Any]) -> ExecutionConfigurationSnapshot:
     """Strictly parse persisted snapshot data without repairing or re-resolving it."""
 
@@ -605,14 +640,18 @@ def snapshot_from_primitive(value: Mapping[str, Any]) -> ExecutionConfigurationS
         )
     _validate_sha256(raw["resolved_config_hash"], "$.resolved_config_hash")
     _validate_created_at(raw["created_at"])
-    required_capabilities = raw["required_capabilities"]
-    if not isinstance(required_capabilities, (list, tuple)) or any(
-        not isinstance(item, str) or not item for item in required_capabilities
-    ):
+    required_capabilities = _string_sequence(
+        raw["required_capabilities"], "$.required_capabilities"
+    )
+    for index, capability in enumerate(required_capabilities):
+        _enum_value(
+            capability, Capability, f"$.required_capabilities[{index}]"
+        )
+    if tuple(sorted(set(required_capabilities))) != required_capabilities:
         raise SnapshotError(
             "SNAPSHOT_INVALID_FIELD",
             "$.required_capabilities",
-            "expected string sequence",
+            "capabilities must be unique and sorted",
         )
     candidate_evaluation = raw["candidate_evaluation"]
     if not isinstance(candidate_evaluation, (list, tuple)) or any(
@@ -648,16 +687,18 @@ def snapshot_from_primitive(value: Mapping[str, Any]) -> ExecutionConfigurationS
     for name in (
         "candidate_alias",
         "engine_alias",
-        "engine_kind",
         "adapter_alias",
         "provider_alias",
-        "provider_family",
         "independence_group",
         "model_alias",
-        "native_model_id",
-        "billing_mode",
     ):
-        _string(selection[name], f"$.selection.{name}")
+        _alias(selection[name], f"$.selection.{name}")
+    _enum_value(selection["engine_kind"], EngineKind, "$.selection.engine_kind")
+    _enum_value(
+        selection["provider_family"], ProviderFamily, "$.selection.provider_family"
+    )
+    _enum_value(selection["billing_mode"], BillingMode, "$.selection.billing_mode")
+    _string(selection["native_model_id"], "$.selection.native_model_id")
     _integer(selection["candidate_index"], "$.selection.candidate_index")
     timeout = selection["timeout_seconds"]
     if (
@@ -669,14 +710,39 @@ def snapshot_from_primitive(value: Mapping[str, Any]) -> ExecutionConfigurationS
         raise SnapshotError(
             "SNAPSHOT_INVALID_FIELD", "$.selection.timeout_seconds", "expected positive finite number"
         )
-    for name in ("credential_env_refs", "effective_required_capabilities"):
-        sequence = selection[name]
-        if not isinstance(sequence, (list, tuple)) or any(
-            not isinstance(item, str) or not item for item in sequence
-        ):
-            raise SnapshotError(
-                "SNAPSHOT_INVALID_FIELD", f"$.selection.{name}", "expected string sequence"
-            )
+    credential_refs = _string_sequence(
+        selection["credential_env_refs"], "$.selection.credential_env_refs"
+    )
+    if len(set(credential_refs)) != len(credential_refs) or any(
+        CREDENTIAL_ENV_PATTERN.fullmatch(item) is None for item in credential_refs
+    ):
+        raise SnapshotError(
+            "SNAPSHOT_INVALID_FIELD",
+            "$.selection.credential_env_refs",
+            "credential reference names must be valid and unique",
+        )
+    effective_capabilities = _string_sequence(
+        selection["effective_required_capabilities"],
+        "$.selection.effective_required_capabilities",
+    )
+    for index, capability in enumerate(effective_capabilities):
+        _enum_value(
+            capability,
+            Capability,
+            f"$.selection.effective_required_capabilities[{index}]",
+        )
+    if tuple(sorted(set(effective_capabilities))) != effective_capabilities:
+        raise SnapshotError(
+            "SNAPSHOT_INVALID_FIELD",
+            "$.selection.effective_required_capabilities",
+            "capabilities must be unique and sorted",
+        )
+    if effective_capabilities != required_capabilities:
+        raise SnapshotError(
+            "SNAPSHOT_INVALID_FIELD",
+            "$.required_capabilities",
+            "top-level and selected effective capabilities differ",
+        )
     shadow_cost = selection["subscription_capacity_shadow_cost"]
     if shadow_cost is not None and not isinstance(shadow_cost, Mapping):
         raise SnapshotError(
@@ -684,6 +750,32 @@ def snapshot_from_primitive(value: Mapping[str, Any]) -> ExecutionConfigurationS
             "$.selection.subscription_capacity_shadow_cost",
             "expected mapping or null",
         )
+    if shadow_cost is not None:
+        shadow_cost = _mapping(
+            shadow_cost, "$.selection.subscription_capacity_shadow_cost"
+        )
+        _require_exact_fields(
+            shadow_cost,
+            {"basis", "amount_usd"},
+            "$.selection.subscription_capacity_shadow_cost",
+        )
+        _enum_value(
+            shadow_cost["basis"],
+            ShadowCostBasis,
+            "$.selection.subscription_capacity_shadow_cost.basis",
+        )
+        amount = shadow_cost["amount_usd"]
+        if (
+            isinstance(amount, bool)
+            or not isinstance(amount, (int, float, Decimal))
+            or not Decimal(str(amount)).is_finite()
+            or amount <= 0
+        ):
+            raise SnapshotError(
+                "SNAPSHOT_INVALID_FIELD",
+                "$.selection.subscription_capacity_shadow_cost.amount_usd",
+                "expected positive finite number",
+            )
     evaluation_fields = {
         "candidate_alias",
         "candidate_index",
@@ -694,24 +786,59 @@ def snapshot_from_primitive(value: Mapping[str, Any]) -> ExecutionConfigurationS
     for index, item in enumerate(candidate_evaluation):
         item = _mapping(item, f"$.candidate_evaluation[{index}]")
         _require_exact_fields(item, evaluation_fields, f"$.candidate_evaluation[{index}]")
-        _string(item["candidate_alias"], f"$.candidate_evaluation[{index}].candidate_alias")
-        _integer(item["candidate_index"], f"$.candidate_evaluation[{index}].candidate_index")
-        if item["outcome"] not in {"selected", "rejected", "not_reached"}:
+        _alias(item["candidate_alias"], f"$.candidate_evaluation[{index}].candidate_alias")
+        observed_index = _integer(
+            item["candidate_index"], f"$.candidate_evaluation[{index}].candidate_index"
+        )
+        if observed_index != index:
             raise SnapshotError(
                 "SNAPSHOT_INVALID_FIELD",
-                f"$.candidate_evaluation[{index}].outcome",
-                "unknown candidate outcome",
+                f"$.candidate_evaluation[{index}].candidate_index",
+                "trace indices must be contiguous and ordered",
             )
-        for name in ("reason_codes", "retry_at"):
-            sequence = item[name]
-            if not isinstance(sequence, (list, tuple)) or any(
-                not isinstance(entry, str) or not entry for entry in sequence
-            ):
-                raise SnapshotError(
-                    "SNAPSHOT_INVALID_FIELD",
-                    f"$.candidate_evaluation[{index}].{name}",
-                    "expected string sequence",
-                )
+        _enum_value(
+            item["outcome"],
+            CandidateEvaluationOutcome,
+            f"$.candidate_evaluation[{index}].outcome",
+        )
+        reasons = _string_sequence(
+            item["reason_codes"], f"$.candidate_evaluation[{index}].reason_codes"
+        )
+        for reason_index, reason in enumerate(reasons):
+            _enum_value(
+                reason,
+                RoutingReasonCode,
+                f"$.candidate_evaluation[{index}].reason_codes[{reason_index}]",
+            )
+        if tuple(sorted(set(reasons))) != reasons:
+            raise SnapshotError(
+                "SNAPSHOT_INVALID_FIELD",
+                f"$.candidate_evaluation[{index}].reason_codes",
+                "reason codes must be unique and sorted",
+            )
+        retry_at = _string_sequence(
+            item["retry_at"], f"$.candidate_evaluation[{index}].retry_at"
+        )
+        if tuple(sorted(set(retry_at))) != retry_at:
+            raise SnapshotError(
+                "SNAPSHOT_INVALID_FIELD",
+                f"$.candidate_evaluation[{index}].retry_at",
+                "retry times must be unique and sorted",
+            )
+    selected_evaluations = [
+        item for item in candidate_evaluation if item["outcome"] == "selected"
+    ]
+    if (
+        len(selected_evaluations) != 1
+        or selected_evaluations[0]["candidate_alias"] != selection["candidate_alias"]
+        or selected_evaluations[0]["candidate_index"] != selection["candidate_index"]
+        or candidate_evaluation[-1] is not selected_evaluations[0]
+    ):
+        raise SnapshotError(
+            "SNAPSHOT_INVALID_FIELD",
+            "$.candidate_evaluation",
+            "trace must end in the captured selected candidate",
+        )
     review = _mapping(raw["review_constraints"], "$.review_constraints")
     _require_exact_fields(
         review,
@@ -735,13 +862,32 @@ def snapshot_from_primitive(value: Mapping[str, Any]) -> ExecutionConfigurationS
         "compared_model_aliases",
         "compared_engine_aliases",
     ):
-        sequence = review[name]
-        if not isinstance(sequence, (list, tuple)) or any(
-            not isinstance(item, str) or not item for item in sequence
-        ):
-            raise SnapshotError(
-                "SNAPSHOT_INVALID_FIELD", f"$.review_constraints.{name}", "expected string sequence"
-            )
+        _string_sequence(review[name], f"$.review_constraints.{name}")
+    contributor_ids = tuple(review["contributor_snapshot_ids"])
+    compared_groups = tuple(review["compared_independence_groups"])
+    compared_providers = tuple(review["compared_provider_aliases"])
+    compared_models = tuple(review["compared_model_aliases"])
+    compared_engines = tuple(review["compared_engine_aliases"])
+    if any(not item.startswith(SNAPSHOT_ID_PREFIX) for item in contributor_ids):
+        raise SnapshotError(
+            "SNAPSHOT_INVALID_FIELD",
+            "$.review_constraints.contributor_snapshot_ids",
+            "contributor snapshot ID has invalid prefix",
+        )
+    for name, values in (
+        ("compared_independence_groups", compared_groups),
+        ("compared_provider_aliases", compared_providers),
+        ("compared_model_aliases", compared_models),
+        ("compared_engine_aliases", compared_engines),
+    ):
+        for index, alias in enumerate(values):
+            _alias(alias, f"$.review_constraints.{name}[{index}]")
+    if len({len(contributor_ids), len(compared_groups), len(compared_providers), len(compared_models), len(compared_engines)}) != 1:
+        raise SnapshotError(
+            "SNAPSHOT_INVALID_FIELD",
+            "$.review_constraints",
+            "compared contributor dimensions must have equal lengths",
+        )
     for name in (
         "require_different_independence_group",
         "require_different_provider_alias",
@@ -752,6 +898,15 @@ def snapshot_from_primitive(value: Mapping[str, Any]) -> ExecutionConfigurationS
             raise SnapshotError(
                 "SNAPSHOT_INVALID_FIELD", f"$.review_constraints.{name}", "expected boolean"
             )
+    if raw["logical_role"] in {
+        LogicalRole.STANDARD_REVIEWER.value,
+        LogicalRole.CRITICAL_REVIEWER.value,
+    } and review["require_different_independence_group"] is not True:
+        raise SnapshotError(
+            "SNAPSHOT_INVALID_FIELD",
+            "$.review_constraints.require_different_independence_group",
+            "review snapshots cannot disable the immutable independence floor",
+        )
     captured_availability = _mapping(raw["availability"], "$.availability")
     _require_exact_fields(
         captured_availability, {"engine", "provider", "model", "adapter"}, "$.availability"
@@ -763,14 +918,40 @@ def snapshot_from_primitive(value: Mapping[str, Any]) -> ExecutionConfigurationS
         _require_exact_fields(
             record, {"alias", "status", "reason_code", "retry_at"}, f"$.availability.{dimension}"
         )
-        _string(record["alias"], f"$.availability.{dimension}.alias")
-        if record["status"] not in {item.value for item in AvailabilityStatus}:
+        _alias(record["alias"], f"$.availability.{dimension}.alias")
+        selected_alias_key = {
+            "engine": "engine_alias",
+            "provider": "provider_alias",
+            "model": "model_alias",
+            "adapter": "adapter_alias",
+        }[dimension]
+        if record["alias"] != selection[selected_alias_key]:
             raise SnapshotError(
-                "SNAPSHOT_INVALID_FIELD", f"$.availability.{dimension}.status", "unknown status"
+                "SNAPSHOT_INVALID_FIELD",
+                f"$.availability.{dimension}.alias",
+                "availability alias does not match selection",
             )
-        for name in ("reason_code", "retry_at"):
-            if record[name] is not None:
-                _string(record[name], f"$.availability.{dimension}.{name}")
+        _enum_value(
+            record["status"],
+            AvailabilityStatus,
+            f"$.availability.{dimension}.status",
+        )
+        if record["reason_code"] is not None:
+            _enum_value(
+                record["reason_code"],
+                RoutingReasonCode,
+                f"$.availability.{dimension}.reason_code",
+            )
+        if record["retry_at"] is not None:
+            _string(record["retry_at"], f"$.availability.{dimension}.retry_at")
+        if record["status"] == AvailabilityStatus.READY.value and (
+            record["reason_code"] is not None or record["retry_at"] is not None
+        ):
+            raise SnapshotError(
+                "SNAPSHOT_INVALID_FIELD",
+                f"$.availability.{dimension}",
+                "ready availability cannot include reason or retry time",
+            )
     captured_retry = _mapping(raw["retry_context"], "$.retry_context")
     _require_exact_fields(
         captured_retry,
@@ -789,7 +970,7 @@ def snapshot_from_primitive(value: Mapping[str, Any]) -> ExecutionConfigurationS
         "$.retry_context.candidate_invocation_counts",
     )
     for alias, count in counts.items():
-        _string(alias, "$.retry_context.candidate_invocation_counts")
+        _alias(alias, "$.retry_context.candidate_invocation_counts")
         _integer(count, f"$.retry_context.candidate_invocation_counts.{alias}")
     for name in (
         "candidate_switch_count",
@@ -807,6 +988,51 @@ def snapshot_from_primitive(value: Mapping[str, Any]) -> ExecutionConfigurationS
         raise SnapshotError(
             "SNAPSHOT_INVALID_FIELD", "$.retry_context.prior_failures", "expected mapping sequence"
         )
+    prior_failure_fields = {
+        "candidate_alias",
+        "failure_kind",
+        "candidate_invocation_number",
+        "candidate_index",
+        "known_terminal",
+    }
+    for index, failure in enumerate(captured_retry["prior_failures"]):
+        failure = _mapping(failure, f"$.retry_context.prior_failures[{index}]")
+        _require_exact_fields(
+            failure, prior_failure_fields, f"$.retry_context.prior_failures[{index}]"
+        )
+        _alias(
+            failure["candidate_alias"],
+            f"$.retry_context.prior_failures[{index}].candidate_alias",
+        )
+        _enum_value(
+            failure["failure_kind"],
+            RoutingReasonCode,
+            f"$.retry_context.prior_failures[{index}].failure_kind",
+        )
+        invocation_number = failure["candidate_invocation_number"]
+        if type(invocation_number) is not int or invocation_number < 1:
+            raise SnapshotError(
+                "SNAPSHOT_INVALID_FIELD",
+                f"$.retry_context.prior_failures[{index}].candidate_invocation_number",
+                "expected positive integer",
+            )
+        _integer(
+            failure["candidate_index"],
+            f"$.retry_context.prior_failures[{index}].candidate_index",
+        )
+        if type(failure["known_terminal"]) is not bool:
+            raise SnapshotError(
+                "SNAPSHOT_INVALID_FIELD",
+                f"$.retry_context.prior_failures[{index}].known_terminal",
+                "expected boolean",
+            )
+    selected_invocation_number = captured_retry["selected_candidate_invocation_number"]
+    if selected_invocation_number != counts.get(selection["candidate_alias"], 0) + 1:
+        raise SnapshotError(
+            "SNAPSHOT_INVALID_FIELD",
+            "$.retry_context.selected_candidate_invocation_number",
+            "selected invocation number disagrees with captured candidate count",
+        )
     source_hashes = _mapping(raw["source_hashes"], "$.source_hashes")
     _require_exact_fields(source_hashes, {"base", "profile", "runtime_override"}, "$.source_hashes")
     _validate_sha256(source_hashes["base"], "$.source_hashes.base")
@@ -819,8 +1045,13 @@ def snapshot_from_primitive(value: Mapping[str, Any]) -> ExecutionConfigurationS
     snapshot_id = _string(raw["snapshot_id"], "$.snapshot_id")
     if not snapshot_id.startswith(SNAPSHOT_ID_PREFIX):
         raise SnapshotError("SNAPSHOT_INVALID_FIELD", "$.snapshot_id", "invalid ID prefix")
-    for name in ("execution_id", "invocation_id", "project_id", "logical_role", "lifecycle_role", "risk"):
+    for name in ("execution_id", "invocation_id", "project_id"):
         _string(raw[name], f"$.{name}")
+    _enum_value(raw["logical_role"], LogicalRole, "$.logical_role")
+    _enum_value(raw["lifecycle_role"], LifecycleRole, "$.lifecycle_role")
+    _enum_value(raw["risk"], TaskRisk, "$.risk")
+    if raw["selected_profile"] is not None:
+        _alias(raw["selected_profile"], "$.selected_profile")
     return ExecutionConfigurationSnapshot(
         snapshot_version=version,
         snapshot_id=snapshot_id,
@@ -851,10 +1082,10 @@ def verify_execution_snapshot(
 ) -> ExecutionConfigurationSnapshot:
     """Verify the persisted facts and self-authenticating snapshot ID without current config."""
 
-    parsed = (
-        snapshot
+    parsed = snapshot_from_primitive(
+        snapshot_to_primitive(snapshot)
         if isinstance(snapshot, ExecutionConfigurationSnapshot)
-        else snapshot_from_primitive(snapshot)
+        else snapshot
     )
     primitive = snapshot_to_primitive(parsed)
     supplied_id = primitive.pop("snapshot_id")

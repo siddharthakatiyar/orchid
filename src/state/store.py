@@ -820,8 +820,27 @@ class StateStore:
             ).fetchone()
             if artifact is None:
                 raise NotFoundError(f"snapshot artifact {artifact_id} does not exist")
-            if artifact["sha256"] != artifact_sha256:
+            if (
+                artifact["sha256"] != artifact_sha256
+                or artifact["kind"] != "configuration_snapshot"
+                or artifact["stage"] != "pre_provider_invocation"
+            ):
                 raise ValidationError("snapshot artifact hash does not match persisted artifact")
+            artifact_payload = _json_from_db(artifact["payload_json"])
+            if not isinstance(artifact_payload, dict) or any(
+                artifact_payload.get(key) != value
+                for key, value in {
+                    "snapshot_id": artifact_id,
+                    "snapshot_hash": snapshot_hash,
+                    "artifact_sha256": artifact_sha256,
+                    "execution_id": snapshot_payload.get("execution_id"),
+                    "invocation_id": snapshot_payload.get("invocation_id"),
+                    "configuration_snapshot": snapshot_payload,
+                }.items()
+            ):
+                raise ValidationError(
+                    "snapshot artifact payload does not match attachment"
+                )
             metadata = _json_from_db(row["metadata_json"])
             if not isinstance(metadata, dict):
                 raise ValidationError("execution metadata must be a mapping")

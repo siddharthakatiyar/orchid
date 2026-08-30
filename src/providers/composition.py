@@ -22,6 +22,7 @@ from config.schema import (
     ProviderFamily,
 )
 from contracts import (
+    AdapterIdentity,
     CancellationToken,
     NormalizedOutcome,
     ProviderExecutionResult,
@@ -207,18 +208,21 @@ def _validate_factory_identity(
 ) -> None:
     try:
         identity = adapter.identity()
+        if not isinstance(identity, AdapterIdentity):
+            raise TypeError("invalid adapter identity type")
+        matches = (
+            identity.provider == configured.provider_alias
+            and identity.provider_org == configured.independence_group
+            and "cheap" in identity.qualified_model_classes
+            and identity.model_by_class.get("cheap") == configured.native_model_id
+        )
     except Exception as error:
         raise CompositionError(
             "COMPOSITION_FACTORY_ERROR",
             f"adapter_factories.{configured.adapter_alias}",
             f"adapter identity failed with {type(error).__name__}",
         ) from None
-    if (
-        identity.provider != configured.provider_alias
-        or identity.provider_org != configured.independence_group
-        or "cheap" not in identity.qualified_model_classes
-        or identity.model_by_class.get("cheap") != configured.native_model_id
-    ):
+    if not matches:
         raise CompositionError(
             "COMPOSITION_IDENTITY_MISMATCH",
             f"providers.{configured.provider_alias}",

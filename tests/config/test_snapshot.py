@@ -339,7 +339,7 @@ def test_snapshot_tampering_is_detected(mutation):
     mutation(primitive)
     with pytest.raises(SnapshotError) as error:
         verify_execution_snapshot(primitive)
-    assert error.value.code == "SNAPSHOT_ID_MISMATCH"
+    assert error.value.code in {"SNAPSHOT_INVALID_FIELD", "SNAPSHOT_ID_MISMATCH"}
 
 
 def test_snapshot_missing_fields_and_unsupported_versions_are_not_repaired():
@@ -354,6 +354,57 @@ def test_snapshot_missing_fields_and_unsupported_versions_are_not_repaired():
     with pytest.raises(SnapshotError) as error:
         verify_execution_snapshot(unsupported)
     assert error.value.code == "SNAPSHOT_UNSUPPORTED_VERSION"
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_code"),
+    [
+        (
+            lambda value: value["selection"].__setitem__(
+                "subscription_capacity_shadow_cost", {"basis": "per_execution"}
+            ),
+            "SNAPSHOT_MISSING_FIELD",
+        ),
+        (
+            lambda value: value["retry_context"]["prior_failures"].append(
+                {
+                    "candidate_alias": "mock_implementation",
+                    "failure_kind": "timeout",
+                    "candidate_invocation_number": 1,
+                    "candidate_index": 0,
+                }
+            ),
+            "SNAPSHOT_MISSING_FIELD",
+        ),
+        (
+            lambda value: value.__setitem__("logical_role", "invented_role"),
+            "SNAPSHOT_INVALID_FIELD",
+        ),
+        (
+            lambda value: value["candidate_evaluation"][0]["reason_codes"].append(
+                "invented_reason"
+            ),
+            "SNAPSHOT_INVALID_FIELD",
+        ),
+        (
+            lambda value: value["availability"]["provider"].__setitem__(
+                "alias", "mock_c_provider"
+            ),
+            "SNAPSHOT_INVALID_FIELD",
+        ),
+    ],
+)
+def test_recomputed_id_cannot_make_malformed_nested_snapshot_valid(mutation, expected_code):
+    *_, snapshot = _snapshot()
+    primitive = deepcopy(snapshot_to_primitive(snapshot))
+    mutation(primitive)
+    primitive.pop("snapshot_id")
+    primitive["snapshot_id"] = "cfgsnap-v1-" + sha256_hex(
+        canonical_json_bytes(primitive)
+    )
+    with pytest.raises(SnapshotError) as error:
+        verify_execution_snapshot(primitive)
+    assert error.value.code == expected_code
 
 
 def test_snapshot_builder_rejects_reviewer_authored_replacements():

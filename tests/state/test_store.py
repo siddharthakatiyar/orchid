@@ -584,6 +584,40 @@ class StateStoreTestCase(unittest.TestCase):
             self.store.list_executions(task_id)[0]["provider"], "historic-provider"
         )
 
+    def test_snapshot_attachment_rechecks_artifact_payload_inside_write_transaction(self) -> None:
+        task_id = "CP-snapshot-attachment-toctou"
+        self.create_task(task_id)
+        self.ready_task(task_id)
+        claim = self.store.claim_task(task_id, "worker-toctou")
+        snapshot = configuration_snapshot("exec-toctou")
+        artifact = persist_execution_snapshot(
+            self.store, task_id=task_id, snapshot=snapshot
+        )
+        execution = self.store.record_execution(
+            task_id,
+            claim["claim"]["attempt_id"],  # type: ignore[index]
+            role="implement",
+            status="SUCCEEDED",
+        )
+        conn = sqlite3.connect(self.database)
+        try:
+            conn.execute(
+                "UPDATE supervisor_artifacts SET payload_json = ? WHERE id = ?",
+                ('{"tampered":true}', artifact["id"]),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with self.assertRaises(ValidationError):
+            self.store.attach_execution_configuration_snapshot(
+                execution["id"],
+                snapshot=snapshot_to_primitive(snapshot),
+                artifact_id=artifact["id"],
+                artifact_sha256=artifact["sha256"],
+                snapshot_hash=snapshot.snapshot_id.rsplit("-", 1)[-1],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

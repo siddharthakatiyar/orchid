@@ -397,6 +397,27 @@ def test_factory_identity_disagreement_fails_before_invocation():
     assert error.value.code == "COMPOSITION_IDENTITY_MISMATCH"
 
 
+def test_malformed_factory_identity_is_normalized_without_native_exception():
+    class MalformedAdapter:
+        def identity(self):
+            return None
+
+        def preflight(self):
+            return PreflightResult("ready")
+
+        def invoke(self, request, cancellation):  # pragma: no cover - build must refuse it
+            raise AssertionError("malformed adapter must not be invoked")
+
+    with pytest.raises(CompositionError) as error:
+        _composition(
+            adapter_factories={
+                "deterministic_mock_v1": lambda configured, plan: MalformedAdapter()
+            }
+        )
+    assert error.value.code == "COMPOSITION_FACTORY_ERROR"
+    assert "AttributeError" not in str(error.value)
+
+
 def test_selected_target_must_exactly_match_composed_identity(tmp_path):
     resolved = _resolved()
     selected = _selected(resolved)
