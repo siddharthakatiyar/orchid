@@ -1,0 +1,1090 @@
+"""SQLite-backed state store with transactional claims and event-backed transitions."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import uuid
+from collections.abc import Callable, Iterable, Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, TypeVar
+
+from .models import ALLOWED_TRANSITIONS, TaskState, parse_task_state
+
+
+class StateStoreError(RuntimeError):
+    """Base class for state-store errors that callers can report directly."""
+
+
+class ValidationError(StateStoreError):
+    """Raised when caller-supplied state data is malformed."""
+
+
+class NotFoundError(StateStoreError):
+    """Raised when a project, task, attempt, or execution is not present."""
+
+
+class InvalidTransitionError(StateStoreError):
+    """Raised when an edge is not in the central transition graph."""
+
+
+class DependencyBlockedError(StateStoreError):
+    """Raised when unfinished dependencies prevent readiness or claiming."""
+
+
+class ClaimUnavailableError(StateStoreError):
+    """Raised when another worker or the global cap owns the available work."""
+
+
+class RetryExhaustedError(StateStoreError):
+    """Raised when an attempt to enter RETRYABLE would exceed retry authority."""
+
+
+T = TypeVar("T")
+
+_EVIDENCE_KINDS = frozenset(
+    {
+        "execution_result",
+        "worker_report",
+        "test_result",
+        "review",
+        "diff",
+        "integration_result",
+        "commit",
+    }
+)
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
+_REVIEW_VERDICTS = frozenset(
+    {"APPROVED", "CHANGES_REQUESTED", "REJECTED", "BLOCKED"}
+)
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex}"
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+
+def _json_from_db(value: str) -> Any:
+    return json.loads(value)
+
+
+class StateStore:
+    """The single durable state boundary used by the control-plane supervisor.
+
+    Each mutation starts with ``BEGIN IMMEDIATE``. SQLite then serializes writers before
+    any check-then-act decision, which is what makes a task claim atomic even when two
+    processes race for the same task.
+    """
+
+    def __init__(
+        self,
+        database_path: str | Path,
+        *,
+        migrations_dir: str | Path | None = None,
+        implementation_cap: int = 3,
+    ) -> None:
+        if implementation_cap < 1:
+            raise ValidationError("implementation_cap must be at least one")
+        self.database_path = Path(database_path)
+        self.migrations_dir = (
+            Path(migrations_dir)
+            if migrations_dir is not None
+            else Path(__file__).resolve().parents[2] / "migrations"
+        )
+        self.implementation_cap = implementation_cap
+        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        self.migrate()
+
+    def migrate(self) -> None:
+        """Apply the checked-in, forward-only migrations exactly once."""
+
+        if not self.migrations_dir.is_dir():
+            raise StateStoreError(f"migration directory does not exist: {self.migrations_dir}")
+
+        migration_files = sorted(self.migrations_dir.glob("[0-9][0-9][0-9][0-9]_*.sql"))
+        if not migration_files:
+            raise StateStoreError(f"no migration files found in {self.migrations_dir}")
+
+        expected_numbers = list(range(1, len(migration_files) + 1))
+        actual_numbers = [int(path.name[:4]) for path in migration_files]
+        if actual_numbers != expected_numbers:
+            raise StateStoreError("migration numbers must be zero-padded, gapless, and start at 0001")
+
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    filename TEXT NOT NULL UNIQUE,
+                    applied_at TEXT NOT NULL
+                )
+                """
+            )
+            applied = {
+                row["version"]
+                for row in conn.execute("SELECT version FROM schema_migrations")
+            }
+            for path in migration_files:
+                version = int(path.name[:4])
+                if version in applied:
+                    continue
+                sql = path.read_text(encoding="utf-8")
+                now = _utc_now()
+                try:
+                    conn.executescript(
+                        "BEGIN IMMEDIATE;\n"
+                        + sql
+                        + "\nINSERT INTO schema_migrations(version, filename, applied_at) VALUES ("
+                        + f"{version}, {json.dumps(path.name)}, {json.dumps(now)}"
+                        + ");\nCOMMIT;"
+                    )
+                except Exception:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+        finally:
+            conn.close()
+
+    def create_project(
+        self,
+        project_id: str,
+        repo_path: str,
+        default_branch: str,
+        *,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Register a project without inspecting or mutating its repository."""
+
+        self._require_non_empty("project_id", project_id)
+        self._require_non_empty("repo_path", repo_path)
+        self._require_non_empty("default_branch", default_branch)
+        if not Path(repo_path).is_absolute():
+            raise ValidationError("repo_path must be absolute")
+        payload = self._mapping_or_empty(metadata, "metadata")
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            conn.execute(
+                """
+                INSERT INTO projects(id, repo_path, default_branch, metadata_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (project_id, repo_path, default_branch, _json(payload), _utc_now()),
+            )
+            return self._project_from_row(self._project_row(conn, project_id))
+
+        return self._write(operation)
+
+    def create_task(
+        self,
+        task_id: str,
+        project_id: str,
+        title: str,
+        base_sha: str,
+        *,
+        contract: Mapping[str, Any] | None = None,
+        max_retries: int = 3,
+        actor: str = "supervisor",
+    ) -> dict[str, Any]:
+        """Persist a DRAFT task and its immutable creation event."""
+
+        self._require_non_empty("task_id", task_id)
+        self._require_non_empty("project_id", project_id)
+        self._require_non_empty("title", title)
+        self._require_non_empty("base_sha", base_sha)
+        self._require_non_empty("actor", actor)
+        if not _GIT_SHA_RE.fullmatch(base_sha):
+            raise ValidationError("base_sha must be a full hexadecimal git object id")
+        if max_retries < 0:
+            raise ValidationError("max_retries must be zero or greater")
+        contract_payload = self._mapping_or_empty(contract, "contract")
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._project_row(conn, project_id)
+            now = _utc_now()
+            conn.execute(
+                """
+                INSERT INTO tasks(
+                    id, project_id, title, contract_json, base_sha, state, retry_count,
+                    max_retries, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'DRAFT', 0, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    project_id,
+                    title,
+                    _json(contract_payload),
+                    base_sha,
+                    max_retries,
+                    now,
+                    now,
+                ),
+            )
+            self._append_event(
+                conn,
+                task_id=task_id,
+                event_type="task_created",
+                from_state=None,
+                to_state=TaskState.DRAFT,
+                actor=actor,
+                evidence=[
+                    {
+                        "kind": "commit",
+                        "id": "base_sha",
+                        "sha256": None,
+                        "git_sha": base_sha,
+                        "path": None,
+                    }
+                ],
+                details={"project_id": project_id, "title": title},
+            )
+            return self._task_from_row(self._task_row(conn, task_id))
+
+        return self._write(operation)
+
+    def add_dependency(
+        self, task_id: str, depends_on_task_id: str, *, actor: str = "supervisor"
+    ) -> None:
+        """Add a same-project DAG edge while both task contracts are still DRAFT."""
+
+        self._require_non_empty("task_id", task_id)
+        self._require_non_empty("depends_on_task_id", depends_on_task_id)
+        if task_id == depends_on_task_id:
+            raise ValidationError("a task cannot depend on itself")
+
+        def operation(conn: sqlite3.Connection) -> None:
+            task = self._task_row(conn, task_id)
+            prerequisite = self._task_row(conn, depends_on_task_id)
+            if task["project_id"] != prerequisite["project_id"]:
+                raise ValidationError("dependencies must remain within one project")
+            if task["state"] != TaskState.DRAFT.value:
+                raise ValidationError("dependencies can only be added while the task is DRAFT")
+            if self._would_create_cycle(conn, task_id, depends_on_task_id):
+                raise ValidationError("dependency would create a cycle")
+            conn.execute(
+                """
+                INSERT INTO task_dependencies(task_id, depends_on_task_id, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (task_id, depends_on_task_id, _utc_now()),
+            )
+            self._append_event(
+                conn,
+                task_id=task_id,
+                event_type="task_dependency_added",
+                from_state=None,
+                to_state=None,
+                actor=actor,
+                evidence=self._task_evidence(task),
+                details={"depends_on_task_id": depends_on_task_id},
+            )
+
+        self._write(operation)
+
+    def claim_task(self, task_id: str, worker_id: str, *, actor: str = "supervisor") -> dict[str, Any]:
+        """Atomically claim one READY task for a worker and allocate an attempt.
+
+        The lock row, task transition, and attempt row share one transaction. A competing
+        worker sees either a non-READY task or an active lock; it cannot receive an attempt.
+        """
+
+        self._require_non_empty("task_id", task_id)
+        self._require_non_empty("worker_id", worker_id)
+        self._require_non_empty("actor", actor)
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            task = self._task_row(conn, task_id)
+            if task["state"] != TaskState.READY.value:
+                raise ClaimUnavailableError(
+                    f"task {task_id} is {task['state']}, not {TaskState.READY.value}"
+                )
+            self._assert_dependencies_satisfied(conn, task_id)
+            running = conn.execute(
+                "SELECT COUNT(*) AS count FROM tasks WHERE state = ?",
+                (TaskState.RUNNING.value,),
+            ).fetchone()["count"]
+            if running >= self.implementation_cap:
+                raise ClaimUnavailableError(
+                    f"implementation cap of {self.implementation_cap} live workers is reached"
+                )
+
+            now = _utc_now()
+            lock_id = _new_id("lock")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO locks(id, resource_key, task_id, owner_id, acquired_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (lock_id, f"task:{task_id}", task_id, worker_id, now),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ClaimUnavailableError(f"task {task_id} is already claimed") from exc
+
+            changed = conn.execute(
+                """
+                UPDATE tasks
+                   SET state = ?, claimed_by = ?, claimed_at = ?, state_reason = NULL,
+                       updated_at = ?, version = version + 1
+                 WHERE id = ? AND state = ?
+                """,
+                (
+                    TaskState.RUNNING.value,
+                    worker_id,
+                    now,
+                    now,
+                    task_id,
+                    TaskState.READY.value,
+                ),
+            ).rowcount
+            if changed != 1:
+                raise ClaimUnavailableError(f"task {task_id} became unavailable before claim")
+
+            attempt_number = conn.execute(
+                "SELECT COALESCE(MAX(attempt_number), 0) + 1 AS number FROM task_attempts WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()["number"]
+            attempt_id = _new_id("attempt")
+            conn.execute(
+                """
+                INSERT INTO task_attempts(
+                    id, task_id, attempt_number, worker_id, status, retry_number, started_at
+                ) VALUES (?, ?, ?, ?, 'RUNNING', ?, ?)
+                """,
+                (attempt_id, task_id, attempt_number, worker_id, task["retry_count"], now),
+            )
+            evidence = self._task_evidence(task)
+            self._append_event(
+                conn,
+                task_id=task_id,
+                event_type="task_claimed",
+                from_state=TaskState.READY,
+                to_state=TaskState.RUNNING,
+                actor=actor,
+                evidence=evidence,
+                details={
+                    "attempt_id": attempt_id,
+                    "attempt_number": attempt_number,
+                    "lock_id": lock_id,
+                    "worker_id": worker_id,
+                },
+            )
+            result = self._task_from_row(self._task_row(conn, task_id))
+            result["claim"] = {
+                "attempt_id": attempt_id,
+                "attempt_number": attempt_number,
+                "lock_id": lock_id,
+                "worker_id": worker_id,
+            }
+            return result
+
+        return self._write(operation)
+
+    def transition_task(
+        self,
+        task_id: str,
+        to_state: TaskState | str,
+        *,
+        evidence: Iterable[Mapping[str, Any]],
+        actor: str = "supervisor",
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply one validated state transition and append its immutable event."""
+
+        self._require_non_empty("task_id", task_id)
+        self._require_non_empty("actor", actor)
+        target = self._parse_state(to_state)
+        validated_evidence = self._validate_evidence(evidence)
+        if reason is not None and not reason.strip():
+            raise ValidationError("reason must be non-empty when provided")
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            task = self._task_row(conn, task_id)
+            source = self._parse_state(task["state"])
+            if target not in ALLOWED_TRANSITIONS[source]:
+                raise InvalidTransitionError(f"cannot transition {source.value} -> {target.value}")
+            if source is TaskState.READY and target is TaskState.RUNNING:
+                raise InvalidTransitionError("READY -> RUNNING is only allowed through claim_task")
+            if target is TaskState.READY:
+                self._assert_dependencies_satisfied(conn, task_id)
+            if target in {TaskState.BLOCKED, TaskState.ESCALATED, TaskState.PROVIDER_WAIT} and not reason:
+                raise ValidationError(f"{target.value} requires a reason")
+            if target is TaskState.RETRYABLE and task["retry_count"] >= task["max_retries"]:
+                raise RetryExhaustedError(
+                    f"task {task_id} exhausted {task['max_retries']} retries; escalate or block it"
+                )
+            if source is TaskState.REVIEW and target is TaskState.INTEGRATION:
+                self._assert_integration_review(conn, task_id)
+
+            now = _utc_now()
+            retry_count = task["retry_count"] + (1 if target is TaskState.RETRYABLE else 0)
+            state_reason = reason if target in {
+                TaskState.BLOCKED,
+                TaskState.ESCALATED,
+                TaskState.PROVIDER_WAIT,
+            } else None
+            conn.execute(
+                """
+                UPDATE tasks
+                   SET state = ?, state_reason = ?, retry_count = ?, updated_at = ?,
+                       version = version + 1,
+                       claimed_by = CASE WHEN ? = 'RUNNING' THEN claimed_by ELSE NULL END,
+                       claimed_at = CASE WHEN ? = 'RUNNING' THEN claimed_at ELSE NULL END
+                 WHERE id = ?
+                """,
+                (
+                    target.value,
+                    state_reason,
+                    retry_count,
+                    now,
+                    target.value,
+                    target.value,
+                    task_id,
+                ),
+            )
+            self._close_active_claim_if_needed(conn, task_id, source, target, now)
+            self._append_event(
+                conn,
+                task_id=task_id,
+                event_type="task_transitioned",
+                from_state=source,
+                to_state=target,
+                actor=actor,
+                evidence=validated_evidence,
+                details={"reason": reason, "retry_count": retry_count},
+            )
+            return self._task_from_row(self._task_row(conn, task_id))
+
+        return self._write(operation)
+
+    def record_execution(
+        self,
+        task_id: str,
+        attempt_id: str,
+        *,
+        role: str,
+        status: str,
+        provider: str | None = None,
+        provider_org: str | None = None,
+        model: str | None = None,
+        external_id: str | None = None,
+        input_sha: str | None = None,
+        output_sha: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        started_at: str | None = None,
+        finished_at: str | None = None,
+        actor: str = "supervisor",
+    ) -> dict[str, Any]:
+        """Append a provider-neutral execution record to a task attempt."""
+
+        self._require_non_empty("task_id", task_id)
+        self._require_non_empty("attempt_id", attempt_id)
+        self._require_non_empty("role", role)
+        self._require_non_empty("status", status)
+        self._require_non_empty("actor", actor)
+        metadata_payload = self._mapping_or_empty(metadata, "metadata")
+        for field_name, value in {
+            "provider": provider,
+            "provider_org": provider_org,
+            "model": model,
+            "external_id": external_id,
+        }.items():
+            if value is not None:
+                self._require_non_empty(field_name, value)
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._task_row(conn, task_id)
+            attempt = conn.execute(
+                "SELECT * FROM task_attempts WHERE id = ? AND task_id = ?",
+                (attempt_id, task_id),
+            ).fetchone()
+            if attempt is None:
+                raise NotFoundError(f"attempt {attempt_id} does not belong to task {task_id}")
+            execution_number = conn.execute(
+                """
+                SELECT COALESCE(MAX(execution_number), 0) + 1 AS number
+                  FROM executions WHERE task_attempt_id = ?
+                """,
+                (attempt_id,),
+            ).fetchone()["number"]
+            execution_id = _new_id("execution")
+            now = _utc_now()
+            conn.execute(
+                """
+                INSERT INTO executions(
+                    id, task_id, task_attempt_id, execution_number, role, status, provider,
+                    provider_org, model, external_id, input_sha, output_sha, metadata_json,
+                    started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    execution_id,
+                    task_id,
+                    attempt_id,
+                    execution_number,
+                    role,
+                    status,
+                    provider,
+                    provider_org,
+                    model,
+                    external_id,
+                    input_sha,
+                    output_sha,
+                    _json(metadata_payload),
+                    started_at or now,
+                    finished_at,
+                ),
+            )
+            self._append_event(
+                conn,
+                task_id=task_id,
+                event_type="execution_recorded",
+                from_state=None,
+                to_state=None,
+                actor=actor,
+                evidence=self._task_evidence(self._task_row(conn, task_id)),
+                details={
+                    "attempt_id": attempt_id,
+                    "execution_id": execution_id,
+                    "execution_number": execution_number,
+                    "provider": provider,
+                    "provider_org": provider_org,
+                    "role": role,
+                    "status": status,
+                },
+            )
+            return self._execution_from_row(
+                conn.execute("SELECT * FROM executions WHERE id = ?", (execution_id,)).fetchone()
+            )
+
+        return self._write(operation)
+
+    def record_review(
+        self,
+        task_id: str,
+        *,
+        verdict: str,
+        execution_id: str | None = None,
+        candidate_sha: str | None = None,
+        findings: Iterable[Mapping[str, Any]] | None = None,
+        blocking_count: int | None = None,
+        reviewer_org: str | None = None,
+        actor: str = "supervisor",
+    ) -> dict[str, Any]:
+        """Persist review evidence without binding it to a provider implementation."""
+
+        self._require_non_empty("task_id", task_id)
+        verdict = verdict.upper()
+        if verdict not in _REVIEW_VERDICTS:
+            raise ValidationError(f"unknown review verdict {verdict!r}")
+        findings_list = list(findings or [])
+        if not all(isinstance(finding, Mapping) for finding in findings_list):
+            raise ValidationError("findings must contain JSON objects")
+        inferred_blocking = sum(1 for finding in findings_list if finding.get("blocking") is True)
+        if blocking_count is None:
+            blocking_count = inferred_blocking
+        if blocking_count < 0:
+            raise ValidationError("blocking_count must be zero or greater")
+        if execution_id is not None:
+            self._require_non_empty("execution_id", execution_id)
+        if reviewer_org is not None:
+            self._require_non_empty("reviewer_org", reviewer_org)
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            task = self._task_row(conn, task_id)
+            if execution_id is None:
+                raise ValidationError("a review must cite its persisted review execution")
+            execution = conn.execute(
+                """
+                SELECT id, role, provider_org FROM executions
+                 WHERE id = ? AND task_id = ?
+                """,
+                (execution_id, task_id),
+            ).fetchone()
+            if execution is None:
+                raise NotFoundError(f"execution {execution_id} does not belong to task {task_id}")
+            if execution["role"].casefold() != "review":
+                raise ValidationError("a review must cite an execution whose role is review")
+            execution_org = execution["provider_org"]
+            if not execution_org:
+                raise ValidationError("a review execution must persist its provider organization")
+            if reviewer_org is not None and reviewer_org != execution_org:
+                raise ValidationError("reviewer_org must match the persisted review execution")
+            stored_reviewer_org = execution_org
+            review_id = _new_id("review")
+            conn.execute(
+                """
+                INSERT INTO reviews(
+                    id, task_id, execution_id, candidate_sha, verdict, blocking_count,
+                    findings_json, reviewer_org, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    review_id,
+                    task_id,
+                    execution_id,
+                    candidate_sha,
+                    verdict,
+                    blocking_count,
+                    _json(findings_list),
+                    stored_reviewer_org,
+                    _utc_now(),
+                ),
+            )
+            self._append_event(
+                conn,
+                task_id=task_id,
+                event_type="review_recorded",
+                from_state=None,
+                to_state=None,
+                actor=actor,
+                evidence=self._task_evidence(task),
+                details={
+                    "review_id": review_id,
+                    "verdict": verdict,
+                    "blocking_count": blocking_count,
+                    "execution_id": execution_id,
+                },
+            )
+            return self._review_from_row(
+                conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+            )
+
+        return self._write(operation)
+
+    def get_task(self, task_id: str) -> dict[str, Any]:
+        """Return one task, including its durable dependencies and retry history."""
+
+        conn = self._connect()
+        try:
+            task = self._task_from_row(self._task_row(conn, task_id))
+            task["dependencies"] = [
+                row["depends_on_task_id"]
+                for row in conn.execute(
+                    """
+                    SELECT depends_on_task_id FROM task_dependencies
+                    WHERE task_id = ? ORDER BY depends_on_task_id
+                    """,
+                    (task_id,),
+                )
+            ]
+            task["attempts"] = [
+                self._attempt_from_row(row)
+                for row in conn.execute(
+                    "SELECT * FROM task_attempts WHERE task_id = ? ORDER BY attempt_number",
+                    (task_id,),
+                )
+            ]
+            return task
+        finally:
+            conn.close()
+
+    def list_tasks(
+        self, *, project_id: str | None = None, state: TaskState | str | None = None
+    ) -> list[dict[str, Any]]:
+        """List tasks from durable current state, never from in-memory queues."""
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if state is not None:
+            clauses.append("state = ?")
+            params.append(self._parse_state(state).value)
+        statement = "SELECT * FROM tasks"
+        if clauses:
+            statement += " WHERE " + " AND ".join(clauses)
+        statement += " ORDER BY created_at, id"
+
+        conn = self._connect()
+        try:
+            return [self._task_from_row(row) for row in conn.execute(statement, params)]
+        finally:
+            conn.close()
+
+    def list_events(self, *, task_id: str | None = None) -> list[dict[str, Any]]:
+        """List append-only events in their durable total order."""
+
+        conn = self._connect()
+        try:
+            if task_id is None:
+                rows = conn.execute("SELECT * FROM events ORDER BY sequence")
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM events WHERE task_id = ? ORDER BY sequence", (task_id,)
+                )
+            return [self._event_from_row(row) for row in rows]
+        finally:
+            conn.close()
+
+    def list_executions(self, task_id: str) -> list[dict[str, Any]]:
+        """Return immutable provider-neutral execution history for one task."""
+
+        conn = self._connect()
+        try:
+            self._task_row(conn, task_id)
+            return [
+                self._execution_from_row(row)
+                for row in conn.execute(
+                    "SELECT * FROM executions WHERE task_id = ? ORDER BY started_at, id", (task_id,)
+                )
+            ]
+        finally:
+            conn.close()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            self.database_path,
+            timeout=10.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = FULL")
+        conn.execute("PRAGMA busy_timeout = 10000")
+        return conn
+
+    def _write(self, operation: Callable[[sqlite3.Connection], T]) -> T:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            result = operation(conn)
+            conn.commit()
+            return result
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _require_non_empty(name: str, value: str) -> None:
+        if not isinstance(value, str) or not value.strip():
+            raise ValidationError(f"{name} must be a non-empty string")
+
+    @staticmethod
+    def _mapping_or_empty(value: Mapping[str, Any] | None, name: str) -> Mapping[str, Any]:
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise ValidationError(f"{name} must be a JSON object")
+        return value
+
+    @staticmethod
+    def _parse_state(value: TaskState | str) -> TaskState:
+        try:
+            return parse_task_state(value)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+
+    def _project_row(self, conn: sqlite3.Connection, project_id: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"project {project_id} does not exist")
+        return row
+
+    def _task_row(self, conn: sqlite3.Connection, task_id: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"task {task_id} does not exist")
+        return row
+
+    def _would_create_cycle(
+        self, conn: sqlite3.Connection, task_id: str, depends_on_task_id: str
+    ) -> bool:
+        row = conn.execute(
+            """
+            WITH RECURSIVE prerequisites(id) AS (
+                SELECT depends_on_task_id
+                  FROM task_dependencies
+                 WHERE task_id = ?
+                UNION
+                SELECT dependency.depends_on_task_id
+                  FROM task_dependencies AS dependency
+                  JOIN prerequisites ON dependency.task_id = prerequisites.id
+            )
+            SELECT 1 FROM prerequisites WHERE id = ? LIMIT 1
+            """,
+            (depends_on_task_id, task_id),
+        ).fetchone()
+        return row is not None
+
+    def _assert_dependencies_satisfied(self, conn: sqlite3.Connection, task_id: str) -> None:
+        rows = conn.execute(
+            """
+            SELECT dependency.depends_on_task_id, prerequisite.state
+              FROM task_dependencies AS dependency
+              JOIN tasks AS prerequisite ON prerequisite.id = dependency.depends_on_task_id
+             WHERE dependency.task_id = ? AND prerequisite.state <> ?
+             ORDER BY dependency.depends_on_task_id
+            """,
+            (task_id, TaskState.DONE.value),
+        ).fetchall()
+        if rows:
+            details = ", ".join(f"{row['depends_on_task_id']}={row['state']}" for row in rows)
+            raise DependencyBlockedError(f"task {task_id} has unfinished dependencies: {details}")
+
+    def _assert_integration_review(self, conn: sqlite3.Connection, task_id: str) -> None:
+        review = conn.execute(
+            """
+            SELECT verdict, blocking_count, reviewer_org FROM reviews
+             WHERE task_id = ?
+             ORDER BY created_at DESC, id DESC LIMIT 1
+            """,
+            (task_id,),
+        ).fetchone()
+        if review is None:
+            raise ValidationError("REVIEW -> INTEGRATION requires a persisted review")
+        if review["verdict"] != "APPROVED" or review["blocking_count"] != 0:
+            raise ValidationError("REVIEW -> INTEGRATION requires an approved non-blocking review")
+        implementation_orgs = {
+            row["provider_org"]
+            for row in conn.execute(
+                """
+                SELECT DISTINCT provider_org FROM executions
+                 WHERE task_id = ?
+                   AND lower(role) IN ('implement', 'implementation', 'revise')
+                   AND provider_org IS NOT NULL
+                """,
+                (task_id,),
+            )
+        }
+        if review["reviewer_org"] in implementation_orgs:
+            raise ValidationError(
+                "REVIEW -> INTEGRATION requires an organization independent of implementation"
+            )
+
+    def _close_active_claim_if_needed(
+        self,
+        conn: sqlite3.Connection,
+        task_id: str,
+        source: TaskState,
+        target: TaskState,
+        now: str,
+    ) -> None:
+        if source is not TaskState.RUNNING:
+            return
+        status_for_target = {
+            TaskState.SELF_TEST: "COMPLETED",
+            TaskState.PROVIDER_WAIT: "PROVIDER_WAIT",
+            TaskState.RETRYABLE: "RETRYABLE",
+            TaskState.BLOCKED: "BLOCKED",
+            TaskState.ESCALATED: "ESCALATED",
+            TaskState.CANCELLED: "CANCELLED",
+        }.get(target)
+        if status_for_target is None:
+            return
+        conn.execute(
+            """
+            UPDATE task_attempts
+               SET status = ?, finished_at = ?
+             WHERE task_id = ? AND status = 'RUNNING'
+            """,
+            (status_for_target, now, task_id),
+        )
+        conn.execute(
+            """
+            UPDATE locks
+               SET released_at = ?, release_reason = ?
+             WHERE task_id = ? AND released_at IS NULL
+            """,
+            (now, f"task_transition:{target.value}", task_id),
+        )
+
+    def _append_event(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        task_id: str | None,
+        event_type: str,
+        from_state: TaskState | None,
+        to_state: TaskState | None,
+        actor: str,
+        evidence: Iterable[Mapping[str, Any]],
+        details: Mapping[str, Any],
+    ) -> None:
+        self._require_non_empty("event_type", event_type)
+        self._require_non_empty("actor", actor)
+        validated_evidence = self._validate_evidence(evidence)
+        if not isinstance(details, Mapping):
+            raise ValidationError("event details must be a JSON object")
+        conn.execute(
+            """
+            INSERT INTO events(
+                id, task_id, event_type, from_state, to_state, actor, evidence_json,
+                details_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                _new_id("event"),
+                task_id,
+                event_type,
+                from_state.value if from_state else None,
+                to_state.value if to_state else None,
+                actor,
+                _json(validated_evidence),
+                _json(details),
+                _utc_now(),
+            ),
+        )
+
+    @staticmethod
+    def _task_evidence(task: sqlite3.Row) -> list[dict[str, Any]]:
+        return [
+            {
+                "kind": "commit",
+                "id": "base_sha",
+                "sha256": None,
+                "git_sha": task["base_sha"],
+                "path": None,
+            }
+        ]
+
+    @staticmethod
+    def _validate_evidence(evidence: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        if isinstance(evidence, (str, bytes)):
+            raise ValidationError("evidence must be a non-empty list of evidence references")
+        try:
+            references = list(evidence)
+        except TypeError as exc:
+            raise ValidationError("evidence must be a non-empty list of evidence references") from exc
+        if not references:
+            raise ValidationError("a material state action requires at least one evidence reference")
+        normalized: list[dict[str, Any]] = []
+        for reference in references:
+            if not isinstance(reference, Mapping):
+                raise ValidationError("each evidence reference must be a JSON object")
+            kind = reference.get("kind")
+            identifier = reference.get("id")
+            sha256 = reference.get("sha256")
+            git_sha = reference.get("git_sha")
+            path = reference.get("path")
+            if kind not in _EVIDENCE_KINDS:
+                raise ValidationError(f"unknown evidence kind {kind!r}")
+            if not isinstance(identifier, str) or not identifier.strip():
+                raise ValidationError("evidence id must be a non-empty string")
+            if sha256 is not None and (not isinstance(sha256, str) or not _SHA256_RE.fullmatch(sha256)):
+                raise ValidationError("evidence sha256 must be lowercase 64-character hexadecimal or null")
+            if git_sha is not None and (
+                not isinstance(git_sha, str) or not _GIT_SHA_RE.fullmatch(git_sha)
+            ):
+                raise ValidationError("evidence git_sha must be a full hexadecimal git object id or null")
+            if sha256 is None and git_sha is None:
+                raise ValidationError("evidence requires at least one of sha256 or git_sha")
+            if path is not None and not isinstance(path, str):
+                raise ValidationError("evidence path must be a string or null")
+            normalized.append(
+                {
+                    "kind": kind,
+                    "id": identifier,
+                    "sha256": sha256,
+                    "git_sha": git_sha,
+                    "path": path,
+                }
+            )
+        return normalized
+
+    @staticmethod
+    def _project_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "repo_path": row["repo_path"],
+            "default_branch": row["default_branch"],
+            "metadata": _json_from_db(row["metadata_json"]),
+            "created_at": row["created_at"],
+        }
+
+    @staticmethod
+    def _task_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "project_id": row["project_id"],
+            "title": row["title"],
+            "contract": _json_from_db(row["contract_json"]),
+            "base_sha": row["base_sha"],
+            "state": row["state"],
+            "state_reason": row["state_reason"],
+            "retry_count": row["retry_count"],
+            "max_retries": row["max_retries"],
+            "claimed_by": row["claimed_by"],
+            "claimed_at": row["claimed_at"],
+            "version": row["version"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _attempt_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "task_id": row["task_id"],
+            "attempt_number": row["attempt_number"],
+            "worker_id": row["worker_id"],
+            "status": row["status"],
+            "retry_number": row["retry_number"],
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+        }
+
+    @staticmethod
+    def _execution_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "task_id": row["task_id"],
+            "task_attempt_id": row["task_attempt_id"],
+            "execution_number": row["execution_number"],
+            "role": row["role"],
+            "status": row["status"],
+            "provider": row["provider"],
+            "provider_org": row["provider_org"],
+            "model": row["model"],
+            "external_id": row["external_id"],
+            "input_sha": row["input_sha"],
+            "output_sha": row["output_sha"],
+            "metadata": _json_from_db(row["metadata_json"]),
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+        }
+
+    @staticmethod
+    def _review_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "task_id": row["task_id"],
+            "execution_id": row["execution_id"],
+            "candidate_sha": row["candidate_sha"],
+            "verdict": row["verdict"],
+            "blocking_count": row["blocking_count"],
+            "findings": _json_from_db(row["findings_json"]),
+            "reviewer_org": row["reviewer_org"],
+            "created_at": row["created_at"],
+        }
+
+    @staticmethod
+    def _event_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "sequence": row["sequence"],
+            "id": row["id"],
+            "task_id": row["task_id"],
+            "event_type": row["event_type"],
+            "from_state": row["from_state"],
+            "to_state": row["to_state"],
+            "actor": row["actor"],
+            "evidence": _json_from_db(row["evidence_json"]),
+            "details": _json_from_db(row["details_json"]),
+            "created_at": row["created_at"],
+        }

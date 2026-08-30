@@ -1,0 +1,306 @@
+from __future__ import annotations
+
+import sqlite3
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from state import (
+    ClaimUnavailableError,
+    DependencyBlockedError,
+    InvalidTransitionError,
+    RetryExhaustedError,
+    StateStore,
+    TaskState,
+    ValidationError,
+)
+
+
+BASE_SHA = "a" * 40
+CANDIDATE_SHA = "b" * 40
+
+
+def evidence(identifier: str = "evidence") -> list[dict[str, str | None]]:
+    return [
+        {
+            "kind": "commit",
+            "id": identifier,
+            "sha256": None,
+            "git_sha": BASE_SHA,
+            "path": None,
+        }
+    ]
+
+
+class StateStoreTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.database = Path(self.tempdir.name) / "orchid.db"
+        self.store = StateStore(self.database)
+        self.store.create_project("orchid", "/repo/orchid", "main")
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def create_task(self, task_id: str, *, max_retries: int = 3) -> dict[str, object]:
+        return self.store.create_task(
+            task_id,
+            "orchid",
+            f"Task {task_id}",
+            BASE_SHA,
+            contract={"contract_version": "1", "task_id": task_id},
+            max_retries=max_retries,
+        )
+
+    def ready_task(self, task_id: str) -> dict[str, object]:
+        return self.store.transition_task(task_id, TaskState.READY, evidence=evidence("ready"))
+
+    def advance_to_done(self, task_id: str) -> dict[str, object]:
+        self.ready_task(task_id)
+        claim = self.store.claim_task(task_id, "worker-1")
+        self.store.record_execution(
+            task_id,
+            claim["claim"]["attempt_id"],  # type: ignore[index]
+            role="implement",
+            status="SUCCEEDED",
+            provider="fixture-provider",
+            provider_org="fixture-org",
+            model="fixture-model",
+            external_id=f"{task_id}-run-1",
+            input_sha=BASE_SHA,
+            output_sha=CANDIDATE_SHA,
+        )
+        self.store.transition_task(task_id, TaskState.SELF_TEST, evidence=evidence("self-test"))
+        self.store.transition_task(task_id, TaskState.REVIEW, evidence=evidence("review"))
+        review_execution = self.store.record_execution(
+            task_id,
+            claim["claim"]["attempt_id"],  # type: ignore[index]
+            role="review",
+            status="SUCCEEDED",
+            provider="review-provider",
+            provider_org="independent-org",
+            model="review-model",
+            external_id=f"{task_id}-review-1",
+            input_sha=CANDIDATE_SHA,
+        )
+        self.store.record_review(
+            task_id,
+            verdict="APPROVED",
+            execution_id=review_execution["id"],
+            candidate_sha=CANDIDATE_SHA,
+        )
+        self.store.transition_task(
+            task_id, TaskState.INTEGRATION, evidence=evidence("integration")
+        )
+        return self.store.transition_task(task_id, TaskState.DONE, evidence=evidence("done"))
+
+    def test_valid_lifecycle_persists_provider_history_and_transition_events(self) -> None:
+        self.create_task("CP-1")
+
+        task = self.advance_to_done("CP-1")
+
+        self.assertEqual(task["state"], TaskState.DONE.value)
+        self.assertEqual(task["retry_count"], 0)
+        executions = self.store.list_executions("CP-1")
+        self.assertEqual(len(executions), 2)
+        self.assertEqual(executions[0]["provider"], "fixture-provider")
+        self.assertEqual(executions[0]["provider_org"], "fixture-org")
+        transitions = [
+            event["to_state"]
+            for event in self.store.list_events(task_id="CP-1")
+            if event["event_type"] in {"task_claimed", "task_transitioned"}
+        ]
+        self.assertEqual(
+            transitions,
+            [
+                TaskState.READY.value,
+                TaskState.RUNNING.value,
+                TaskState.SELF_TEST.value,
+                TaskState.REVIEW.value,
+                TaskState.INTEGRATION.value,
+                TaskState.DONE.value,
+            ],
+        )
+        self.assertTrue(all(event["evidence"] for event in self.store.list_events(task_id="CP-1")))
+
+    def test_invalid_transitions_fail_explicitly_and_done_is_immutable(self) -> None:
+        self.create_task("CP-2")
+
+        with self.assertRaises(InvalidTransitionError):
+            self.store.transition_task("CP-2", TaskState.SELF_TEST, evidence=evidence())
+
+        self.advance_to_done("CP-2")
+        with self.assertRaises(InvalidTransitionError):
+            self.store.transition_task("CP-2", TaskState.READY, evidence=evidence("reopen"))
+
+        self.assertEqual(self.store.get_task("CP-2")["state"], TaskState.DONE.value)
+
+    def test_review_cannot_self_approve_implementation_organization(self) -> None:
+        self.create_task("CP-review")
+        self.ready_task("CP-review")
+        claim = self.store.claim_task("CP-review", "worker-1")
+        attempt_id = claim["claim"]["attempt_id"]  # type: ignore[index]
+        self.store.record_execution(
+            "CP-review",
+            attempt_id,
+            role="implement",
+            status="SUCCEEDED",
+            provider="implementation-provider",
+            provider_org="same-org",
+            external_id="implementation-run",
+        )
+        self.store.transition_task(
+            "CP-review", TaskState.SELF_TEST, evidence=evidence("self-test")
+        )
+        self.store.transition_task("CP-review", TaskState.REVIEW, evidence=evidence("review"))
+        review_execution = self.store.record_execution(
+            "CP-review",
+            attempt_id,
+            role="review",
+            status="SUCCEEDED",
+            provider="review-provider",
+            provider_org="same-org",
+            external_id="review-run",
+        )
+        self.store.record_review(
+            "CP-review", verdict="APPROVED", execution_id=review_execution["id"]
+        )
+
+        with self.assertRaises(ValidationError):
+            self.store.transition_task(
+                "CP-review", TaskState.INTEGRATION, evidence=evidence("integration")
+            )
+
+    def test_concurrent_claims_allow_exactly_one_worker(self) -> None:
+        self.create_task("CP-3")
+        self.ready_task("CP-3")
+        barrier = threading.Barrier(2)
+        successes: list[dict[str, object]] = []
+        failures: list[Exception] = []
+        result_lock = threading.Lock()
+
+        def contender(worker_id: str) -> None:
+            barrier.wait()
+            try:
+                result = self.store.claim_task("CP-3", worker_id)
+                with result_lock:
+                    successes.append(result)
+            except Exception as exc:  # Assertion below validates the expected rejection.
+                with result_lock:
+                    failures.append(exc)
+
+        workers = [threading.Thread(target=contender, args=(f"worker-{number}",)) for number in (1, 2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+
+        self.assertEqual(len(successes), 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIsInstance(failures[0], ClaimUnavailableError)
+        task = self.store.get_task("CP-3")
+        self.assertEqual(task["state"], TaskState.RUNNING.value)
+        self.assertEqual(len(task["attempts"]), 1)
+        claim_events = [
+            event for event in self.store.list_events(task_id="CP-3") if event["event_type"] == "task_claimed"
+        ]
+        self.assertEqual(len(claim_events), 1)
+
+    def test_global_implementation_cap_refuses_a_fourth_live_worker(self) -> None:
+        for number in range(1, 5):
+            task_id = f"CP-cap-{number}"
+            self.create_task(task_id)
+            self.ready_task(task_id)
+
+        for number in range(1, 4):
+            self.store.claim_task(f"CP-cap-{number}", f"worker-{number}")
+        with self.assertRaises(ClaimUnavailableError):
+            self.store.claim_task("CP-cap-4", "worker-4")
+
+        self.assertEqual(self.store.get_task("CP-cap-4")["state"], TaskState.READY.value)
+
+    def test_dependencies_block_readiness_until_prerequisite_is_done(self) -> None:
+        self.create_task("CP-parent")
+        self.create_task("CP-child")
+        self.store.add_dependency("CP-child", "CP-parent")
+
+        with self.assertRaises(DependencyBlockedError):
+            self.ready_task("CP-child")
+
+        self.advance_to_done("CP-parent")
+        child = self.ready_task("CP-child")
+        claim = self.store.claim_task("CP-child", "child-worker")
+
+        self.assertEqual(child["state"], TaskState.READY.value)
+        self.assertEqual(claim["state"], TaskState.RUNNING.value)
+
+    def test_retry_count_is_durable_and_new_attempt_is_allocated(self) -> None:
+        self.create_task("CP-4", max_retries=1)
+        self.ready_task("CP-4")
+        first_claim = self.store.claim_task("CP-4", "worker-1")
+        retryable = self.store.transition_task(
+            "CP-4", TaskState.RETRYABLE, evidence=evidence("provider-failure")
+        )
+        ready = self.store.transition_task("CP-4", TaskState.READY, evidence=evidence("retry-ready"))
+        second_claim = self.store.claim_task("CP-4", "worker-2")
+
+        self.assertEqual(first_claim["claim"]["attempt_number"], 1)  # type: ignore[index]
+        self.assertEqual(retryable["retry_count"], 1)
+        self.assertEqual(ready["retry_count"], 1)
+        self.assertEqual(second_claim["claim"]["attempt_number"], 2)  # type: ignore[index]
+        attempts = self.store.get_task("CP-4")["attempts"]
+        self.assertEqual([attempt["status"] for attempt in attempts], ["RETRYABLE", "RUNNING"])
+        with self.assertRaises(RetryExhaustedError):
+            self.store.transition_task("CP-4", TaskState.RETRYABLE, evidence=evidence("exhaust"))
+
+    def test_cancellation_releases_claim_and_is_terminal(self) -> None:
+        self.create_task("CP-5")
+        self.ready_task("CP-5")
+        self.store.claim_task("CP-5", "worker-1")
+
+        cancelled = self.store.transition_task(
+            "CP-5", TaskState.CANCELLED, evidence=evidence("cancel"), reason="operator_cancelled"
+        )
+
+        self.assertEqual(cancelled["state"], TaskState.CANCELLED.value)
+        self.assertIsNone(cancelled["claimed_by"])
+        self.assertEqual(self.store.get_task("CP-5")["attempts"][0]["status"], "CANCELLED")
+        conn = sqlite3.connect(self.database)
+        try:
+            active_locks = conn.execute(
+                "SELECT COUNT(*) FROM locks WHERE task_id = ? AND released_at IS NULL", ("CP-5",)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(active_locks, 0)
+        with self.assertRaises(InvalidTransitionError):
+            self.store.transition_task("CP-5", TaskState.READY, evidence=evidence("restart"))
+
+    def test_restart_keeps_state_attempts_and_immutable_events(self) -> None:
+        self.create_task("CP-6")
+        self.ready_task("CP-6")
+        self.store.claim_task("CP-6", "worker-1")
+        event_count = len(self.store.list_events(task_id="CP-6"))
+
+        restarted = StateStore(self.database)
+        task = restarted.get_task("CP-6")
+
+        self.assertEqual(task["state"], TaskState.RUNNING.value)
+        self.assertEqual(task["attempts"][0]["attempt_number"], 1)
+        self.assertEqual(len(restarted.list_events(task_id="CP-6")), event_count)
+        conn = sqlite3.connect(self.database)
+        try:
+            event_id = conn.execute("SELECT id FROM events WHERE task_id = ? LIMIT 1", ("CP-6",)).fetchone()[0]
+            with self.assertRaises(sqlite3.DatabaseError):
+                conn.execute("UPDATE events SET actor = 'tampered' WHERE id = ?", (event_id,))
+        finally:
+            conn.close()
+        next_state = restarted.transition_task(
+            "CP-6", TaskState.SELF_TEST, evidence=evidence("after-restart")
+        )
+        self.assertEqual(next_state["state"], TaskState.SELF_TEST.value)
+
+
+if __name__ == "__main__":
+    unittest.main()
