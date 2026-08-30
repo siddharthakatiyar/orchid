@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 import tempfile
 import time
@@ -8,37 +9,56 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from contracts import CancellationToken, NormalizedOutcome, ProviderRequest, WorkerInput, validate_worker_output
+from execution.process import LocalProcessRunner
 from providers import DeterministicMockProvider, ProviderGateway, ProviderRegistry
 
 
-def request(worktree: Path, *, plan=None, timeout=1.0, tools=("filesystem.write",)):
+def request(worktree: Path, *, plan=None, timeout=1.0, tools=("filesystem.write",), input_sha="a" * 40):
     worker = WorkerInput(
         execution_id="exec-1", task={"contract_version": "1", "task_id": "CP-1"},
         repository_path=worktree, worktree_path=worktree, context_packet={"mock_plan": plan or {}},
-        permitted_tools=tools, timeout_seconds=timeout, maximum_attempts=2, input_sha="a" * 40,
+        permitted_tools=tools, timeout_seconds=timeout, maximum_attempts=2, input_sha=input_sha,
     )
     return ProviderRequest("invoke-1", worker, "mock")
 
 
 class ProviderGatewayTests(unittest.TestCase):
-    def gateway(self):
+    def gateway(self, process_runner=None):
         registry = ProviderRegistry()
-        registry.register("mock", DeterministicMockProvider())
+        registry.register("mock", DeterministicMockProvider(process_runner=process_runner))
         return ProviderGateway(registry)
 
     def test_mock_deterministically_modifies_worktree_and_writes_valid_report(self):
         with tempfile.TemporaryDirectory() as directory:
             worktree = Path(directory)
-            result = self.gateway().invoke(request(worktree, plan={
+            subprocess.run(["git", "-C", str(worktree), "init", "--initial-branch=main"], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", str(worktree), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(worktree), "config", "user.email", "test@example.invalid"], check=True)
+            (worktree / "baseline.txt").write_text("baseline\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(worktree), "add", "baseline.txt"], check=True)
+            subprocess.run(["git", "-C", str(worktree), "commit", "-m", "baseline"], check=True, stdout=subprocess.DEVNULL)
+            base_sha = subprocess.run(
+                ["git", "-C", str(worktree), "rev-parse", "HEAD"],
+                check=True,
+                text=True,
+                stdout=subprocess.PIPE,
+            ).stdout.strip()
+            runner = LocalProcessRunner(worktree / ".process-logs")
+            worker_request = request(worktree, input_sha=base_sha, plan={
                 "writes": {"dummy.txt": "fixed content\n", "nested/a.txt": "A\n"},
                 "summary": "Fixture update", "test_results": [{"test_id": "unit", "claimed_exit_code": 0}],
                 "acceptance_status": "not_verified",
-            }))
+                "commands": [
+                    {"command": ["git", "add", "dummy.txt", "nested/a.txt"]},
+                    {"command": ["git", "commit", "-m", "fixture update"]},
+                ],
+            })
+            result = self.gateway(runner).invoke(worker_request)
             self.assertEqual(result.outcome, NormalizedOutcome.SUCCESS)
             self.assertEqual((worktree / "dummy.txt").read_text(), "fixed content\n")
             self.assertEqual(result.worker_output.files_changed, ("dummy.txt", "nested/a.txt"))
             report = json.loads((worktree / ".orchid/worker-output.json").read_text())
-            self.assertEqual(validate_worker_output(report, request(worktree)).summary, "Fixture update")
+            self.assertEqual(validate_worker_output(report, worker_request).summary, "Fixture update")
             self.assertEqual(result.audit.provider_org, "orchid-fixture")
 
     def test_missing_provider_needs_human_without_fallback(self):

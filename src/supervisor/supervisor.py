@@ -1,0 +1,1310 @@
+"""The first complete, deterministic autonomous control-plane vertical slice."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import threading
+import time
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Mapping
+
+from contracts import (
+    CancellationToken,
+    NormalizedOutcome,
+    ProviderExecutionResult,
+    ProviderRequest,
+    WorkerInput,
+    WorkerOutput,
+    validate_task_contract,
+    validate_task_repository,
+    validate_worker_output,
+)
+from execution.process import LocalProcessRunner
+from git.worktree import WorktreeManager
+from providers import DeterministicMockProvider, ProviderGateway, ProviderRegistry
+from state import InvalidTransitionError, NotFoundError, StateStore, TaskState
+
+from .context import ContextBuilder
+from .integration import DeterministicIntegrator
+from .verification import DeterministicVerifier
+
+
+class SupervisorCrash(RuntimeError):
+    """Deterministic test hook that simulates termination after a durable stage."""
+
+
+@dataclass(frozen=True)
+class SupervisorOutcome:
+    task_id: str
+    state: str
+    candidate_sha: str | None
+    integrated_sha: str | None
+    reason: str | None
+    events: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class TruthSliceSupervisor:
+    """Drive exactly one supplied ticket using only durable stage evidence."""
+
+    def __init__(
+        self,
+        store: StateStore,
+        repo_path: str | Path,
+        artifact_root: str | Path,
+        *,
+        implementation_plan: Mapping[str, Any],
+        review_plan: Mapping[str, Any] | None = None,
+        gateway: ProviderGateway | None = None,
+        implementation_provider: str = "mock-worker",
+        review_provider: str = "mock-reviewer",
+        context_max_bytes: int = 64 * 1024,
+        provider_timeout_seconds: float = 30,
+        crash_after_state: str | None = None,
+    ) -> None:
+        self.store = store
+        self.repo_path = Path(repo_path).resolve()
+        self.artifact_root = Path(artifact_root).resolve()
+        self.artifact_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.runner = LocalProcessRunner(
+            self.artifact_root / "process-logs", cancellation_grace_seconds=0.1
+        )
+        self.worktrees = WorktreeManager(self.repo_path)
+        self.verifier = DeterministicVerifier(store, self.runner)
+        self.integrator = DeterministicIntegrator(
+            store, self.worktrees, self.runner, self.verifier
+        )
+        self.context_builder = ContextBuilder(max_bytes=context_max_bytes)
+        self.implementation_plan = dict(implementation_plan)
+        self.review_plan = dict(review_plan or {"summary": "No blocking findings.", "findings": []})
+        self.implementation_provider = implementation_provider
+        self.review_provider = review_provider
+        self.provider_timeout_seconds = provider_timeout_seconds
+        self.crash_after_state = crash_after_state
+        self._crash_raised = False
+        self._active_tokens: dict[str, CancellationToken] = {}
+        self._token_lock = threading.Lock()
+        if gateway is None:
+            registry = ProviderRegistry()
+            registry.register(
+                implementation_provider,
+                DeterministicMockProvider(
+                    implementation_provider,
+                    "mock-worker-org",
+                    process_runner=self.runner,
+                ),
+            )
+            registry.register(
+                review_provider,
+                DeterministicMockProvider(
+                    review_provider,
+                    "mock-review-org",
+                    process_runner=self.runner,
+                ),
+            )
+            gateway = ProviderGateway(registry)
+        self.gateway = gateway
+
+    def run(self, ticket: Mapping[str, Any]) -> SupervisorOutcome:
+        """Create/load and advance one ticket until success or a safe stopping state."""
+
+        task = validate_task_contract(ticket)
+        if Path(task["repo_path"]).resolve() != self.repo_path:
+            raise ValueError("ticket repo_path does not match the supervisor repository")
+        self._create_or_load(task)
+
+        while True:
+            if not self._checkpoint():
+                return self._outcome(str(task["task_id"]), reason="STOP_ALL")
+            durable = self.store.get_task(str(task["task_id"]))
+            state = TaskState(durable["state"])
+            if state is TaskState.DRAFT:
+                self._accept(task)
+            elif state is TaskState.READY:
+                self._dispatch_implementation(task, durable)
+            elif state is TaskState.RUNNING:
+                terminal = self._execute_implementation(task)
+                if terminal:
+                    return self._outcome(str(task["task_id"]), reason=terminal)
+            elif state is TaskState.SELF_TEST:
+                terminal = self._verify(task)
+                if terminal:
+                    return self._outcome(str(task["task_id"]), reason=terminal)
+            elif state is TaskState.REVIEW:
+                terminal = self._review(task)
+                if terminal:
+                    return self._outcome(str(task["task_id"]), reason=terminal)
+            elif state is TaskState.INTEGRATION:
+                terminal = self._integrate(task)
+                if terminal and terminal != "done":
+                    return self._outcome(str(task["task_id"]), reason=terminal)
+            elif state in {
+                TaskState.RETRYABLE,
+                TaskState.BLOCKED,
+                TaskState.ESCALATED,
+                TaskState.CANCELLED,
+                TaskState.PROVIDER_WAIT,
+            }:
+                return self._outcome(str(task["task_id"]), reason=durable["state_reason"])
+            elif state is TaskState.DONE:
+                return self._outcome(str(task["task_id"]), reason=None)
+            else:  # pragma: no cover - every current enum is handled above.
+                raise RuntimeError(f"unsupported supervisor state {state.value}")
+
+    def pause(self, *, reason: str = "operator_pause") -> dict[str, Any]:
+        """Prevent new stage advancement while retaining active durable state."""
+
+        return self.store.set_control_mode("PAUSED", reason=reason)
+
+    def resume(self, *, reason: str = "operator_resume") -> dict[str, Any]:
+        """Allow a paused supervisor to continue from its durable stage."""
+
+        return self.store.set_control_mode("RUNNING", reason=reason)
+
+    def stop_all(self, *, reason: str = "operator_stop_all") -> dict[str, Any]:
+        """Cancel live invocations and terminally stop every active task."""
+
+        control = self.store.set_control_mode("STOPPED", reason=reason)
+        with self._token_lock:
+            tokens = tuple(self._active_tokens.values())
+        for token in tokens:
+            token.cancel()
+        for task in self.store.list_tasks():
+            state = TaskState(task["state"])
+            if state in {TaskState.DONE, TaskState.CANCELLED}:
+                continue
+            try:
+                self.store.transition_task(
+                    task["id"],
+                    TaskState.CANCELLED,
+                    evidence=[self._commit_evidence("stop-all-base", task["base_sha"])],
+                    reason=reason,
+                    actor="operator",
+                )
+            except InvalidTransitionError:
+                # A concurrent stage transition wins atomically; inspect and
+                # cancel it on the next pass if it remains non-terminal.
+                current = self.store.get_task(task["id"])
+                if current["state"] not in {TaskState.DONE.value, TaskState.CANCELLED.value}:
+                    self.store.transition_task(
+                        task["id"],
+                        TaskState.CANCELLED,
+                        evidence=[self._commit_evidence("stop-all-base", task["base_sha"])],
+                        reason=reason,
+                        actor="operator",
+                    )
+        return control
+
+    def _create_or_load(self, task: Mapping[str, Any]) -> None:
+        try:
+            project = self.store.get_project(str(task["project_id"]))
+        except NotFoundError:
+            project = self.store.create_project(
+                str(task["project_id"]),
+                str(self.repo_path),
+                str(task["default_branch"]),
+            )
+        if (
+            Path(project["repo_path"]).resolve() != self.repo_path
+            or project["default_branch"] != task["default_branch"]
+        ):
+            raise ValueError("registered project does not match ticket repository authority")
+        try:
+            durable = self.store.get_task(str(task["task_id"]))
+        except NotFoundError:
+            self.store.create_task(
+                str(task["task_id"]),
+                str(task["project_id"]),
+                str(task["objective"]),
+                str(task["base_sha"]),
+                contract=task,
+                max_retries=int(task.get("max_retries", 1)),
+            )
+            durable = self.store.get_task(str(task["task_id"]))
+        if durable["contract"] != dict(task) or durable["base_sha"] != task["base_sha"]:
+            raise ValueError("existing task contract differs from the supplied ticket")
+
+    def _accept(self, task: Mapping[str, Any]) -> None:
+        validate_task_repository(task)
+        task_id = str(task["task_id"])
+        ticket_path, ticket_hash = self._write_json_immutable(
+            self._task_artifacts(task_id) / "ticket.json", task
+        )
+        self.store.record_artifact(
+            artifact_id=f"ticket-{task_id}",
+            task_id=task_id,
+            kind="task_contract",
+            stage="accept",
+            git_sha=str(task["base_sha"]),
+            sha256=ticket_hash,
+            path=str(ticket_path),
+            payload={"risk": task["risk"]},
+        )
+        if task["risk"] != "ordinary":
+            self.store.transition_task(
+                task_id,
+                TaskState.BLOCKED,
+                evidence=[self._file_evidence("ticket", ticket_path, ticket_hash, kind="diff")],
+                reason="high_risk_requires_human",
+            )
+            self._after_transition(TaskState.BLOCKED)
+            return
+        action = self._plan_action(
+            task_id,
+            kind="ACCEPT_TASK",
+            from_state="DRAFT",
+            to_state="READY",
+            input_key=str(task["base_sha"]),
+            reason_code="ticket_validated",
+            evidence=[self._commit_evidence("base", str(task["base_sha"]))],
+        )
+        self.store.transition_task(
+            task_id,
+            TaskState.READY,
+            evidence=[self._commit_evidence("base", str(task["base_sha"]))],
+        )
+        self.store.finish_action(action["idempotency_key"], details={"ticket_sha256": ticket_hash})
+        self._after_transition(TaskState.READY)
+
+    def _dispatch_implementation(
+        self, task: Mapping[str, Any], durable: Mapping[str, Any]
+    ) -> None:
+        task_id = str(task["task_id"])
+        attempt_number = len(durable["attempts"]) + 1
+        execution_id = self._implementation_execution_id(task_id, attempt_number)
+        action = self._plan_action(
+            task_id,
+            kind="DISPATCH_IMPLEMENTER",
+            from_state="READY",
+            to_state="RUNNING",
+            input_key=f"{task['base_sha']}:{attempt_number}",
+            reason_code="ticket_ready",
+            evidence=[self._commit_evidence("base", str(task["base_sha"]))],
+            details={"execution_id": execution_id, "attempt": attempt_number},
+        )
+        claim = self.store.claim_task(task_id, execution_id)
+        self._ensure_implementation_dispatch(task, claim["claim"])
+        self.store.finish_action(
+            action["idempotency_key"],
+            details={
+                "execution_id": execution_id,
+                "attempt_id": claim["claim"]["attempt_id"],
+            },
+        )
+        self._after_transition(TaskState.RUNNING)
+
+    def _ensure_implementation_dispatch(
+        self, task: Mapping[str, Any], claim: Mapping[str, Any]
+    ) -> tuple[str, Path, dict[str, Any]]:
+        task_id = str(task["task_id"])
+        attempt_number = int(claim["attempt_number"])
+        execution_id = self._implementation_execution_id(task_id, attempt_number)
+        role = "implement" if attempt_number == 1 else "revise"
+        record = self.worktrees.create_execution_worktree(
+            task_id=task_id,
+            execution_id=execution_id,
+            role=role,
+            base_sha=str(task["base_sha"]),
+        )
+        self.store.record_worktree(
+            execution_id=execution_id,
+            task_id=task_id,
+            role=role,
+            branch=record.branch,
+            path=str(record.path),
+            base_sha=record.base_sha,
+        )
+        packet = self.context_builder.build(
+            task,
+            manifest_id=f"ctx-{execution_id}",
+            extra={"mock_plan": self.implementation_plan},
+        )
+        context_path, context_hash = self.context_builder.write(
+            packet, self._task_artifacts(task_id) / execution_id / "context.json"
+        )
+        self.store.record_artifact(
+            artifact_id=f"context-{execution_id}",
+            task_id=task_id,
+            kind="context_manifest",
+            stage="implementation",
+            sha256=context_hash,
+            path=str(context_path),
+            payload={
+                "manifest": packet["context_manifest"],
+                "context_bytes": packet["context_bytes"],
+            },
+        )
+        return execution_id, context_path, packet
+
+    def _execute_implementation(self, task: Mapping[str, Any]) -> str | None:
+        task_id = str(task["task_id"])
+        durable = self.store.get_task(task_id)
+        attempt = durable["attempts"][-1]
+        execution_id, context_path, packet = self._ensure_implementation_dispatch(task, attempt)
+        dispatch_key = self._action_key(
+            task_id,
+            "DISPATCH_IMPLEMENTER",
+            f"{task['base_sha']}:{attempt['attempt_number']}",
+        )
+        actions = {action["idempotency_key"]: action for action in self.store.list_actions(task_id)}
+        if dispatch_key not in actions:
+            self._plan_action(
+                task_id,
+                kind="DISPATCH_IMPLEMENTER",
+                from_state="READY",
+                to_state="RUNNING",
+                input_key=f"{task['base_sha']}:{attempt['attempt_number']}",
+                reason_code="restart_reconciliation",
+                evidence=[self._commit_evidence("base", str(task["base_sha"]))],
+                details={"execution_id": execution_id, "attempt": attempt["attempt_number"]},
+            )
+        self.store.finish_action(dispatch_key, details={"reconciled": True})
+        worktree = Path(self.store.get_worktree(execution_id)["path"])
+        request = self._provider_request(
+            task,
+            execution_id=execution_id,
+            role="implement" if attempt["attempt_number"] == 1 else "revise",
+            attempt=int(attempt["attempt_number"]),
+            branch=self.store.get_worktree(execution_id)["branch"],
+            worktree=worktree,
+            input_sha=str(task["base_sha"]),
+            candidate_sha=None,
+            context_path=context_path,
+            packet=packet,
+            provider=self.implementation_provider,
+        )
+        normalized, worker_output, artifact = self._invoke_or_recover(
+            task,
+            attempt_id=attempt["id"],
+            request=request,
+        )
+        if self.store.get_task(task_id)["state"] == TaskState.CANCELLED.value:
+            return "STOP_ALL"
+        if normalized["status"] != "succeeded" or worker_output is None:
+            return self._retry_or_block(
+                task,
+                evidence=[self._artifact_evidence(artifact, "execution_result")],
+                reason=f"provider_{normalized['status']}",
+            )
+        candidate_sha = str(worker_output.head_sha)
+        action = self._plan_action(
+            task_id,
+            kind="RUN_VERIFICATION",
+            from_state="RUNNING",
+            to_state="SELF_TEST",
+            input_key=candidate_sha,
+            reason_code="candidate_reported",
+            candidate_sha=candidate_sha,
+            evidence=[
+                self._artifact_evidence(artifact, "execution_result"),
+                self._commit_evidence("candidate", candidate_sha),
+            ],
+        )
+        self.store.transition_task(
+            task_id,
+            TaskState.SELF_TEST,
+            evidence=[
+                self._artifact_evidence(artifact, "execution_result"),
+                self._commit_evidence("candidate", candidate_sha),
+            ],
+        )
+        self._after_transition(TaskState.SELF_TEST)
+        # RUN_VERIFICATION remains planned until deterministic tests finish.
+        assert action["status"] in {"planned", "applied"}
+        return None
+
+    def _verify(self, task: Mapping[str, Any]) -> str | None:
+        task_id = str(task["task_id"])
+        implementation = self._latest_execution(task_id, roles={"implement", "revise"})
+        execution_id = str(implementation["external_id"]).removeprefix("invoke-")
+        worktree_record = self.store.get_worktree(execution_id)
+        if worktree_record is None:
+            raise RuntimeError("candidate worktree record is missing")
+        report_path = Path(implementation["metadata"]["worker_report_path"])
+        worker_output = validate_worker_output(json.loads(report_path.read_text(encoding="utf-8")))
+        token = CancellationToken()
+        self._register_token(execution_id, token)
+        try:
+            result = self.verifier.verify_candidate(
+                task,
+                execution_id=execution_id,
+                worktree=Path(worktree_record["path"]),
+                worker_output=worker_output,
+                cancellation=token,
+            )
+        finally:
+            self._unregister_token(execution_id)
+        verification_path, verification_hash = self.verifier.write_result(
+            result,
+            self._task_artifacts(task_id) / execution_id / "verification.json",
+        )
+        artifact = self.store.record_artifact(
+            artifact_id=f"verification-{execution_id}",
+            task_id=task_id,
+            kind="test_result",
+            stage="candidate",
+            git_sha=result.candidate_sha,
+            sha256=verification_hash,
+            path=str(verification_path),
+            payload={"passed": result.passed, "changed_files": list(result.changed_files)},
+        )
+        verification_key = self._action_key(task_id, "RUN_VERIFICATION", result.candidate_sha)
+        if result.passed:
+            self.store.finish_action(
+                verification_key,
+                details={"verification_artifact_id": artifact["id"]},
+            )
+            self._prepare_review(task, result.to_dict(), artifact)
+            return None
+        self.store.finish_action(
+            verification_key,
+            status="failed",
+            details={"verification_artifact_id": artifact["id"]},
+        )
+        action = self._plan_action(
+            task_id,
+            kind="REQUEST_REVISION",
+            from_state="SELF_TEST",
+            to_state="RETRYABLE",
+            input_key=result.candidate_sha,
+            reason_code="deterministic_verification_failed",
+            candidate_sha=result.candidate_sha,
+            evidence=[self._artifact_evidence(artifact, "test_result")],
+        )
+        outcome = self._retry_or_block(
+            task,
+            evidence=[self._artifact_evidence(artifact, "test_result")],
+            reason="deterministic_verification_failed",
+        )
+        self.store.finish_action(action["idempotency_key"], details={"outcome": outcome})
+        return outcome
+
+    def _prepare_review(
+        self,
+        task: Mapping[str, Any],
+        verification: Mapping[str, Any],
+        verification_artifact: Mapping[str, Any],
+    ) -> None:
+        task_id = str(task["task_id"])
+        candidate_sha = str(verification["candidate_sha"])
+        attempt_number = len(self.store.get_task(task_id)["attempts"])
+        execution_id = f"review-{task_id}-{attempt_number}"
+        record = self.worktrees.create_execution_worktree(
+            task_id=task_id,
+            execution_id=execution_id,
+            role="review",
+            base_sha=candidate_sha,
+        )
+        (record.path / ".orchid").mkdir(mode=0o700, exist_ok=True)
+        diff_text = self._git(
+            self.repo_path, "diff", "--binary", str(task["base_sha"]), candidate_sha
+        )
+        review_dir = self._task_artifacts(task_id) / execution_id
+        diff_path, diff_hash = self._write_bytes_immutable(
+            review_dir / "candidate.patch", diff_text.encode("utf-8")
+        )
+        review_request = {
+            "contract_version": "1",
+            "review_execution_id": execution_id,
+            "task": dict(task),
+            "candidate_sha": candidate_sha,
+            "diff": {"path": str(diff_path), "sha256": diff_hash},
+            "verification": verification,
+        }
+        request_path, request_hash = self._write_json_immutable(
+            review_dir / "review-request.json", review_request
+        )
+        review_packet = {
+            "contract_version": "1",
+            "task": dict(task),
+            "review_request": review_request,
+            "mock_plan": self.review_plan,
+            "context_manifest": {
+                "manifest_id": f"ctx-{execution_id}",
+                "sha256": request_hash,
+                "items": [
+                    {"source": f"artifact:{request_path}", "sha256": request_hash, "purpose": "exact review request"},
+                    {"source": f"artifact:{diff_path}", "sha256": diff_hash, "purpose": "exact candidate diff"},
+                ],
+                "omissions": [],
+            },
+        }
+        context_path, context_hash = self.context_builder.write(
+            review_packet, review_dir / "context.json"
+        )
+        self.store.record_worktree(
+            execution_id=execution_id,
+            task_id=task_id,
+            role="review",
+            branch=record.branch,
+            path=str(record.path),
+            base_sha=record.base_sha,
+        )
+        self.store.record_artifact(
+            artifact_id=f"review-request-{execution_id}",
+            task_id=task_id,
+            kind="review_request",
+            stage="review",
+            git_sha=candidate_sha,
+            sha256=request_hash,
+            path=str(request_path),
+            payload={"diff_path": str(diff_path), "diff_sha256": diff_hash, "context_path": str(context_path), "context_sha256": context_hash},
+        )
+        self.worktrees.make_execution_read_only(task_id, execution_id)
+        action = self._plan_action(
+            task_id,
+            kind="DISPATCH_REVIEWER",
+            from_state="SELF_TEST",
+            to_state="REVIEW",
+            input_key=candidate_sha,
+            reason_code="candidate_verified",
+            candidate_sha=candidate_sha,
+            evidence=[
+                self._artifact_evidence(verification_artifact, "test_result"),
+                self._commit_evidence("candidate", candidate_sha),
+            ],
+            details={"review_execution_id": execution_id},
+        )
+        self.store.transition_task(
+            task_id,
+            TaskState.REVIEW,
+            evidence=[
+                self._artifact_evidence(verification_artifact, "test_result"),
+                self._commit_evidence("candidate", candidate_sha),
+            ],
+        )
+        self.store.finish_action(
+            action["idempotency_key"], details={"review_request_sha256": request_hash}
+        )
+        self._after_transition(TaskState.REVIEW)
+
+    def _review(self, task: Mapping[str, Any]) -> str | None:
+        task_id = str(task["task_id"])
+        attempt = self.store.get_task(task_id)["attempts"][-1]
+        candidate = self._latest_execution(task_id, roles={"implement", "revise"})["output_sha"]
+        execution_id = f"review-{task_id}-{attempt['attempt_number']}"
+        review_worktree = self.store.get_worktree(execution_id)
+        if review_worktree is None:
+            verification_artifact = self.store.get_artifact(
+                f"verification-{self._implementation_execution_id(task_id, attempt['attempt_number'])}"
+            )
+            if verification_artifact is None:
+                raise RuntimeError("verified candidate artifact is missing")
+            verification = json.loads(Path(verification_artifact["path"]).read_text(encoding="utf-8"))
+            self._prepare_review(task, verification, verification_artifact)
+            review_worktree = self.store.get_worktree(execution_id)
+        review_request_artifact = self.store.get_artifact(f"review-request-{execution_id}")
+        assert review_request_artifact is not None and review_worktree is not None
+        packet = json.loads(
+            Path(review_request_artifact["payload"]["context_path"]).read_text(encoding="utf-8")
+        )
+        request = self._provider_request(
+            task,
+            execution_id=execution_id,
+            role="review",
+            attempt=int(attempt["attempt_number"]),
+            branch=review_worktree["branch"],
+            worktree=Path(review_worktree["path"]),
+            input_sha=str(candidate),
+            candidate_sha=str(candidate),
+            context_path=Path(review_request_artifact["payload"]["context_path"]),
+            packet=packet,
+            provider=self.review_provider,
+        )
+        normalized, worker_output, result_artifact = self._invoke_or_recover(
+            task,
+            attempt_id=attempt["id"],
+            request=request,
+        )
+        if self.store.get_task(task_id)["state"] == TaskState.CANCELLED.value:
+            return "STOP_ALL"
+        if normalized["status"] != "succeeded" or worker_output is None:
+            return self._retry_or_block(
+                task,
+                evidence=[self._artifact_evidence(result_artifact, "execution_result")],
+                reason=f"review_provider_{normalized['status']}",
+            )
+        findings = self._validate_findings(task, execution_id, str(candidate), worker_output.findings)
+        implementation_orgs = {
+            execution["provider_org"]
+            for execution in self.store.list_executions(task_id)
+            if execution["role"] in {"implement", "revise"}
+        }
+        if normalized["provider_org"] in implementation_orgs:
+            return self._block(
+                task,
+                evidence=[self._artifact_evidence(result_artifact, "review")],
+                reason="reviewer_not_independent",
+            )
+        review_execution = self._execution_by_external_id(task_id, request.invocation_id)
+        blocking_count = sum(1 for finding in findings if finding["blocking"])
+        verdict = "APPROVED" if blocking_count == 0 else "CHANGES_REQUESTED"
+        review = self.store.record_review(
+            task_id,
+            verdict=verdict,
+            execution_id=review_execution["id"],
+            candidate_sha=str(candidate),
+            findings=findings,
+            blocking_count=blocking_count,
+            reviewer_org=normalized["provider_org"],
+        )
+        review_path, review_hash = self._write_json_immutable(
+            self._task_artifacts(task_id) / execution_id / "review.json",
+            {
+                "contract_version": "1",
+                "review_id": review["id"],
+                "task_id": task_id,
+                "review_execution_id": execution_id,
+                "candidate_sha": candidate,
+                "verdict": verdict,
+                "findings": findings,
+                "provider_org": normalized["provider_org"],
+            },
+        )
+        review_artifact = self.store.record_artifact(
+            artifact_id=f"review-{execution_id}",
+            task_id=task_id,
+            kind="review",
+            stage="review",
+            git_sha=str(candidate),
+            sha256=review_hash,
+            path=str(review_path),
+            payload={"verdict": verdict, "blocking_count": blocking_count},
+        )
+        if blocking_count:
+            action = self._plan_action(
+                task_id,
+                kind="REQUEST_REVISION",
+                from_state="REVIEW",
+                to_state="RETRYABLE",
+                input_key=str(candidate),
+                reason_code="blocking_review_finding",
+                candidate_sha=str(candidate),
+                evidence=[self._artifact_evidence(review_artifact, "review")],
+            )
+            outcome = self._retry_or_block(
+                task,
+                evidence=[self._artifact_evidence(review_artifact, "review")],
+                reason="reviewer_rejected",
+            )
+            self.store.finish_action(action["idempotency_key"], details={"outcome": outcome})
+            return outcome
+        verification = self.store.get_artifact(
+            f"verification-{self._implementation_execution_id(task_id, attempt['attempt_number'])}"
+        )
+        assert verification is not None
+        action = self._plan_action(
+            task_id,
+            kind="APPROVE_INTEGRATION",
+            from_state="REVIEW",
+            to_state="INTEGRATION",
+            input_key=str(candidate),
+            reason_code="independent_review_approved",
+            candidate_sha=str(candidate),
+            evidence=[
+                self._artifact_evidence(review_artifact, "review"),
+                self._artifact_evidence(verification, "test_result"),
+                self._commit_evidence("candidate", str(candidate)),
+            ],
+            details={"supervisor_diff_validated": True},
+        )
+        self.store.transition_task(
+            task_id,
+            TaskState.INTEGRATION,
+            evidence=[
+                self._artifact_evidence(review_artifact, "review"),
+                self._artifact_evidence(verification, "test_result"),
+                self._commit_evidence("candidate", str(candidate)),
+            ],
+        )
+        self.store.finish_action(action["idempotency_key"], details={"review_id": review["id"]})
+        self._after_transition(TaskState.INTEGRATION)
+        return None
+
+    def _integrate(self, task: Mapping[str, Any]) -> str | None:
+        task_id = str(task["task_id"])
+        candidate = str(self._latest_execution(task_id, roles={"implement", "revise"})["output_sha"])
+        execution_id = f"integrate-{task_id}-{candidate[:12]}"
+        current_default = self._git(
+            self.repo_path, "rev-parse", f"refs/heads/{task['default_branch']}"
+        ).strip()
+        action = self._plan_action(
+            task_id,
+            kind="INTEGRATE",
+            from_state="INTEGRATION",
+            to_state="INTEGRATION",
+            input_key=candidate,
+            reason_code="candidate_approved",
+            candidate_sha=candidate,
+            evidence=[self._commit_evidence("candidate", candidate)],
+            details={"previous_default_sha": current_default, "execution_id": execution_id},
+        )
+        expected_default = str(action["details"].get("previous_default_sha", current_default))
+        token = CancellationToken()
+        self._register_token(execution_id, token)
+        try:
+            result = self.integrator.integrate(
+                task,
+                candidate_sha=candidate,
+                execution_id=execution_id,
+                expected_default_sha=expected_default,
+                cancellation=token,
+            )
+        finally:
+            self._unregister_token(execution_id)
+        integration_artifact = self.store.record_artifact(
+            artifact_id=f"integration-result-{task_id}-{candidate[:12]}",
+            task_id=task_id,
+            kind="integration_result",
+            stage="integration",
+            git_sha=result["integrated_sha"] or candidate,
+            path=None,
+            payload=result,
+        )
+        success = (
+            result["tests_passed"]
+            and result["fast_forwarded"]
+            and result["default_head_verified"]
+            and result["integrated_sha"] is not None
+        )
+        if not success:
+            self.store.finish_action(
+                action["idempotency_key"], status="failed", details={"integration_result_id": result["id"]}
+            )
+            if result["rebase_status"] in {"default_moved", "default_worktree_dirty", "not_fast_forward"}:
+                return self._block(
+                    task,
+                    evidence=[self._artifact_evidence(integration_artifact, "integration_result")],
+                    reason=result["rebase_status"],
+                )
+            return self._retry_or_block(
+                task,
+                evidence=[self._artifact_evidence(integration_artifact, "integration_result")],
+                reason="integration_failed",
+            )
+        self.store.finish_action(
+            action["idempotency_key"], details={"integration_result_id": result["id"]}
+        )
+        integrated_sha = str(result["integrated_sha"])
+        mark = self._plan_action(
+            task_id,
+            kind="MARK_DONE",
+            from_state="INTEGRATION",
+            to_state="DONE",
+            input_key=integrated_sha,
+            reason_code="integration_verified",
+            candidate_sha=integrated_sha,
+            evidence=[
+                self._artifact_evidence(integration_artifact, "integration_result"),
+                self._commit_evidence("integrated", integrated_sha),
+            ],
+        )
+        observed_default = self._git(
+            self.repo_path, "rev-parse", f"refs/heads/{task['default_branch']}"
+        ).strip()
+        if observed_default != integrated_sha:
+            self.store.finish_action(mark["idempotency_key"], status="failed")
+            return self._block(
+                task,
+                evidence=[self._commit_evidence("observed-default", observed_default)],
+                reason="default_head_mismatch",
+            )
+        self.store.transition_task(
+            task_id,
+            TaskState.DONE,
+            evidence=[
+                self._artifact_evidence(integration_artifact, "integration_result"),
+                self._commit_evidence("integrated", integrated_sha),
+            ],
+        )
+        self.store.finish_action(mark["idempotency_key"], details={"integrated_sha": integrated_sha})
+        self._after_transition(TaskState.DONE)
+        return "done"
+
+    def _provider_request(
+        self,
+        task: Mapping[str, Any],
+        *,
+        execution_id: str,
+        role: str,
+        attempt: int,
+        branch: str,
+        worktree: Path,
+        input_sha: str,
+        candidate_sha: str | None,
+        context_path: Path,
+        packet: Mapping[str, Any],
+        provider: str,
+    ) -> ProviderRequest:
+        deadline = datetime.now(UTC) + timedelta(seconds=self.provider_timeout_seconds)
+        worker = WorkerInput(
+            execution_id=execution_id,
+            task=task,
+            repository_path=self.repo_path,
+            worktree_path=worktree,
+            context_packet=packet,
+            permitted_tools=("filesystem.write", "process.run") if role != "review" else (),
+            timeout_seconds=self.provider_timeout_seconds,
+            maximum_attempts=1,
+            role=role,
+            attempt=attempt,
+            input_sha=input_sha,
+            candidate_sha=candidate_sha,
+            deadline_at=deadline.isoformat().replace("+00:00", "Z"),
+            branch=branch,
+        )
+        return ProviderRequest(
+            f"invoke-{execution_id}",
+            worker,
+            provider,
+            output_path=worktree / task["required_report"]["relative_path"],
+        )
+
+    def _invoke_or_recover(
+        self,
+        task: Mapping[str, Any],
+        *,
+        attempt_id: str,
+        request: ProviderRequest,
+    ) -> tuple[dict[str, Any], WorkerOutput | None, dict[str, Any]]:
+        task_id = str(task["task_id"])
+        artifact_id = f"execution-result-{request.worker.execution_id}"
+        existing = self.store.get_artifact(artifact_id)
+        if existing is not None:
+            payload = json.loads(Path(existing["path"]).read_text(encoding="utf-8"))
+            output = None
+            report_path = payload["worker_report"]["path"]
+            if payload["worker_report"]["schema_valid"] and Path(report_path).is_file():
+                output = validate_worker_output(json.loads(Path(report_path).read_text(encoding="utf-8")), request)
+            return payload, output, existing
+
+        invocation_path, invocation_hash = self._write_json_immutable(
+            self._task_artifacts(task_id) / request.worker.execution_id / "invocation.json",
+            {
+                "contract_version": "1",
+                "invocation_id": request.invocation_id,
+                "execution_id": request.worker.execution_id,
+                "task_id": task_id,
+                "role": request.worker.role,
+                "provider": request.provider_name,
+                "model_class": request.model_class,
+                "cwd": str(request.worker.worktree_path),
+                "output_path": str(request.output_path),
+                "deadline_at": request.worker.deadline_at,
+            },
+        )
+        self.store.record_artifact(
+            artifact_id=f"invocation-{request.worker.execution_id}",
+            task_id=task_id,
+            kind="provider_invocation",
+            stage=request.worker.role,
+            sha256=invocation_hash,
+            path=str(invocation_path),
+            payload={"invocation_id": request.invocation_id},
+        )
+
+        if request.output_path.is_file():
+            output = validate_worker_output(
+                json.loads(request.output_path.read_text(encoding="utf-8")), request
+            )
+            identity = self.gateway.identity(request.provider_name)
+            if identity is None:
+                raise RuntimeError(f"provider {request.provider_name!r} disappeared during recovery")
+            normalized = self._normalized_payload(
+                task,
+                request,
+                None,
+                output,
+                provider=identity.provider,
+                provider_org=identity.provider_org,
+                model=identity.model_by_class[request.model_class],
+                adapter_version=identity.adapter_version,
+                recovered=True,
+            )
+        else:
+            token = CancellationToken()
+            self._register_token(request.worker.execution_id, token)
+            try:
+                raw = self.gateway.invoke(request, token)
+            finally:
+                self._unregister_token(request.worker.execution_id)
+            output = raw.worker_output
+            normalized = self._normalized_payload(task, request, raw, output)
+
+        result_path, result_hash = self._write_json_immutable(
+            self._task_artifacts(task_id) / request.worker.execution_id / "execution-result.json",
+            normalized,
+        )
+        artifact = self.store.record_artifact(
+            artifact_id=artifact_id,
+            task_id=task_id,
+            kind="execution_result",
+            stage=request.worker.role,
+            git_sha=normalized["observed_head_sha"],
+            sha256=result_hash,
+            path=str(result_path),
+            payload={"status": normalized["status"], "failure_kind": normalized["failure_kind"]},
+        )
+        if self._execution_by_external_id(task_id, request.invocation_id, required=False) is None:
+            self.store.record_execution(
+                task_id,
+                attempt_id,
+                role=request.worker.role,
+                status=normalized["status"],
+                provider=normalized["provider"],
+                provider_org=normalized["provider_org"],
+                model=normalized["model"],
+                external_id=request.invocation_id,
+                input_sha=request.worker.input_sha,
+                output_sha=normalized["observed_head_sha"],
+                metadata={
+                    "execution_result_id": normalized["execution_result_id"],
+                    "execution_result_path": str(result_path),
+                    "execution_result_sha256": result_hash,
+                    "worker_report_path": normalized["worker_report"]["path"],
+                    "failure_kind": normalized["failure_kind"],
+                },
+                started_at=normalized["started_at"],
+                finished_at=normalized["finished_at"],
+            )
+        return normalized, output, artifact
+
+    def _normalized_payload(
+        self,
+        task: Mapping[str, Any],
+        request: ProviderRequest,
+        result: ProviderExecutionResult | None,
+        output: WorkerOutput | None,
+        *,
+        provider: str | None = None,
+        provider_org: str | None = None,
+        model: str | None = None,
+        adapter_version: str | None = None,
+        recovered: bool = False,
+    ) -> dict[str, Any]:
+        execution_dir = self._task_artifacts(str(task["task_id"])) / request.worker.execution_id
+        stdout = result.stdout_path if result is not None else None
+        stderr = result.stderr_path if result is not None else None
+        if stdout is None:
+            stdout, _ = self._write_bytes_immutable(execution_dir / "stdout.log", b"")
+        if stderr is None:
+            stderr, _ = self._write_bytes_immutable(execution_dir / "stderr.log", b"")
+        status_map = {
+            NormalizedOutcome.SUCCESS: ("succeeded", None),
+            NormalizedOutcome.TIMEOUT: ("timed_out", "timeout"),
+            NormalizedOutcome.CANCELLED: ("cancelled", "cancelled"),
+            NormalizedOutcome.INVALID_OUTPUT: ("invalid_output", "invalid_output"),
+            NormalizedOutcome.NEEDS_HUMAN: ("provider_failed", "provider_unavailable"),
+            NormalizedOutcome.RATE_LIMITED: ("provider_failed", "provider_quota"),
+            NormalizedOutcome.SESSION_LIMIT: ("provider_failed", "provider_quota"),
+            NormalizedOutcome.FAILED: ("provider_failed", "unknown_provider_failure"),
+        }
+        status, failure_kind = ("succeeded", None) if recovered else status_map[result.outcome]  # type: ignore[union-attr]
+        report_path = Path(request.output_path)
+        report_hash = self.verifier.file_sha256(report_path) if report_path.is_file() else None
+        observed_head = output.head_sha if output is not None else None
+        audit = result.audit if result is not None else None
+        started_at = audit.started_at if audit else datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        finished_at = audit.finished_at if audit and audit.finished_at else datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        return {
+            "contract_version": "1",
+            "execution_result_id": f"result-{request.worker.execution_id}",
+            "invocation_id": request.invocation_id,
+            "execution_id": request.worker.execution_id,
+            "task_id": task["task_id"],
+            "role": request.worker.role,
+            "attempt": request.worker.attempt,
+            "status": status,
+            "failure_kind": failure_kind,
+            "provider": provider or audit.provider,
+            "provider_org": provider_org or audit.provider_org,
+            "model": model or audit.model,
+            "model_class": request.model_class,
+            "adapter_version": adapter_version or audit.adapter_version,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "exit_code": 0 if recovered else result.exit_code,
+            "input_sha": request.worker.input_sha,
+            "observed_head_sha": observed_head,
+            "worker_report": {
+                "path": str(report_path),
+                "sha256": report_hash,
+                "schema_valid": output is not None,
+            },
+            "stdout": {"path": str(stdout), "sha256": self.verifier.file_sha256(stdout)},
+            "stderr": {"path": str(stderr), "sha256": self.verifier.file_sha256(stderr)},
+            "usage": {
+                "input_tokens": 0 if result is None else result.usage.input_tokens,
+                "output_tokens": 0 if result is None else result.usage.output_tokens,
+                "cost_usd": None if result is None else result.usage.cost_usd,
+                "provider_reported": False if result is None else result.usage.provider_reported,
+            },
+            "recovered": recovered,
+        }
+
+    def _validate_findings(
+        self,
+        task: Mapping[str, Any],
+        execution_id: str,
+        candidate_sha: str,
+        findings: tuple[Mapping[str, Any], ...],
+    ) -> list[dict[str, Any]]:
+        required = {
+            "contract_version",
+            "finding_id",
+            "task_id",
+            "review_execution_id",
+            "candidate_sha",
+            "severity",
+            "blocking",
+            "category",
+            "file",
+            "line",
+            "summary",
+            "evidence",
+            "required_change",
+            "acceptance_test",
+        }
+        normalized: list[dict[str, Any]] = []
+        for raw in findings:
+            missing = required - set(raw)
+            if missing:
+                raise ValueError(f"review finding missing fields: {', '.join(sorted(missing))}")
+            finding = dict(raw)
+            if (
+                finding["contract_version"] != "1"
+                or finding["task_id"] != task["task_id"]
+                or finding["review_execution_id"] != execution_id
+                or finding["candidate_sha"] != candidate_sha
+            ):
+                raise ValueError("review finding identity does not match the review request")
+            if finding["severity"] not in {"critical", "major", "minor", "nit"}:
+                raise ValueError("review finding has an unknown severity")
+            if finding["category"] not in {
+                "correctness",
+                "security",
+                "tests",
+                "scope",
+                "interface",
+                "maintainability",
+                "documentation",
+            }:
+                raise ValueError("review finding has an unknown category")
+            if finding["severity"] in {"critical", "major"}:
+                finding["blocking"] = True
+            if not isinstance(finding["blocking"], bool) or not finding["file"]:
+                raise ValueError("review finding blocking and file fields are invalid")
+            normalized.append(finding)
+        return normalized
+
+    def _retry_or_block(
+        self,
+        task: Mapping[str, Any],
+        *,
+        evidence: list[dict[str, Any]],
+        reason: str,
+    ) -> str:
+        durable = self.store.get_task(str(task["task_id"]))
+        if durable["retry_count"] < durable["max_retries"]:
+            self.store.transition_task(
+                str(task["task_id"]),
+                TaskState.RETRYABLE,
+                evidence=evidence,
+                reason=reason,
+            )
+            self._after_transition(TaskState.RETRYABLE)
+            return reason
+        return self._block(task, evidence=evidence, reason=f"retry_exhausted:{reason}")
+
+    def _block(
+        self,
+        task: Mapping[str, Any],
+        *,
+        evidence: list[dict[str, Any]],
+        reason: str,
+    ) -> str:
+        state = self.store.get_task(str(task["task_id"]))["state"]
+        action = self._plan_action(
+            str(task["task_id"]),
+            kind="BLOCK_TASK",
+            from_state=state,
+            to_state="BLOCKED",
+            input_key=reason,
+            reason_code=reason,
+            evidence=evidence,
+        )
+        self.store.transition_task(
+            str(task["task_id"]),
+            TaskState.BLOCKED,
+            evidence=evidence,
+            reason=reason,
+        )
+        self.store.finish_action(action["idempotency_key"])
+        self._after_transition(TaskState.BLOCKED)
+        return reason
+
+    def _checkpoint(self) -> bool:
+        while True:
+            mode = self.store.get_control_mode()["mode"]
+            if mode == "RUNNING":
+                return True
+            if mode == "STOPPED":
+                return False
+            time.sleep(0.02)
+
+    def _plan_action(
+        self,
+        task_id: str,
+        *,
+        kind: str,
+        from_state: str,
+        to_state: str,
+        input_key: str,
+        reason_code: str,
+        evidence: list[dict[str, Any]],
+        candidate_sha: str | None = None,
+        details: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        key = self._action_key(task_id, kind, input_key)
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
+        return self.store.plan_action(
+            action_id=f"action-{digest}",
+            idempotency_key=key,
+            task_id=task_id,
+            kind=kind,
+            from_state=from_state,
+            to_state=to_state,
+            candidate_sha=candidate_sha,
+            reason_code=reason_code,
+            evidence=evidence,
+            details=details,
+        )
+
+    @staticmethod
+    def _action_key(task_id: str, kind: str, input_key: str) -> str:
+        return f"{task_id}:{kind}:{input_key}"
+
+    def _latest_execution(self, task_id: str, *, roles: set[str]) -> dict[str, Any]:
+        matches = [
+            execution
+            for execution in self.store.list_executions(task_id)
+            if execution["role"] in roles and execution["status"] == "succeeded"
+        ]
+        if not matches:
+            raise RuntimeError(f"task {task_id} has no successful execution for roles {roles}")
+        return matches[-1]
+
+    def _execution_by_external_id(
+        self, task_id: str, external_id: str, *, required: bool = True
+    ) -> dict[str, Any] | None:
+        match = next(
+            (
+                execution
+                for execution in self.store.list_executions(task_id)
+                if execution["external_id"] == external_id
+            ),
+            None,
+        )
+        if match is None and required:
+            raise RuntimeError(f"execution {external_id} is not persisted")
+        return match
+
+    def _outcome(self, task_id: str, *, reason: str | None) -> SupervisorOutcome:
+        task = self.store.get_task(task_id)
+        integration = self.store.get_integration_result(task_id)
+        executions = [
+            execution
+            for execution in self.store.list_executions(task_id)
+            if execution["role"] in {"implement", "revise"} and execution["output_sha"]
+        ]
+        return SupervisorOutcome(
+            task_id=task_id,
+            state=task["state"],
+            candidate_sha=executions[-1]["output_sha"] if executions else None,
+            integrated_sha=integration["integrated_sha"] if integration else None,
+            reason=reason,
+            events=len(self.store.list_events(task_id=task_id)),
+        )
+
+    def _after_transition(self, state: TaskState) -> None:
+        if (
+            self.crash_after_state == state.value
+            and not self._crash_raised
+        ):
+            self._crash_raised = True
+            raise SupervisorCrash(f"simulated supervisor termination after {state.value}")
+
+    def _register_token(self, execution_id: str, token: CancellationToken) -> None:
+        with self._token_lock:
+            self._active_tokens[execution_id] = token
+
+    def _unregister_token(self, execution_id: str) -> None:
+        with self._token_lock:
+            self._active_tokens.pop(execution_id, None)
+
+    def _task_artifacts(self, task_id: str) -> Path:
+        path = self.artifact_root / task_id
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return path
+
+    @staticmethod
+    def _implementation_execution_id(task_id: str, attempt_number: int) -> str:
+        return f"exec-{task_id}-{attempt_number}"
+
+    @staticmethod
+    def _commit_evidence(identifier: str, git_sha: str) -> dict[str, Any]:
+        return {"kind": "commit", "id": identifier, "sha256": None, "git_sha": git_sha, "path": None}
+
+    @staticmethod
+    def _file_evidence(
+        identifier: str, path: Path, sha256: str, *, kind: str
+    ) -> dict[str, Any]:
+        return {"kind": kind, "id": identifier, "sha256": sha256, "git_sha": None, "path": str(path)}
+
+    @staticmethod
+    def _artifact_evidence(artifact: Mapping[str, Any], kind: str) -> dict[str, Any]:
+        return {
+            "kind": kind,
+            "id": str(artifact["id"]),
+            "sha256": artifact.get("sha256"),
+            "git_sha": artifact.get("git_sha"),
+            "path": artifact.get("path"),
+        }
+
+    @staticmethod
+    def _write_json_immutable(path: Path, payload: Mapping[str, Any]) -> tuple[Path, str]:
+        return TruthSliceSupervisor._write_bytes_immutable(
+            path,
+            json.dumps(payload, indent=2, sort_keys=True).encode("utf-8") + b"\n",
+        )
+
+    @staticmethod
+    def _write_bytes_immutable(path: Path, content: bytes) -> tuple[Path, str]:
+        target = path.resolve()
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if target.exists() and target.read_bytes() != content:
+            raise RuntimeError(f"refusing to overwrite changed artifact {target}")
+        if not target.exists():
+            target.write_bytes(content)
+        return target, hashlib.sha256(content).hexdigest()
+
+    @staticmethod
+    def _git(repo: Path, *args: str) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"git {' '.join(args)} failed ({result.returncode}): {result.stderr.strip()}"
+            )
+        return result.stdout

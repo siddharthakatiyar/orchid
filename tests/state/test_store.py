@@ -90,10 +90,50 @@ class StateStoreTestCase(unittest.TestCase):
             execution_id=review_execution["id"],
             candidate_sha=CANDIDATE_SHA,
         )
+        approval_key = f"{task_id}:approve"
+        self.store.plan_action(
+            action_id=f"action-{task_id}-approve",
+            idempotency_key=approval_key,
+            task_id=task_id,
+            kind="APPROVE_INTEGRATION",
+            from_state="REVIEW",
+            to_state="INTEGRATION",
+            candidate_sha=CANDIDATE_SHA,
+            reason_code="fixture_review_approved",
+            evidence=evidence("approval"),
+        )
         self.store.transition_task(
             task_id, TaskState.INTEGRATION, evidence=evidence("integration")
         )
-        return self.store.transition_task(task_id, TaskState.DONE, evidence=evidence("done"))
+        self.store.finish_action(approval_key)
+        self.store.record_integration_result(
+            {
+                "id": f"integration-{task_id}",
+                "task_id": task_id,
+                "candidate_sha": CANDIDATE_SHA,
+                "previous_default_sha": BASE_SHA,
+                "integrated_sha": CANDIDATE_SHA,
+                "rebase_status": "succeeded",
+                "tests_passed": True,
+                "fast_forwarded": True,
+                "default_head_verified": True,
+            }
+        )
+        done_key = f"{task_id}:done"
+        self.store.plan_action(
+            action_id=f"action-{task_id}-done",
+            idempotency_key=done_key,
+            task_id=task_id,
+            kind="MARK_DONE",
+            from_state="INTEGRATION",
+            to_state="DONE",
+            candidate_sha=CANDIDATE_SHA,
+            reason_code="fixture_integration_verified",
+            evidence=evidence("done-plan"),
+        )
+        done = self.store.transition_task(task_id, TaskState.DONE, evidence=evidence("done"))
+        self.store.finish_action(done_key)
+        return done
 
     def test_valid_lifecycle_persists_provider_history_and_transition_events(self) -> None:
         self.create_task("CP-1")

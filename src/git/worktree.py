@@ -82,6 +82,8 @@ class _GitWorktree:
 
 _DOMAIN_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
 _TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_EXECUTION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}\Z")
+_EXECUTION_ROLES = frozenset({"implement", "revise", "review", "integration"})
 
 
 class WorktreeManager:
@@ -175,6 +177,144 @@ class WorktreeManager:
                 self._journal_path(task_id).unlink(missing_ok=True)
             raise
 
+    def create_execution_worktree(
+        self,
+        *,
+        task_id: str,
+        execution_id: str,
+        role: str,
+        base_sha: str,
+    ) -> WorktreeRecord:
+        """Create or recover one frozen-contract execution worktree.
+
+        Unlike the legacy task-scoped helper, this method keys both branch and
+        path by execution so implementation, revision, review, and integration
+        checkouts can coexist for audit and restart recovery.
+        """
+
+        self._validate_task_id(task_id)
+        self._validate_execution_id(execution_id)
+        if role not in _EXECUTION_ROLES:
+            raise WorktreeError(f"unsupported execution worktree role {role!r}")
+        resolved_base = self._resolve_commit(base_sha)
+        branch_prefix = "task" if role in {"implement", "revise"} else role
+        branch = f"{branch_prefix}/{task_id}/{execution_id}"
+        self._git("check-ref-format", "--branch", branch)
+        path = self.execution_path_for(task_id, execution_id)
+        journal_path = self._execution_journal_path(task_id, execution_id)
+
+        existing = self.recover_execution_mapping(task_id, execution_id)
+        if existing is not None:
+            expected = (task_id, execution_id, role, branch, path, resolved_base)
+            observed = (
+                existing.task_id,
+                existing.owner_id,
+                existing.domain,
+                existing.branch,
+                existing.path,
+                existing.base_sha,
+            )
+            if observed != expected:
+                raise WorktreeStaleError(
+                    f"execution {execution_id!r} has a conflicting recovered mapping"
+                )
+            info = self.inspect_execution(task_id, execution_id)
+            if info.stale:
+                raise WorktreeStaleError(info.reason or f"execution {execution_id!r} is stale")
+            return existing
+
+        record = WorktreeRecord(
+            task_id=task_id,
+            owner_id=execution_id,
+            domain=role,
+            branch=branch,
+            path=path,
+            base_sha=resolved_base,
+            created_at=datetime.now(UTC).isoformat(),
+        )
+        self._reserve_at(record, journal_path)
+        try:
+            if path.exists():
+                raise WorktreeStaleError(f"refusing to reuse unmanaged worktree path {path}")
+            if self._branch_exists(branch):
+                raise WorktreeStaleError(f"refusing to reuse unmanaged branch {branch!r}")
+            self.worktree_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._git("worktree", "add", "-b", branch, str(path), resolved_base)
+            info = self.inspect_execution(task_id, execution_id)
+            if info.stale or not info.registered:
+                raise WorktreeStaleError(info.reason or "Git did not register new worktree")
+            return record
+        except Exception:
+            if not path.exists():
+                journal_path.unlink(missing_ok=True)
+            raise
+
+    def recover_execution_mapping(
+        self, task_id: str, execution_id: str
+    ) -> WorktreeRecord | None:
+        """Recover one execution-scoped worktree journal after restart."""
+
+        self._validate_task_id(task_id)
+        self._validate_execution_id(execution_id)
+        journal_path = self._execution_journal_path(task_id, execution_id)
+        if not journal_path.exists():
+            return None
+        try:
+            record = WorktreeRecord.from_json(
+                json.loads(journal_path.read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise WorktreeStaleError(
+                f"cannot recover worktree journal {journal_path}: {error}"
+            ) from error
+        if record.task_id != task_id or record.owner_id != execution_id:
+            raise WorktreeStaleError(f"journal identity mismatch for execution {execution_id!r}")
+        if record.path != self.execution_path_for(task_id, execution_id):
+            raise WorktreeStaleError(
+                f"journal path escapes managed worktree root for execution {execution_id!r}"
+            )
+        return record
+
+    def inspect_execution(self, task_id: str, execution_id: str) -> WorktreeInfo:
+        """Inspect Git and filesystem reality for an execution-scoped checkout."""
+
+        record = self.recover_execution_mapping(task_id, execution_id)
+        if record is None:
+            raise WorktreeError(f"no managed worktree mapping for execution {execution_id!r}")
+        return self._inspect_record(record)
+
+    def make_execution_read_only(self, task_id: str, execution_id: str) -> WorktreeRecord:
+        """Remove write bits from a review checkout's repository contents."""
+
+        record = self.recover_execution_mapping(task_id, execution_id)
+        if record is None:
+            raise WorktreeError(f"no managed worktree mapping for execution {execution_id!r}")
+        if record.domain != "review":
+            raise WorktreeError("read-only policy is reserved for review worktrees")
+        info = self._inspect_record(record)
+        if info.stale:
+            raise WorktreeStaleError(info.reason or f"execution {execution_id!r} is stale")
+        paths = sorted(record.path.rglob("*"), key=lambda item: len(item.parts), reverse=True)
+        for child in paths:
+            relative = child.relative_to(record.path)
+            if relative.parts and relative.parts[0] == ".orchid":
+                continue
+            mode = child.stat().st_mode
+            if child.is_dir():
+                child.chmod(mode & ~0o222)
+            else:
+                child.chmod(mode & ~0o222)
+        record.path.chmod(record.path.stat().st_mode & ~0o222)
+        return record
+
+    def execution_path_for(self, task_id: str, execution_id: str) -> Path:
+        self._validate_task_id(task_id)
+        self._validate_execution_id(execution_id)
+        path = (self.worktree_root / f"{task_id}-{execution_id}").resolve(strict=False)
+        if path.parent != self.worktree_root.resolve(strict=False):
+            raise WorktreeError("execution path escapes .worktrees")
+        return path
+
     def recover_mapping(self, task_id: str) -> WorktreeRecord | None:
         """Recover one task-to-worktree mapping after a process restart."""
 
@@ -202,6 +342,8 @@ class WorktreeManager:
             return ()
         records: list[WorktreeRecord] = []
         for journal_path in sorted(self._journal_dir.glob("*.json")):
+            if journal_path.name.startswith("execution-"):
+                continue
             try:
                 value = json.loads(journal_path.read_text(encoding="utf-8"))
                 record = WorktreeRecord.from_json(value)
@@ -221,6 +363,9 @@ class WorktreeManager:
         if record is None:
             raise WorktreeError(f"no managed worktree mapping for task {task_id!r}")
 
+        return self._inspect_record(record)
+
+    def _inspect_record(self, record: WorktreeRecord) -> WorktreeInfo:
         entries = {entry.path: entry for entry in self._list_worktrees()}
         expected_path = record.path.resolve(strict=False)
         entry = entries.get(expected_path)
@@ -379,16 +524,25 @@ class WorktreeManager:
         return record
 
     def _reserve(self, record: WorktreeRecord) -> None:
+        self._reserve_at(record, self._journal_path(record.task_id))
+
+    def _reserve_at(self, record: WorktreeRecord, journal_path: Path) -> None:
         self._journal_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        journal_path = self._journal_path(record.task_id)
         payload = json.dumps(
             {**asdict(record), "path": str(record.path)}, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
         try:
             descriptor = os.open(journal_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
-            existing = self.recover_mapping(record.task_id)
-            if existing is not None and existing.owner_id != record.owner_id:
+            try:
+                existing = WorktreeRecord.from_json(
+                    json.loads(journal_path.read_text(encoding="utf-8"))
+                )
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                raise WorktreeStaleError(
+                    f"cannot recover existing reservation {journal_path}: {error}"
+                ) from error
+            if existing.owner_id != record.owner_id:
                 raise ActiveWorktreeOwnerError(
                     f"task {record.task_id!r} is actively owned by {existing.owner_id!r}"
                 )
@@ -405,6 +559,10 @@ class WorktreeManager:
     def _journal_path(self, task_id: str) -> Path:
         digest = hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:16]
         return self._journal_dir / f"{digest}.json"
+
+    def _execution_journal_path(self, task_id: str, execution_id: str) -> Path:
+        digest = hashlib.sha256(f"execution:{task_id}:{execution_id}".encode("utf-8")).hexdigest()[:24]
+        return self._journal_dir / f"execution-{digest}.json"
 
     def _list_worktrees(self) -> tuple[_GitWorktree, ...]:
         output = self._git("worktree", "list", "--porcelain")
@@ -454,6 +612,11 @@ class WorktreeManager:
     def _validate_task_id(task_id: str) -> None:
         if not _TASK_ID_RE.fullmatch(task_id) or ".." in task_id:
             raise WorktreeError("task_id must be a safe single path component")
+
+    @staticmethod
+    def _validate_execution_id(execution_id: str) -> None:
+        if not _EXECUTION_ID_RE.fullmatch(execution_id) or ".." in execution_id:
+            raise WorktreeError("execution_id must be a safe single path component")
 
     @staticmethod
     def _validate_domain(domain: str) -> None:

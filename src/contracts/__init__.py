@@ -14,6 +14,7 @@ from .worker import (
     WorkerOutput,
     validate_worker_output,
 )
+from .task import path_matches, validate_task_contract, validate_task_repository
 
 __all__ = [
     "CONTRACT_VERSION",
@@ -28,4 +29,7 @@ __all__ = [
     "WorkerInput",
     "WorkerOutput",
     "validate_worker_output",
+    "path_matches",
+    "validate_task_contract",
+    "validate_task_repository",
 ]

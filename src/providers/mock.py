@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -18,6 +19,7 @@ from contracts import (
     WorkerOutput,
 )
 from .base import PreflightResult
+from execution.process import LocalProcessRunner, ProcessState
 
 
 class DeterministicMockProvider:
@@ -27,8 +29,16 @@ class DeterministicMockProvider:
     UTF-8 text, and optional ``delay_seconds`` makes timeout/cancellation tests deterministic.
     """
 
-    def __init__(self, name: str = "mock", provider_org: str = "orchid-fixture", model: str = "deterministic-v1") -> None:
+    def __init__(
+        self,
+        name: str = "mock",
+        provider_org: str = "orchid-fixture",
+        model: str = "deterministic-v1",
+        *,
+        process_runner: LocalProcessRunner | None = None,
+    ) -> None:
         self._identity = AdapterIdentity(name, provider_org, "mock/v1", frozenset({"cheap", "strong"}), {"cheap": model, "strong": model})
+        self._process_runner = process_runner
 
     def identity(self) -> AdapterIdentity:
         return self._identity
@@ -71,15 +81,162 @@ class DeterministicMockProvider:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(str(content), encoding="utf-8")
             changed.append(target.relative_to(root).as_posix())
-        metadata = {"provider": self._identity.provider, "model": self._identity.model_by_class[request.model_class], "deterministic": True}
+
+        command_results: list[dict[str, Any]] = []
+        stdout_path = None
+        stderr_path = None
+        commands = plan.get("commands", [])
+        if not isinstance(commands, (list, tuple)):
+            return ProviderExecutionResult(NormalizedOutcome.INVALID_OUTPUT, audit, failure_reason="mock_commands_not_list")
+        if commands and self._process_runner is None:
+            return ProviderExecutionResult(NormalizedOutcome.FAILED, audit, failure_reason="mock_process_runner_missing")
+        for index, raw_command in enumerate(commands, start=1):
+            if isinstance(raw_command, (list, tuple)):
+                command = raw_command
+                command_timeout = request.worker.timeout_seconds
+                allow_failure = False
+                test_id = None
+            elif isinstance(raw_command, Mapping):
+                command = raw_command.get("command")
+                command_timeout = float(raw_command.get("timeout_seconds", request.worker.timeout_seconds))
+                allow_failure = raw_command.get("allow_failure") is True
+                test_id = raw_command.get("test_id")
+            else:
+                return ProviderExecutionResult(NormalizedOutcome.INVALID_OUTPUT, audit, failure_reason="mock_command_not_argv")
+            if not isinstance(command, (list, tuple)) or not command or not all(isinstance(arg, str) and arg for arg in command):
+                return ProviderExecutionResult(NormalizedOutcome.INVALID_OUTPUT, audit, failure_reason="mock_command_not_argv")
+            expanded = tuple(
+                argument.replace("${execution_id}", request.worker.execution_id)
+                .replace("${task_id}", request.worker.task_id)
+                for argument in command
+            )
+            assert self._process_runner is not None
+            handle = self._process_runner.start(
+                expanded,
+                cwd=root,
+                timeout_seconds=command_timeout,
+            )
+            while True:
+                result = self._process_runner.poll(handle)
+                if result is not None:
+                    break
+                if cancellation.cancelled:
+                    result = self._process_runner.cancel(handle)
+                    break
+                time.sleep(0.01)
+            stdout_path = result.stdout_path
+            stderr_path = result.stderr_path
+            command_result = {
+                "command": list(expanded),
+                "exit_code": result.exit_code,
+                "status": result.state.value,
+            }
+            if test_id is not None:
+                command_result["test_id"] = str(test_id)
+                command_result["claimed_exit_code"] = result.exit_code
+            command_results.append(command_result)
+            if result.state is ProcessState.TIMED_OUT:
+                return ProviderExecutionResult(
+                    NormalizedOutcome.TIMEOUT,
+                    audit,
+                    failure_reason=f"mock_command_{index}_timeout",
+                    exit_code=result.exit_code,
+                    stdout_path=result.stdout_path,
+                    stderr_path=result.stderr_path,
+                )
+            if result.state is ProcessState.CANCELLED:
+                return ProviderExecutionResult(
+                    NormalizedOutcome.CANCELLED,
+                    audit,
+                    failure_reason="cancelled",
+                    exit_code=result.exit_code,
+                    stdout_path=result.stdout_path,
+                    stderr_path=result.stderr_path,
+                )
+            if result.state is not ProcessState.SUCCEEDED and not allow_failure:
+                return ProviderExecutionResult(
+                    NormalizedOutcome.FAILED,
+                    audit,
+                    failure_reason=f"mock_command_{index}_failed",
+                    exit_code=result.exit_code,
+                    stdout_path=result.stdout_path,
+                    stderr_path=result.stderr_path,
+                )
+
+        head_sha = request.worker.candidate_sha or request.worker.input_sha
+        commit_shas: tuple[str, ...] = ()
+        try:
+            head_sha = self._git(root, "rev-parse", "HEAD").strip()
+            input_sha = request.worker.input_sha
+            if input_sha and head_sha != input_sha:
+                commit_shas = tuple(
+                    line
+                    for line in self._git(root, "rev-list", "--reverse", f"{input_sha}..{head_sha}").splitlines()
+                    if line
+                )
+                changed = [
+                    line
+                    for line in self._git(root, "diff", "--name-only", input_sha, head_sha).splitlines()
+                    if line
+                ]
+        except RuntimeError:
+            # Lightweight gateway unit fixtures need not be Git repositories;
+            # the supervisor verifier never accepts this fallback as a candidate.
+            pass
+        tests_claimed = tuple(
+            result for result in command_results if result.get("test_id") is not None
+        ) or tuple(plan.get("test_results", []))
         output = WorkerOutput(
             execution_id=request.worker.execution_id, task_id=request.worker.task_id, role=request.worker.role,
             status="completed", summary=str(plan.get("summary", "Applied deterministic mock plan.")), files_changed=tuple(changed),
-            commands_executed=tuple(plan.get("commands_executed", [])), test_results=tuple(plan.get("test_results", [])),
+            commands_executed=tuple(command_results or plan.get("commands_executed", [])), test_results=tests_claimed,
             assumptions=tuple(plan.get("assumptions", [])), unresolved_risks=tuple(plan.get("unresolved_risks", [])),
-            acceptance_status=str(plan.get("acceptance_status", "not_verified")), logs_artifacts={}, provider_metadata=metadata,
-            input_sha=request.worker.input_sha,
+            acceptance_status=str(plan.get("acceptance_status", "not_verified")), logs_artifacts={}, provider_metadata={},
+            input_sha=request.worker.input_sha, head_sha=head_sha, commit_shas=commit_shas,
+            requirements_addressed=tuple(plan.get("requirements_addressed", request.worker.task.get("requirements", []))),
+            findings=tuple(
+                self._expand_fixture_value(finding, request)
+                for finding in plan.get("findings", [])
+            ), blockers=tuple(plan.get("blockers", [])),
+            open_questions=tuple(plan.get("open_questions", [])),
         )
         request.output_path.parent.mkdir(parents=True, exist_ok=True)
         request.output_path.write_text(json.dumps(output.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        return ProviderExecutionResult(NormalizedOutcome.SUCCESS, audit, worker_output=output, exit_code=0)
+        return ProviderExecutionResult(
+            NormalizedOutcome.SUCCESS,
+            audit,
+            worker_output=output,
+            exit_code=0,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
+        )
+
+    @staticmethod
+    def _git(root: Path, *args: str) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(root), *args],
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip())
+        return result.stdout
+
+    @classmethod
+    def _expand_fixture_value(cls, value: Any, request: ProviderRequest) -> Any:
+        replacements = {
+            "${execution_id}": request.worker.execution_id,
+            "${task_id}": request.worker.task_id,
+            "${candidate_sha}": request.worker.candidate_sha or "",
+        }
+        if isinstance(value, str):
+            for marker, replacement in replacements.items():
+                value = value.replace(marker, replacement)
+            return value
+        if isinstance(value, Mapping):
+            return {key: cls._expand_fixture_value(child, request) for key, child in value.items()}
+        if isinstance(value, list):
+            return [cls._expand_fixture_value(child, request) for child in value]
+        return value

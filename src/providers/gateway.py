@@ -34,6 +34,12 @@ class ProviderGateway:
     def __init__(self, registry: ProviderRegistry) -> None:
         self._registry = registry
 
+    def identity(self, provider_name: str) -> AdapterIdentity | None:
+        """Return configured control-plane identity without invoking a provider."""
+
+        adapter = self._registry.get(provider_name)
+        return adapter.identity() if adapter is not None else None
+
     def invoke(self, request: ProviderRequest, cancellation: CancellationToken | None = None) -> ProviderExecutionResult:
         adapter = self._registry.get(request.provider_name)
         if adapter is None:

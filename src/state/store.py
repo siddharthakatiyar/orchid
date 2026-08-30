@@ -60,6 +60,22 @@ _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 _REVIEW_VERDICTS = frozenset(
     {"APPROVED", "CHANGES_REQUESTED", "REJECTED", "BLOCKED"}
 )
+_ACTION_KINDS = frozenset(
+    {
+        "ACCEPT_TASK",
+        "DISPATCH_IMPLEMENTER",
+        "DISPATCH_REVIEWER",
+        "RUN_VERIFICATION",
+        "REQUEST_REVISION",
+        "APPROVE_INTEGRATION",
+        "INTEGRATE",
+        "MARK_DONE",
+        "BLOCK_TASK",
+        "UNBLOCK_TASK",
+        "FAIL_TASK",
+    }
+)
+_CONTROL_MODES = frozenset({"RUNNING", "PAUSED", "STOPPED"})
 
 
 def _utc_now() -> str:
@@ -425,6 +441,9 @@ class StateStore:
                 )
             if source is TaskState.REVIEW and target is TaskState.INTEGRATION:
                 self._assert_integration_review(conn, task_id)
+                self._assert_approval_action(conn, task_id)
+            if source is TaskState.INTEGRATION and target is TaskState.DONE:
+                self._assert_done_preconditions(conn, task_id)
 
             now = _utc_now()
             retry_count = task["retry_count"] + (1 if target is TaskState.RETRYABLE else 0)
@@ -743,6 +762,636 @@ class StateStore:
         finally:
             conn.close()
 
+    def list_reviews(self, task_id: str) -> list[dict[str, Any]]:
+        """Return the immutable review history for one task."""
+
+        conn = self._connect()
+        try:
+            self._task_row(conn, task_id)
+            return [
+                self._review_from_row(row)
+                for row in conn.execute(
+                    "SELECT * FROM reviews WHERE task_id = ? ORDER BY created_at, id",
+                    (task_id,),
+                )
+            ]
+        finally:
+            conn.close()
+
+    def get_project(self, project_id: str) -> dict[str, Any]:
+        """Return one registered project."""
+
+        conn = self._connect()
+        try:
+            return self._project_from_row(self._project_row(conn, project_id))
+        finally:
+            conn.close()
+
+    def plan_action(
+        self,
+        *,
+        action_id: str,
+        idempotency_key: str,
+        task_id: str,
+        kind: str,
+        from_state: str,
+        to_state: str,
+        reason_code: str,
+        evidence: Iterable[Mapping[str, Any]],
+        candidate_sha: str | None = None,
+        details: Mapping[str, Any] | None = None,
+        actor: str = "supervisor",
+    ) -> dict[str, Any]:
+        """Persist an idempotent supervisor decision before its side effect."""
+
+        for name, value in {
+            "action_id": action_id,
+            "idempotency_key": idempotency_key,
+            "task_id": task_id,
+            "kind": kind,
+            "from_state": from_state,
+            "to_state": to_state,
+            "reason_code": reason_code,
+            "actor": actor,
+        }.items():
+            self._require_non_empty(name, value)
+        if kind not in _ACTION_KINDS:
+            raise ValidationError(f"unknown supervisor action kind {kind!r}")
+        if candidate_sha is not None and not _GIT_SHA_RE.fullmatch(candidate_sha):
+            raise ValidationError("candidate_sha must be a full hexadecimal git object id")
+        validated_evidence = self._validate_evidence(evidence)
+        detail_payload = self._mapping_or_empty(details, "details")
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._task_row(conn, task_id)
+            existing = conn.execute(
+                "SELECT * FROM supervisor_actions WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing is not None:
+                expected = (
+                    task_id,
+                    kind,
+                    from_state,
+                    to_state,
+                    candidate_sha,
+                    reason_code,
+                    _json(validated_evidence),
+                )
+                observed = (
+                    existing["task_id"],
+                    existing["kind"],
+                    existing["from_state"],
+                    existing["to_state"],
+                    existing["candidate_sha"],
+                    existing["reason_code"],
+                    existing["evidence_json"],
+                )
+                if observed != expected:
+                    raise ValidationError(
+                        f"idempotency key {idempotency_key!r} was reused for a different action"
+                    )
+                return self._action_from_row(existing)
+            created_at = _utc_now()
+            conn.execute(
+                """
+                INSERT INTO supervisor_actions(
+                    id, idempotency_key, task_id, kind, from_state, to_state,
+                    candidate_sha, reason_code, evidence_json, details_json, status,
+                    created_at, applied_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, NULL)
+                """,
+                (
+                    action_id,
+                    idempotency_key,
+                    task_id,
+                    kind,
+                    from_state,
+                    to_state,
+                    candidate_sha,
+                    reason_code,
+                    _json(validated_evidence),
+                    _json(detail_payload),
+                    created_at,
+                ),
+            )
+            self._append_event(
+                conn,
+                task_id=task_id,
+                event_type="supervisor_action_planned",
+                from_state=None,
+                to_state=None,
+                actor=actor,
+                evidence=validated_evidence,
+                details={
+                    "action_id": action_id,
+                    "idempotency_key": idempotency_key,
+                    "kind": kind,
+                    "from_state": from_state,
+                    "to_state": to_state,
+                    "reason_code": reason_code,
+                },
+            )
+            row = conn.execute(
+                "SELECT * FROM supervisor_actions WHERE id = ?", (action_id,)
+            ).fetchone()
+            assert row is not None
+            return self._action_from_row(row)
+
+        return self._write(operation)
+
+    def finish_action(
+        self,
+        idempotency_key: str,
+        *,
+        status: str = "applied",
+        details: Mapping[str, Any] | None = None,
+        actor: str = "supervisor",
+    ) -> dict[str, Any]:
+        """Mark a planned action applied or failed without duplicating its event."""
+
+        self._require_non_empty("idempotency_key", idempotency_key)
+        self._require_non_empty("actor", actor)
+        if status not in {"applied", "failed"}:
+            raise ValidationError("action status must be applied or failed")
+        detail_payload = self._mapping_or_empty(details, "details")
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            row = conn.execute(
+                "SELECT * FROM supervisor_actions WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"supervisor action {idempotency_key} does not exist")
+            if row["status"] == status:
+                return self._action_from_row(row)
+            if row["status"] != "planned":
+                raise ValidationError(
+                    f"cannot change action {idempotency_key} from {row['status']} to {status}"
+                )
+            applied_at = _utc_now()
+            merged_details = {**_json_from_db(row["details_json"]), **detail_payload}
+            conn.execute(
+                """
+                UPDATE supervisor_actions
+                   SET status = ?, details_json = ?, applied_at = ?
+                 WHERE id = ? AND status = 'planned'
+                """,
+                (status, _json(merged_details), applied_at, row["id"]),
+            )
+            self._append_event(
+                conn,
+                task_id=row["task_id"],
+                event_type=f"supervisor_action_{status}",
+                from_state=None,
+                to_state=None,
+                actor=actor,
+                evidence=_json_from_db(row["evidence_json"]),
+                details={"action_id": row["id"], "kind": row["kind"], **detail_payload},
+            )
+            updated = conn.execute(
+                "SELECT * FROM supervisor_actions WHERE id = ?", (row["id"],)
+            ).fetchone()
+            assert updated is not None
+            return self._action_from_row(updated)
+
+        return self._write(operation)
+
+    def list_actions(self, task_id: str) -> list[dict[str, Any]]:
+        """Return the durable supervisor decision history for a task."""
+
+        conn = self._connect()
+        try:
+            self._task_row(conn, task_id)
+            return [
+                self._action_from_row(row)
+                for row in conn.execute(
+                    "SELECT * FROM supervisor_actions WHERE task_id = ? ORDER BY created_at, id",
+                    (task_id,),
+                )
+            ]
+        finally:
+            conn.close()
+
+    def record_artifact(
+        self,
+        *,
+        artifact_id: str,
+        task_id: str,
+        kind: str,
+        stage: str,
+        git_sha: str | None = None,
+        sha256: str | None = None,
+        path: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record an immutable content-addressed supervisor artifact idempotently."""
+
+        for name, value in {
+            "artifact_id": artifact_id,
+            "task_id": task_id,
+            "kind": kind,
+            "stage": stage,
+        }.items():
+            self._require_non_empty(name, value)
+        if git_sha is not None and not _GIT_SHA_RE.fullmatch(git_sha):
+            raise ValidationError("artifact git_sha must be a full hexadecimal git object id")
+        if sha256 is not None and not _SHA256_RE.fullmatch(sha256):
+            raise ValidationError("artifact sha256 must be lowercase 64-character hexadecimal")
+        if git_sha is None and sha256 is None:
+            raise ValidationError("artifact requires git_sha or sha256")
+        if path is not None and not isinstance(path, str):
+            raise ValidationError("artifact path must be a string or null")
+        payload_value = self._mapping_or_empty(payload, "payload")
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._task_row(conn, task_id)
+            existing = conn.execute(
+                "SELECT * FROM supervisor_artifacts WHERE id = ?", (artifact_id,)
+            ).fetchone()
+            expected = (task_id, kind, stage, git_sha, sha256, path, _json(payload_value))
+            if existing is not None:
+                observed = tuple(
+                    existing[name]
+                    for name in (
+                        "task_id",
+                        "kind",
+                        "stage",
+                        "git_sha",
+                        "sha256",
+                        "path",
+                        "payload_json",
+                    )
+                )
+                if observed != expected:
+                    raise ValidationError(f"artifact id {artifact_id!r} was reused")
+                return self._artifact_from_row(existing)
+            conn.execute(
+                """
+                INSERT INTO supervisor_artifacts(
+                    id, task_id, kind, stage, git_sha, sha256, path, payload_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (artifact_id, *expected, _utc_now()),
+            )
+            row = conn.execute(
+                "SELECT * FROM supervisor_artifacts WHERE id = ?", (artifact_id,)
+            ).fetchone()
+            assert row is not None
+            return self._artifact_from_row(row)
+
+        return self._write(operation)
+
+    def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM supervisor_artifacts WHERE id = ?", (artifact_id,)
+            ).fetchone()
+            return self._artifact_from_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_artifacts(self, task_id: str) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            self._task_row(conn, task_id)
+            return [
+                self._artifact_from_row(row)
+                for row in conn.execute(
+                    "SELECT * FROM supervisor_artifacts WHERE task_id = ? ORDER BY created_at, id",
+                    (task_id,),
+                )
+            ]
+        finally:
+            conn.close()
+
+    def record_worktree(
+        self,
+        *,
+        execution_id: str,
+        task_id: str,
+        role: str,
+        branch: str,
+        path: str,
+        base_sha: str,
+        status: str = "active",
+    ) -> dict[str, Any]:
+        """Record one execution-scoped worktree before provider invocation."""
+
+        for name, value in {
+            "execution_id": execution_id,
+            "task_id": task_id,
+            "role": role,
+            "branch": branch,
+            "path": path,
+            "base_sha": base_sha,
+            "status": status,
+        }.items():
+            self._require_non_empty(name, value)
+        if role not in {"implement", "revise", "review", "integration"}:
+            raise ValidationError(f"invalid worktree role {role!r}")
+        if status not in {"active", "retained", "retired"}:
+            raise ValidationError(f"invalid worktree status {status!r}")
+        if not _GIT_SHA_RE.fullmatch(base_sha):
+            raise ValidationError("worktree base_sha must be a full hexadecimal git object id")
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._task_row(conn, task_id)
+            row = conn.execute(
+                "SELECT * FROM supervisor_worktrees WHERE execution_id = ?", (execution_id,)
+            ).fetchone()
+            expected = (task_id, role, branch, path, base_sha)
+            if row is not None:
+                observed = tuple(row[name] for name in ("task_id", "role", "branch", "path", "base_sha"))
+                if observed != expected:
+                    raise ValidationError(f"worktree execution id {execution_id!r} was reused")
+                return self._worktree_from_row(row)
+            conn.execute(
+                """
+                INSERT INTO supervisor_worktrees(
+                    execution_id, task_id, role, branch, path, base_sha, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (execution_id, *expected, status, _utc_now()),
+            )
+            created = conn.execute(
+                "SELECT * FROM supervisor_worktrees WHERE execution_id = ?", (execution_id,)
+            ).fetchone()
+            assert created is not None
+            return self._worktree_from_row(created)
+
+        return self._write(operation)
+
+    def get_worktree(self, execution_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM supervisor_worktrees WHERE execution_id = ?", (execution_id,)
+            ).fetchone()
+            return self._worktree_from_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_worktrees(self, task_id: str) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            self._task_row(conn, task_id)
+            return [
+                self._worktree_from_row(row)
+                for row in conn.execute(
+                    "SELECT * FROM supervisor_worktrees WHERE task_id = ? ORDER BY created_at, execution_id",
+                    (task_id,),
+                )
+            ]
+        finally:
+            conn.close()
+
+    def record_test_result(self, result: Mapping[str, Any]) -> dict[str, Any]:
+        """Persist one deterministic command result for an exact candidate SHA."""
+
+        required = {
+            "id",
+            "task_id",
+            "stage",
+            "candidate_sha",
+            "test_id",
+            "command",
+            "status",
+            "exit_code",
+            "duration_seconds",
+            "stdout_path",
+            "stdout_sha256",
+            "stderr_path",
+            "stderr_sha256",
+        }
+        missing = required - set(result)
+        if missing:
+            raise ValidationError(f"test result missing fields: {', '.join(sorted(missing))}")
+        if result["stage"] not in {"candidate", "integration"}:
+            raise ValidationError("test result stage must be candidate or integration")
+        if result["status"] not in {
+            "succeeded",
+            "failed",
+            "timed_out",
+            "cancelled",
+            "start_failed",
+        }:
+            raise ValidationError("test result has unknown status")
+        if not isinstance(result["command"], (list, tuple)) or not result["command"]:
+            raise ValidationError("test result command must be a non-empty argv list")
+        if not _GIT_SHA_RE.fullmatch(str(result["candidate_sha"])):
+            raise ValidationError("test result candidate_sha must be a full git object id")
+        for name in ("stdout_sha256", "stderr_sha256"):
+            if not _SHA256_RE.fullmatch(str(result[name])):
+                raise ValidationError(f"test result {name} must be lowercase sha256")
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._task_row(conn, str(result["task_id"]))
+            row = conn.execute(
+                "SELECT * FROM supervisor_test_results WHERE id = ?", (result["id"],)
+            ).fetchone()
+            if row is not None:
+                return self._test_result_from_row(row)
+            conn.execute(
+                """
+                INSERT INTO supervisor_test_results(
+                    id, task_id, stage, candidate_sha, test_id, command_json, status,
+                    exit_code, duration_seconds, stdout_path, stdout_sha256, stderr_path,
+                    stderr_sha256, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    result["id"],
+                    result["task_id"],
+                    result["stage"],
+                    result["candidate_sha"],
+                    result["test_id"],
+                    _json(list(result["command"])),
+                    result["status"],
+                    result["exit_code"],
+                    float(result["duration_seconds"]),
+                    result["stdout_path"],
+                    result["stdout_sha256"],
+                    result["stderr_path"],
+                    result["stderr_sha256"],
+                    _utc_now(),
+                ),
+            )
+            created = conn.execute(
+                "SELECT * FROM supervisor_test_results WHERE id = ?", (result["id"],)
+            ).fetchone()
+            assert created is not None
+            return self._test_result_from_row(created)
+
+        return self._write(operation)
+
+    def list_test_results(
+        self, task_id: str, *, stage: str | None = None, candidate_sha: str | None = None
+    ) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            self._task_row(conn, task_id)
+            clauses = ["task_id = ?"]
+            params: list[Any] = [task_id]
+            if stage is not None:
+                clauses.append("stage = ?")
+                params.append(stage)
+            if candidate_sha is not None:
+                clauses.append("candidate_sha = ?")
+                params.append(candidate_sha)
+            query = "SELECT * FROM supervisor_test_results WHERE " + " AND ".join(clauses)
+            query += " ORDER BY created_at, id"
+            return [self._test_result_from_row(row) for row in conn.execute(query, params)]
+        finally:
+            conn.close()
+
+    def record_integration_result(self, result: Mapping[str, Any]) -> dict[str, Any]:
+        """Persist the complete integration decision for one candidate."""
+
+        required = {
+            "id",
+            "task_id",
+            "candidate_sha",
+            "previous_default_sha",
+            "integrated_sha",
+            "rebase_status",
+            "tests_passed",
+            "fast_forwarded",
+            "default_head_verified",
+        }
+        missing = required - set(result)
+        if missing:
+            raise ValidationError(f"integration result missing fields: {', '.join(sorted(missing))}")
+        details = result.get("details", {})
+        if not isinstance(details, Mapping):
+            raise ValidationError("integration result details must be an object")
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            self._task_row(conn, str(result["task_id"]))
+            existing = conn.execute(
+                "SELECT * FROM integration_results WHERE task_id = ? AND candidate_sha = ?",
+                (result["task_id"], result["candidate_sha"]),
+            ).fetchone()
+            if existing is not None:
+                return self._integration_from_row(existing)
+            conn.execute(
+                """
+                INSERT INTO integration_results(
+                    id, task_id, candidate_sha, previous_default_sha, integrated_sha,
+                    rebase_status, tests_passed, fast_forwarded, default_head_verified,
+                    details_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    result["id"],
+                    result["task_id"],
+                    result["candidate_sha"],
+                    result["previous_default_sha"],
+                    result["integrated_sha"],
+                    result["rebase_status"],
+                    int(bool(result["tests_passed"])),
+                    int(bool(result["fast_forwarded"])),
+                    int(bool(result["default_head_verified"])),
+                    _json(details),
+                    _utc_now(),
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM integration_results WHERE id = ?", (result["id"],)
+            ).fetchone()
+            assert row is not None
+            return self._integration_from_row(row)
+
+        return self._write(operation)
+
+    def get_integration_result(self, task_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            self._task_row(conn, task_id)
+            row = conn.execute(
+                "SELECT * FROM integration_results WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            return self._integration_from_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def set_control_mode(
+        self, mode: str, *, reason: str | None = None, actor: str = "operator"
+    ) -> dict[str, Any]:
+        """Durably set the global supervisor mode used by PAUSE/RESUME/STOP_ALL."""
+
+        mode = mode.upper()
+        if mode not in _CONTROL_MODES:
+            raise ValidationError(f"unknown control mode {mode!r}")
+        self._require_non_empty("actor", actor)
+        if reason is not None and not reason.strip():
+            raise ValidationError("control reason must be non-empty when provided")
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            now = _utc_now()
+            conn.execute(
+                "UPDATE control_state SET mode = ?, reason = ?, updated_at = ? WHERE singleton = 1",
+                (mode, reason, now),
+            )
+            conn.execute(
+                "INSERT INTO control_events(id, mode, reason, actor, created_at) VALUES (?, ?, ?, ?, ?)",
+                (_new_id("control"), mode, reason, actor, now),
+            )
+            return {"mode": mode, "reason": reason, "updated_at": now}
+
+        return self._write(operation)
+
+    def get_control_mode(self) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM control_state WHERE singleton = 1").fetchone()
+            assert row is not None
+            return {"mode": row["mode"], "reason": row["reason"], "updated_at": row["updated_at"]}
+        finally:
+            conn.close()
+
+    def list_control_events(self) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            return [dict(row) for row in conn.execute("SELECT * FROM control_events ORDER BY sequence")]
+        finally:
+            conn.close()
+
+    def acquire_integration_lock(self, task_id: str, owner_id: str) -> None:
+        """Acquire the singleton integration lane transactionally."""
+
+        self._require_non_empty("task_id", task_id)
+        self._require_non_empty("owner_id", owner_id)
+
+        def operation(conn: sqlite3.Connection) -> None:
+            self._task_row(conn, task_id)
+            existing = conn.execute("SELECT * FROM integration_lock WHERE singleton = 1").fetchone()
+            if existing is not None:
+                if existing["task_id"] == task_id and existing["owner_id"] == owner_id:
+                    return
+                raise ClaimUnavailableError(
+                    f"integration lane is owned by task {existing['task_id']}"
+                )
+            conn.execute(
+                "INSERT INTO integration_lock(singleton, task_id, owner_id, acquired_at) VALUES (1, ?, ?, ?)",
+                (task_id, owner_id, _utc_now()),
+            )
+
+        self._write(operation)
+
+    def release_integration_lock(self, task_id: str, owner_id: str) -> None:
+        """Release only the caller's singleton integration lane."""
+
+        def operation(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "DELETE FROM integration_lock WHERE singleton = 1 AND task_id = ? AND owner_id = ?",
+                (task_id, owner_id),
+            )
+
+        self._write(operation)
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
             self.database_path,
@@ -866,6 +1515,61 @@ class StateStore:
         if review["reviewer_org"] in implementation_orgs:
             raise ValidationError(
                 "REVIEW -> INTEGRATION requires an organization independent of implementation"
+            )
+
+    @staticmethod
+    def _assert_approval_action(conn: sqlite3.Connection, task_id: str) -> None:
+        review = conn.execute(
+            "SELECT candidate_sha FROM reviews WHERE task_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        approval = conn.execute(
+            """
+            SELECT candidate_sha FROM supervisor_actions
+             WHERE task_id = ? AND kind = 'APPROVE_INTEGRATION'
+               AND status IN ('planned', 'applied')
+             ORDER BY created_at DESC, id DESC LIMIT 1
+            """,
+            (task_id,),
+        ).fetchone()
+        if approval is None or review is None or approval["candidate_sha"] != review["candidate_sha"]:
+            raise ValidationError(
+                "REVIEW -> INTEGRATION requires a persisted supervisor approval for the reviewed SHA"
+            )
+
+    @staticmethod
+    def _assert_done_preconditions(conn: sqlite3.Connection, task_id: str) -> None:
+        integration = conn.execute(
+            """
+            SELECT * FROM integration_results
+             WHERE task_id = ?
+             ORDER BY created_at DESC, id DESC LIMIT 1
+            """,
+            (task_id,),
+        ).fetchone()
+        if integration is None:
+            raise ValidationError("INTEGRATION -> DONE requires a persisted integration result")
+        if not (
+            integration["integrated_sha"]
+            and integration["tests_passed"] == 1
+            and integration["fast_forwarded"] == 1
+            and integration["default_head_verified"] == 1
+        ):
+            raise ValidationError(
+                "INTEGRATION -> DONE requires green tests, fast-forward, and verified default head"
+            )
+        mark_done = conn.execute(
+            """
+            SELECT candidate_sha FROM supervisor_actions
+             WHERE task_id = ? AND kind = 'MARK_DONE'
+               AND status IN ('planned', 'applied')
+             ORDER BY created_at DESC, id DESC LIMIT 1
+            """,
+            (task_id,),
+        ).fetchone()
+        if mark_done is None or mark_done["candidate_sha"] != integration["integrated_sha"]:
+            raise ValidationError(
+                "INTEGRATION -> DONE requires a persisted MARK_DONE action for the integrated SHA"
             )
 
     def _close_active_claim_if_needed(
@@ -1085,6 +1789,86 @@ class StateStore:
             "to_state": row["to_state"],
             "actor": row["actor"],
             "evidence": _json_from_db(row["evidence_json"]),
+            "details": _json_from_db(row["details_json"]),
+            "created_at": row["created_at"],
+        }
+
+    @staticmethod
+    def _action_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "idempotency_key": row["idempotency_key"],
+            "task_id": row["task_id"],
+            "kind": row["kind"],
+            "from_state": row["from_state"],
+            "to_state": row["to_state"],
+            "candidate_sha": row["candidate_sha"],
+            "reason_code": row["reason_code"],
+            "evidence": _json_from_db(row["evidence_json"]),
+            "details": _json_from_db(row["details_json"]),
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "applied_at": row["applied_at"],
+        }
+
+    @staticmethod
+    def _artifact_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "task_id": row["task_id"],
+            "kind": row["kind"],
+            "stage": row["stage"],
+            "git_sha": row["git_sha"],
+            "sha256": row["sha256"],
+            "path": row["path"],
+            "payload": _json_from_db(row["payload_json"]),
+            "created_at": row["created_at"],
+        }
+
+    @staticmethod
+    def _worktree_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "execution_id": row["execution_id"],
+            "task_id": row["task_id"],
+            "role": row["role"],
+            "branch": row["branch"],
+            "path": row["path"],
+            "base_sha": row["base_sha"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+        }
+
+    @staticmethod
+    def _test_result_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "task_id": row["task_id"],
+            "stage": row["stage"],
+            "candidate_sha": row["candidate_sha"],
+            "test_id": row["test_id"],
+            "command": _json_from_db(row["command_json"]),
+            "status": row["status"],
+            "exit_code": row["exit_code"],
+            "duration_seconds": row["duration_seconds"],
+            "stdout_path": row["stdout_path"],
+            "stdout_sha256": row["stdout_sha256"],
+            "stderr_path": row["stderr_path"],
+            "stderr_sha256": row["stderr_sha256"],
+            "created_at": row["created_at"],
+        }
+
+    @staticmethod
+    def _integration_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "task_id": row["task_id"],
+            "candidate_sha": row["candidate_sha"],
+            "previous_default_sha": row["previous_default_sha"],
+            "integrated_sha": row["integrated_sha"],
+            "rebase_status": row["rebase_status"],
+            "tests_passed": bool(row["tests_passed"]),
+            "fast_forwarded": bool(row["fast_forwarded"]),
+            "default_head_verified": bool(row["default_head_verified"]),
             "details": _json_from_db(row["details_json"]),
             "created_at": row["created_at"],
         }

@@ -83,6 +83,8 @@ class WorkerInput:
     input_sha: str | None = None
     candidate_sha: str | None = None
     deadline_at: str | None = None
+    branch: str | None = None
+    accepted_findings: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "task", _frozen(self.task))
@@ -90,12 +92,17 @@ class WorkerInput:
         object.__setattr__(self, "repository_path", Path(self.repository_path).resolve())
         object.__setattr__(self, "worktree_path", Path(self.worktree_path).resolve())
         object.__setattr__(self, "permitted_tools", tuple(self.permitted_tools))
+        object.__setattr__(self, "accepted_findings", tuple(_frozen(item) for item in self.accepted_findings))
         if not self.execution_id or not self.task.get("task_id"):
             raise ContractValidationError("execution_id and immutable task.task_id are required")
         if self.timeout_seconds <= 0 or self.maximum_attempts < 1:
             raise ContractValidationError("timeout_seconds must be positive and maximum_attempts >= 1")
         if self.output_schema != WORKER_OUTPUT_SCHEMA:
             raise ContractValidationError("unsupported worker output schema")
+        if self.role not in {"implement", "revise", "review"}:
+            raise ContractValidationError("worker role must be implement, revise, or review")
+        if self.role == "review" and not self.candidate_sha:
+            raise ContractValidationError("review worker input requires candidate_sha")
 
     @property
     def task_id(self) -> str:
@@ -182,11 +189,8 @@ class WorkerOutput:
             "status": self.status, "input_sha": self.input_sha, "head_sha": self.head_sha,
             "commit_shas": plain(self.commit_shas), "changed_files": plain(self.files_changed),
             "summary": self.summary, "requirements_addressed": list(self.requirements_addressed),
-            "commands_executed": plain(self.commands_executed), "tests_claimed": plain(self.test_results),
+            "tests_claimed": plain(self.test_results),
             "findings": plain(self.findings), "blockers": plain(self.blockers), "open_questions": plain(self.open_questions),
-            "assumptions": plain(self.assumptions), "unresolved_risks": plain(self.unresolved_risks),
-            "acceptance_status": self.acceptance_status, "logs_artifacts": plain(self.logs_artifacts),
-            "provider_metadata": plain(self.provider_metadata),
         }
 
 
@@ -194,8 +198,8 @@ def validate_worker_output(payload: Mapping[str, Any], request: ProviderRequest 
     """Validate untrusted report JSON and return the normalized immutable form."""
     required = {
         "contract_version", "schema", "execution_id", "task_id", "role", "status", "summary",
-        "changed_files", "tests_claimed", "assumptions", "unresolved_risks", "acceptance_status",
-        "logs_artifacts", "provider_metadata",
+        "input_sha", "head_sha", "commit_shas", "changed_files", "requirements_addressed",
+        "tests_claimed", "findings", "blockers", "open_questions",
     }
     missing = required - set(payload)
     if missing:
@@ -204,25 +208,39 @@ def validate_worker_output(payload: Mapping[str, Any], request: ProviderRequest 
         raise ContractValidationError("unsupported worker output contract version or schema")
     if payload["status"] not in {"completed", "blocked", "failed"}:
         raise ContractValidationError("worker output has an unknown status")
-    if payload["acceptance_status"] not in {"met", "not_met", "not_verified", "blocked"}:
-        raise ContractValidationError("worker output has an unknown acceptance status")
+    if payload["role"] not in {"implement", "revise", "review"}:
+        raise ContractValidationError("worker output has an unknown role")
     if not isinstance(payload["summary"], str) or not payload["summary"].strip():
         raise ContractValidationError("worker output summary must be non-empty")
     if payload["status"] == "blocked" and not payload.get("blockers"):
         raise ContractValidationError("blocked worker output requires blockers")
     if request and (payload["execution_id"] != request.worker.execution_id or payload["task_id"] != request.worker.task_id):
         raise ContractValidationError("worker output identity does not match gateway request")
+    if request and payload["role"] != request.worker.role:
+        raise ContractValidationError("worker output role does not match gateway request")
     sequence_fields = ("changed_files", "tests_claimed", "assumptions", "unresolved_risks", "commit_shas", "requirements_addressed", "findings", "blockers", "open_questions")
     for name in sequence_fields:
         if name in payload and not isinstance(payload[name], list):
             raise ContractValidationError(f"worker output {name} must be a list")
-    if not isinstance(payload["logs_artifacts"], Mapping) or not isinstance(payload["provider_metadata"], Mapping):
-        raise ContractValidationError("logs_artifacts and provider_metadata must be objects")
+    full_sha = lambda value: isinstance(value, str) and len(value) in range(40, 65) and all(character in "0123456789abcdef" for character in value)
+    if not full_sha(payload["input_sha"]):
+        raise ContractValidationError("worker output input_sha must be a full git SHA")
+    if payload["status"] == "completed":
+        if not full_sha(payload["head_sha"]):
+            raise ContractValidationError("completed worker output requires a full head_sha")
+        if payload["role"] in {"implement", "revise"} and not payload["commit_shas"]:
+            raise ContractValidationError("completed implementation output requires commit_shas")
+        if not all(full_sha(commit) for commit in payload["commit_shas"]):
+            raise ContractValidationError("worker output commit_shas must contain full git SHAs")
+    if payload["role"] != "review" and payload["findings"]:
+        raise ContractValidationError("findings are permitted only in review output")
+    if request and payload["role"] == "review" and payload["head_sha"] != request.worker.candidate_sha:
+        raise ContractValidationError("review output head_sha must match candidate_sha")
     return WorkerOutput(
         execution_id=payload["execution_id"], task_id=payload["task_id"], role=payload["role"], status=payload["status"], summary=payload["summary"],
         files_changed=tuple(payload["changed_files"]), commands_executed=tuple(payload.get("commands_executed", [])), test_results=tuple(payload["tests_claimed"]),
-        assumptions=tuple(payload["assumptions"]), unresolved_risks=tuple(payload["unresolved_risks"]), acceptance_status=payload["acceptance_status"],
-        logs_artifacts=_frozen(payload["logs_artifacts"]), provider_metadata=_frozen(payload["provider_metadata"]), input_sha=payload.get("input_sha"), head_sha=payload.get("head_sha"),
+        assumptions=tuple(payload.get("assumptions", [])), unresolved_risks=tuple(payload.get("unresolved_risks", [])), acceptance_status=payload.get("acceptance_status", "not_verified"),
+        logs_artifacts=_frozen(payload.get("logs_artifacts", {})), provider_metadata=_frozen(payload.get("provider_metadata", {})), input_sha=payload.get("input_sha"), head_sha=payload.get("head_sha"),
         commit_shas=tuple(payload.get("commit_shas", [])), requirements_addressed=tuple(payload.get("requirements_addressed", [])), findings=tuple(payload.get("findings", [])),
         blockers=tuple(payload.get("blockers", [])), open_questions=tuple(payload.get("open_questions", [])),
     )
