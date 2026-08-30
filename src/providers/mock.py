@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import time
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping
@@ -36,9 +37,11 @@ class DeterministicMockProvider:
         model: str = "deterministic-v1",
         *,
         process_runner: LocalProcessRunner | None = None,
+        plan: Mapping[str, Any] | None = None,
     ) -> None:
         self._identity = AdapterIdentity(name, provider_org, "mock/v1", frozenset({"cheap", "strong"}), {"cheap": model, "strong": model})
         self._process_runner = process_runner
+        self._configured_plan = None if plan is None else deepcopy(dict(plan))
 
     def identity(self) -> AdapterIdentity:
         return self._identity
@@ -48,7 +51,11 @@ class DeterministicMockProvider:
 
     def invoke(self, request: ProviderRequest, cancellation: CancellationToken) -> ProviderExecutionResult:
         audit = AuditMetadata.for_request(request, self._identity)
-        plan = request.worker.context_packet.get("mock_plan", {})
+        plan = (
+            self._configured_plan
+            if self._configured_plan is not None
+            else request.worker.context_packet.get("mock_plan", {})
+        )
         if not isinstance(plan, Mapping):
             return ProviderExecutionResult(NormalizedOutcome.INVALID_OUTPUT, audit, failure_reason="mock_plan_not_object")
         delay = float(plan.get("delay_seconds", 0))
