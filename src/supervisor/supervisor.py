@@ -1103,30 +1103,6 @@ class TruthSliceSupervisor:
             if artifact["kind"] == "execution_result"
             and artifact["payload"].get("execution_id") == execution_id
         ]
-        if result_artifacts:
-            recovered_result = self._recover_configured_result(
-                task,
-                attempt_id=attempt_id,
-                execution_id=execution_id,
-                role=role,
-                attempt=attempt,
-                branch=branch,
-                worktree=worktree,
-                input_sha=input_sha,
-                candidate_sha=candidate_sha,
-                packet=packet,
-                output_path=output_path,
-                artifact=result_artifacts[-1],
-            )
-            assert recovered_result.normalized is not None
-            if (
-                recovered_result.normalized["status"] == "succeeded"
-                or recovered_result.normalized["status"] == "cancelled"
-                or recovered_result.normalized["failure_kind"]
-                in {"worker_blocked", "worker_failed"}
-            ):
-                return recovered_result
-
         invocation_artifacts = [
             artifact
             for artifact in artifacts
@@ -1139,11 +1115,30 @@ class TruthSliceSupervisor:
             if artifact["kind"] == "configuration_snapshot"
             and artifact["payload"].get("execution_id") == execution_id
         ]
-        if not result_artifacts and (invocation_artifacts or snapshot_artifacts):
+        result_invocation_ids = {
+            artifact["payload"].get("invocation_id") for artifact in result_artifacts
+        }
+        unresolved_invocations = [
+            artifact
+            for artifact in invocation_artifacts
+            if artifact["payload"].get("invocation_id") not in result_invocation_ids
+        ]
+        referenced_snapshot_ids = {
+            artifact["payload"].get("snapshot_id")
+            for artifact in (*invocation_artifacts, *result_artifacts)
+        }
+        interrupted_preparations = [
+            artifact
+            for artifact in snapshot_artifacts
+            if artifact["id"] not in referenced_snapshot_ids
+        ]
+        if unresolved_invocations or interrupted_preparations:
             preparation_artifact = (
-                self.store.get_artifact(invocation_artifacts[-1]["payload"]["snapshot_id"])
-                if invocation_artifacts
-                else snapshot_artifacts[-1]
+                self.store.get_artifact(
+                    unresolved_invocations[-1]["payload"]["snapshot_id"]
+                )
+                if unresolved_invocations
+                else interrupted_preparations[-1]
             )
             if preparation_artifact is None:
                 raise RuntimeError("persisted configured invocation snapshot is missing")
@@ -1177,7 +1172,7 @@ class TruthSliceSupervisor:
                 ),
                 failure_reason=(
                     "invocation_outcome_missing_after_restart"
-                    if invocation_artifacts
+                    if unresolved_invocations
                     else "prepared_invocation_interrupted_before_dispatch"
                 ),
             )
@@ -1194,6 +1189,30 @@ class TruthSliceSupervisor:
             return _ConfiguredCallOutcome(
                 normalized, None, result_artifact, uncertain=True
             )
+
+        if result_artifacts:
+            recovered_result = self._recover_configured_result(
+                task,
+                attempt_id=attempt_id,
+                execution_id=execution_id,
+                role=role,
+                attempt=attempt,
+                branch=branch,
+                worktree=worktree,
+                input_sha=input_sha,
+                candidate_sha=candidate_sha,
+                packet=packet,
+                output_path=output_path,
+                artifact=result_artifacts[-1],
+            )
+            assert recovered_result.normalized is not None
+            if (
+                recovered_result.normalized["status"] == "succeeded"
+                or recovered_result.normalized["status"] == "cancelled"
+                or recovered_result.normalized["failure_kind"]
+                in {"worker_blocked", "worker_failed"}
+            ):
+                return recovered_result
 
         prior_failures, retry_context = self._configured_retry_history(
             task_id, execution_id
@@ -1517,9 +1536,13 @@ class TruthSliceSupervisor:
         self, task: Mapping[str, Any], decision: RouteExhaustedDecision
     ) -> str:
         task_id = str(task["task_id"])
+        current = self.store.get_task(task_id)["state"]
+        if current == TaskState.CANCELLED.value:
+            return "STOP_ALL"
         action_name = decision.on_exhausted_action.value
         payload = {
             "contract_version": "1",
+            "task_id": task_id,
             "logical_role": decision.logical_role.value,
             "exhausted_action": action_name,
             "candidate_trace": to_primitive(decision.candidate_evaluation),
@@ -1541,7 +1564,6 @@ class TruthSliceSupervisor:
             sha256=sha256_hex(content),
             payload=payload,
         )
-        current = self.store.get_task(task_id)["state"]
         target = {
             "provider_wait": TaskState.PROVIDER_WAIT,
             "block": TaskState.BLOCKED,
@@ -1574,6 +1596,8 @@ class TruthSliceSupervisor:
     ) -> str:
         task_id = str(task["task_id"])
         current = self.store.get_task(task_id)["state"]
+        if current == TaskState.CANCELLED.value:
+            return "STOP_ALL"
         reason = "uncertain_provider_invocation"
         action = self._plan_action(
             task_id,

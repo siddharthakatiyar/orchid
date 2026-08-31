@@ -415,6 +415,18 @@ class ConfiguredExecutionService:
 
         verified = verify_execution_snapshot(snapshot)
         target = selected_target_from_snapshot(verified)
+        if (
+            verified.execution_id != worker_input.execution_id
+            or verified.lifecycle_role != worker_input.role
+            or (
+                worker_input.task.get("project_id") is not None
+                and verified.project_id != worker_input.task.get("project_id")
+            )
+        ):
+            raise ConfiguredExecutionError(
+                "EXECUTION_RECOVERY_IDENTITY_MISMATCH",
+                "worker identity does not match the persisted invocation snapshot",
+            )
         return ProviderRequest(
             invocation_id=verified.invocation_id,
             worker=replace(worker_input, timeout_seconds=target.timeout_seconds),

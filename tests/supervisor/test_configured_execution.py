@@ -21,7 +21,12 @@ from config import (
     verify_execution_snapshot,
 )
 from config.schema import ExhaustedBehavior, LogicalRole, RetryableFailureKind
-from contracts import AdapterIdentity
+from contracts import (
+    AdapterIdentity,
+    AuditMetadata,
+    NormalizedOutcome,
+    ProviderExecutionResult,
+)
 from execution.process import LocalProcessRunner
 from providers import DeterministicMockProvider
 from state import StateStore
@@ -459,3 +464,93 @@ def test_known_terminal_retry_gets_new_invocation_and_preserves_first_snapshot(t
     assert first.snapshot.snapshot_id != second.snapshot.snapshot_id
     assert load_persisted_execution_snapshot(service.store, first.snapshot.snapshot_id) == first.snapshot
     assert load_persisted_execution_snapshot(service.store, second.snapshot.snapshot_id) == second.snapshot
+
+
+def test_uncertain_retry_wins_over_older_known_result_and_is_not_redispatched(tmp_path):
+    fixture = create_demo_fixture(tmp_path / "fixture")
+    calls = []
+
+    class SimulatedProcessDeath(BaseException):
+        pass
+
+    class TerminalThenUncertainAdapter:
+        def __init__(self, identity, plan):
+            self._identity = AdapterIdentity(
+                identity.provider_alias,
+                identity.independence_group,
+                "terminal-then-uncertain/v1",
+                frozenset({"cheap", "strong"}),
+                {"cheap": identity.native_model_id, "strong": identity.native_model_id},
+            )
+
+        def identity(self):
+            return self._identity
+
+        def preflight(self):
+            from providers import PreflightResult
+
+            return PreflightResult("ready")
+
+        def invoke_with_environment(self, request, cancellation, environment):
+            calls.append(request.invocation_id)
+            if len(calls) == 1:
+                return ProviderExecutionResult(
+                    NormalizedOutcome.TIMEOUT,
+                    AuditMetadata.for_request(request, self._identity),
+                    failure_reason="timeout",
+                )
+            raise SimulatedProcessDeath()
+
+    first = fixture.configured_supervisor(
+        profile="mock_a", adapter_factory=TerminalThenUncertainAdapter
+    )
+    service = first.configured_execution
+    role = service.resolved.config.roles[LogicalRole.IMPLEMENTATION_WORKER]
+    roles = dict(service.resolved.config.roles)
+    roles[LogicalRole.IMPLEMENTATION_WORKER] = replace(
+        role,
+        retries=replace(
+            role.retries,
+            max_invocations_per_candidate=2,
+            max_total_invocations=2,
+            retryable_failure_kinds=frozenset(
+                {RetryableFailureKind.PROVIDER_TRANSIENT, RetryableFailureKind.TIMEOUT}
+            ),
+        ),
+    )
+    config = replace(service.resolved.config, roles=roles)
+    service.resolved = replace(
+        service.resolved,
+        config=config,
+        resolved_config_hash=sha256_hex(canonical_json_bytes(config)),
+    )
+
+    with pytest.raises(SimulatedProcessDeath):
+        first.run(fixture.ticket)
+    store = StateStore(fixture.database)
+    original_snapshots = [
+        item for item in store.list_artifacts("TS-0001") if item["kind"] == "configuration_snapshot"
+    ]
+    assert len(original_snapshots) == 2
+    assert len(store.list_executions("TS-0001")) == 1
+
+    restarted_calls = []
+
+    class MustNotInvokeAdapter(TerminalThenUncertainAdapter):
+        def invoke_with_environment(self, request, cancellation, environment):
+            restarted_calls.append(request.invocation_id)
+            raise AssertionError("uncertain retry must win over an older known result")
+
+    outcome = fixture.configured_supervisor(
+        profile="mock_b", adapter_factory=MustNotInvokeAdapter
+    ).run(fixture.ticket)
+    recovered_snapshots = [
+        item for item in store.list_artifacts("TS-0001") if item["kind"] == "configuration_snapshot"
+    ]
+
+    assert outcome.state == "ESCALATED"
+    assert restarted_calls == []
+    assert recovered_snapshots == original_snapshots
+    assert len(store.list_executions("TS-0001")) == 2
+    assert store.list_executions("TS-0001")[-1]["metadata"]["selected_profile"] == "mock_a"
+    assert store.get_task("TS-0001")["retry_count"] == 0
