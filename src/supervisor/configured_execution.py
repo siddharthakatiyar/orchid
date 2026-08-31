@@ -291,6 +291,10 @@ class ConfiguredExecutionService:
                 "EXECUTION_SNAPSHOT_PERSISTENCE_MISMATCH",
                 "persisted snapshot differs from prepared facts",
             )
+        invocation_environment = {
+            **child_environment,
+            "ORCHID_SELECTED_SNAPSHOT_ID": persisted.snapshot_id,
+        }
         return PreparedInvocation(
             routing_request=routing_request,
             selected_target=selected,
@@ -299,7 +303,7 @@ class ConfiguredExecutionService:
             invocation_bridge=self.composition,
             effective_timeout=selected.timeout_seconds,
             invocation_id=invocation_id,
-            child_environment=child_environment,
+            child_environment=invocation_environment,
         )
 
     def invoke_prepared(

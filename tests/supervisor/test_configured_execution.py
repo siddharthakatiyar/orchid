@@ -144,7 +144,12 @@ def test_snapshot_is_verified_and_persisted_before_gateway_invocation(tmp_path):
                 and item["payload"].get("invocation_id") == request.invocation_id
                 for item in store.list_artifacts("TS-0001")
             )
-            assert set(environment) == {"ORCHID_EXECUTION_ID", "ORCHID_INVOCATION_ROLE"}
+            assert set(environment) == {
+                "ORCHID_EXECUTION_ID",
+                "ORCHID_INVOCATION_ROLE",
+                "ORCHID_SELECTED_SNAPSHOT_ID",
+            }
+            assert environment["ORCHID_SELECTED_SNAPSHOT_ID"] == verified.snapshot_id
             assert request.provider_name not in str(request.worker)
             observations.append(request.provider_name)
             return self.delegate.invoke_raw_with_environment(

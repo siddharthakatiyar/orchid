@@ -28,6 +28,7 @@ from contracts import (
 from execution.process import (
     LocalProcessRunner,
     ProcessExecutionError,
+    ProcessJournalContext,
     ProcessState,
 )
 
@@ -90,6 +91,8 @@ class CodexCliCapabilities:
     supports_feature_overrides: bool = False
     supports_skip_host_skill_discovery: bool = False
     supports_network_isolation: bool = False
+    supports_local_account_credential_isolation: bool = False
+    supports_api_credential_isolation: bool = False
     doctor_observation: str = "not_run"
 
     def __post_init__(self) -> None:
@@ -128,6 +131,12 @@ class CodexCliCapabilities:
             "supports_feature_overrides": self.supports_feature_overrides,
             "supports_skip_host_skill_discovery": self.supports_skip_host_skill_discovery,
             "supports_network_isolation": self.supports_network_isolation,
+            "supports_local_account_credential_isolation": (
+                self.supports_local_account_credential_isolation
+            ),
+            "supports_api_credential_isolation": (
+                self.supports_api_credential_isolation
+            ),
             "doctor_observation": self.doctor_observation,
         }
 
@@ -140,6 +149,7 @@ class CodexEngineConfig:
     credential_env_refs: tuple[str, ...] = ()
     adapter_alias: str = CODEX_CLI_ADAPTER_ALIAS
     api_credentials_isolated: bool = False
+    local_account_credentials_isolated: bool = False
     network_isolated: bool = False
     max_event_line_bytes: int = 256 * 1024
     max_total_output_bytes: int = 4 * 1024 * 1024
@@ -213,6 +223,10 @@ class CodexJsonlParser:
         self._error_category: str | None = None
         self._invalid: str | None = None
 
+    @property
+    def native_session_id(self) -> str | None:
+        return self._session_id
+
     def feed(self, chunk: bytes) -> None:
         if self._invalid is not None or not chunk:
             return
@@ -265,7 +279,14 @@ class CodexJsonlParser:
         item_type = item_type if isinstance(item_type, str) else None
         session = payload.get("thread_id", payload.get("session_id"))
         if isinstance(session, str) and session:
-            self._session_id = _redact_text(session[:256], self.redaction_values)
+            observed_session = _redact_text(session[:256], self.redaction_values)
+            if any(ord(character) < 32 for character in observed_session):
+                self._invalid = "codex_session_identity_invalid"
+                return
+            if self._session_id is not None and self._session_id != observed_session:
+                self._invalid = "codex_session_identity_changed"
+                return
+            self._session_id = observed_session
         turn = payload.get("turn_id")
         if isinstance(turn, str) and turn:
             self._turn_id = _redact_text(turn[:256], self.redaction_values)
@@ -550,9 +571,13 @@ def build_codex_command(
     if resume_session_id is not None:
         argv.extend(("resume", resume_session_id))
     trailing: list[str] = [
-            "--ignore-user-config",
-            "--ignore-rules",
-            "--strict-config",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--strict-config",
+        "--config",
+        "sandbox_workspace_write.network_access=false",
+        "--config",
+        "network.enabled=false",
     ]
     for feature in CONTROL_PLANE_DISABLED_CODEX_FEATURES:
         trailing.extend(("--disable", feature))
@@ -692,7 +717,17 @@ class CodexCliAdapter:
         if config.auth_kind == "local_account":
             if capability.observed_auth_mode != "local_account":
                 return PreflightResult("misconfigured", "codex_local_account_unavailable")
-        elif not config.api_credentials_isolated:
+            if (
+                not config.local_account_credentials_isolated
+                or not capability.supports_local_account_credential_isolation
+            ):
+                return PreflightResult(
+                    "misconfigured", "codex_local_account_credential_isolation_unproven"
+                )
+        elif (
+            not config.api_credentials_isolated
+            or not capability.supports_api_credential_isolation
+        ):
             return PreflightResult("misconfigured", "codex_api_credential_isolation_unproven")
         return PreflightResult("ready")
 
@@ -747,10 +782,28 @@ class CodexCliAdapter:
         if self.engine_config.auth_kind == "environment" and (
             request.worker.role in {"implement", "revise"}
             or not self.engine_config.api_credentials_isolated
+            or not self.capabilities.supports_api_credential_isolation
         ):
             return self._simple_raw(
                 AdapterStatus.MISCONFIGURED,
                 safe_error_code="codex_api_execution_disabled",
+            )
+        if self.engine_config.auth_kind == "local_account" and (
+            not self.engine_config.local_account_credentials_isolated
+            or not self.capabilities.supports_local_account_credential_isolation
+        ):
+            return self._simple_raw(
+                AdapterStatus.MISCONFIGURED,
+                safe_error_code="codex_local_account_credential_isolation_unproven",
+            )
+        snapshot_id = child_environment.get("ORCHID_SELECTED_SNAPSHOT_ID")
+        if (
+            not isinstance(snapshot_id, str)
+            or _SAFE_COMPONENT.fullmatch(snapshot_id) is None
+        ):
+            return self._simple_raw(
+                AdapterStatus.MISCONFIGURED,
+                safe_error_code="codex_selected_snapshot_missing",
             )
         for relative in (
             Path(".codex/config.toml"),
@@ -839,6 +892,9 @@ class CodexCliAdapter:
                 inherit_ambient_environment=False,
                 run_id=request.invocation_id,
                 stdin_path=prompt_path,
+                journal_context=ProcessJournalContext(
+                    request.invocation_id, snapshot_id
+                ),
             )
         except ProcessExecutionError:
             return self._simple_raw(
@@ -848,6 +904,10 @@ class CodexCliAdapter:
         offset = 0
         while True:
             offset = self._read_jsonl(handle.stdout_path, offset, parser)
+            if parser.native_session_id is not None and handle.native_session_id is None:
+                self.process_runner.record_native_session(
+                    handle, parser.native_session_id
+                )
             result = self.process_runner.poll(handle)
             if result is not None:
                 break
@@ -857,6 +917,8 @@ class CodexCliAdapter:
             time.sleep(0.01)
         self._read_jsonl(handle.stdout_path, offset, parser)
         parsed = parser.finalize()
+        if parsed.native_session_id is not None and handle.native_session_id is None:
+            self.process_runner.record_native_session(handle, parsed.native_session_id)
         stdout_artifact = _artifact(result.stdout_path)
         stderr_artifact = _artifact(result.stderr_path)
         common = {
@@ -936,6 +998,8 @@ class CodexCliAdapter:
         selected = set(self.engine_config.credential_env_refs)
         environment: dict[str, str] = {}
         for name, value in child_environment.items():
+            if name == "ORCHID_SELECTED_SNAPSHOT_ID":
+                continue
             if _SECRET_NAME.search(name) and name not in selected:
                 continue
             if name in selected and (

@@ -267,7 +267,12 @@ def test_two_profile_truth_slice_has_identical_lifecycle_and_product_evidence(tm
             ("review", expected["review"][0]),
         ]
         assert all(
-            set(environment) == {"ORCHID_EXECUTION_ID", "ORCHID_INVOCATION_ROLE"}
+            set(environment)
+            == {
+                "ORCHID_EXECUTION_ID",
+                "ORCHID_INVOCATION_ROLE",
+                "ORCHID_SELECTED_SNAPSHOT_ID",
+            }
             for environment in environments
         )
         assert len(calls) == 2

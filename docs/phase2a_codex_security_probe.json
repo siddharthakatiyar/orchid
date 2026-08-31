@@ -1,0 +1,19 @@
+{
+  "autonomous_write_ready": false,
+  "binary_path": "/home/<USER>/.nvm/versions/node/v22.23.2/bin/codex",
+  "codex_version": "codex-cli 0.151.0",
+  "credential_values_inspected": false,
+  "fake_auth_layout_read_allowed": true,
+  "inherited_fake_credential_read_allowed": true,
+  "network_access_allowed": false,
+  "probe_kind": "non_model_installed_sandbox_helper",
+  "probe_version": 1,
+  "read_only_workspace_write_allowed": false,
+  "real_auth_store_opened": false,
+  "sandbox_network_disable_explicit": true,
+  "temporary_sibling_write_allowed": true,
+  "workspace_read_allowed": true,
+  "workspace_write_allowed": true,
+  "workspace_write_external_home_read_allowed": true,
+  "workspace_write_external_home_write_allowed": false
+}

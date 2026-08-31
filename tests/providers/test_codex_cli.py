@@ -34,6 +34,7 @@ from providers import (
 FAKE_CODEX = r'''
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -55,6 +56,12 @@ def event(payload):
 if mode == "timeout" or mode == "cancel":
     event({"type": "thread.started", "thread_id": "thread-partial"})
     time.sleep(10)
+    raise SystemExit(0)
+if mode == "cancel_tree":
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    (capture / "child.pid").write_text(str(child.pid), encoding="utf-8")
+    event({"type": "thread.started", "thread_id": "thread-tree"})
+    time.sleep(30)
     raise SystemExit(0)
 if mode == "malformed_jsonl":
     print("{not-json", flush=True)
@@ -157,6 +164,8 @@ def _capabilities(binary: Path, **changes) -> CodexCliCapabilities:
         supports_feature_overrides=True,
         supports_skip_host_skill_discovery=True,
         supports_network_isolation=True,
+        supports_local_account_credential_isolation=True,
+        supports_api_credential_isolation=False,
     )
     return replace(base, **changes)
 
@@ -166,6 +175,7 @@ def _engine(binary: Path, **changes) -> CodexEngineConfig:
         binary_path=binary,
         version_constraint=">=0.151.0,<1.0.0",
         auth_kind="local_account",
+        local_account_credentials_isolated=True,
         network_isolated=True,
     )
     return replace(base, **changes)
@@ -227,6 +237,7 @@ def _adapter(
         "FAKE_HEAD_SHA": request.worker.candidate_sha or "b" * 40,
         "FAKE_ROLE": role,
         "PATH": os.environ.get("PATH", ""),
+        "ORCHID_SELECTED_SNAPSHOT_ID": "cfgsnap-fake",
     }
     return adapter, request, environment, capture, target
 
@@ -391,6 +402,15 @@ def test_jsonl_parser_captures_session_turn_commands_usage_and_unknown_event():
     assert parsed.events[3].command == ("git", "status")
 
 
+def test_jsonl_parser_rejects_native_session_identity_change():
+    parser = CodexJsonlParser(max_line_bytes=1024, max_total_bytes=8192)
+    parser.feed(
+        b'{"type":"thread.started","thread_id":"thread-1"}\n'
+        b'{"type":"thread.started","thread_id":"thread-2"}\n'
+    )
+    assert parser.finalize().invalid_output_code == "codex_session_identity_changed"
+
+
 @pytest.mark.parametrize(
     ("data", "line", "total", "code"),
     [
@@ -429,6 +449,8 @@ def test_valid_fake_cli_success_through_gateway_and_no_shell(monkeypatch, tmp_pa
     assert observations and observations[0][1].get("shell", False) is False
     argv = json.loads((capture / "argv.json").read_text())
     assert "--json" in argv and "--output-schema" in argv
+    assert "sandbox_workspace_write.network_access=false" in argv
+    assert "network.enabled=false" in argv
     assert "danger-full-access" not in argv
     assert (capture / "prompt.txt").read_text().startswith("You are one execution worker")
     assert request.output_path.is_file()
@@ -484,6 +506,13 @@ def test_timeout_preserves_partial_artifacts_and_thread_id(tmp_path):
     assert outcome.native_session_id == "thread-partial"
     assert outcome.stdout_artifact.path.is_file()
     assert outcome.stderr_artifact.path.is_file()
+    journal = json.loads(
+        (outcome.stdout_artifact.path.parent / "process.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert journal["state"] == "timed_out"
+    assert journal["native_session_id"] == "thread-partial"
 
 
 def test_cancellation_terminates_process_group_and_preserves_artifacts(tmp_path):
@@ -498,6 +527,42 @@ def test_cancellation_terminates_process_group_and_preserves_artifacts(tmp_path)
     assert outcome.adapter_status is AdapterStatus.CANCELLED
     assert outcome.cancelled
     assert outcome.stdout_artifact.path.is_file()
+    journal = json.loads(
+        (outcome.stdout_artifact.path.parent / "process.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert journal["state"] == "cancelled"
+    assert journal["native_session_id"] == "thread-partial"
+
+
+def test_stop_all_cancellation_kills_codex_descendant_process_group(tmp_path):
+    adapter, request, environment, capture, _ = _adapter(
+        tmp_path, mode="cancel_tree", timeout=5
+    )
+    token = CancellationToken()
+
+    def cancel_after_child_starts():
+        deadline = time.monotonic() + 2
+        while not (capture / "child.pid").is_file() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        token.cancel()
+
+    thread = threading.Thread(target=cancel_after_child_starts, daemon=True)
+    thread.start()
+    outcome = adapter.invoke_raw_with_environment(request, token, environment)
+    thread.join(timeout=2)
+    child_pid = int((capture / "child.pid").read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 2
+    while Path(f"/proc/{child_pid}").exists() and time.monotonic() < deadline:
+        stat = Path(f"/proc/{child_pid}/stat").read_text(encoding="utf-8")
+        if stat[stat.rfind(")") + 2 :].split()[0] == "Z":
+            break
+        time.sleep(0.01)
+    assert outcome.adapter_status is AdapterStatus.CANCELLED
+    if Path(f"/proc/{child_pid}/stat").exists():
+        stat = Path(f"/proc/{child_pid}/stat").read_text(encoding="utf-8")
+        assert stat[stat.rfind(")") + 2 :].split()[0] == "Z"
 
 
 @pytest.mark.parametrize(
@@ -556,10 +621,96 @@ def test_environment_is_explicit_and_unrelated_secrets_are_not_inherited(monkeyp
         assert name not in child
     serialized = "\n".join(
         path.read_text(errors="replace")
-        for path in (outcome.stdout_artifact.path, outcome.stderr_artifact.path, request.output_path)
+        for path in (
+            outcome.stdout_artifact.path,
+            outcome.stderr_artifact.path,
+            request.output_path,
+            outcome.stdout_artifact.path.parent / "process.json",
+            capture / "argv.json",
+            capture / "env.json",
+            capture / "prompt.txt",
+        )
     )
-    assert "ambient-secret-value" not in serialized
-    assert "explicit-unrelated-secret" not in serialized
+    for secret in (
+        "ambient-secret-value",
+        "ambient-openai-value",
+        "selected-but-local-account-forbidden",
+        "anthropic-secret",
+        "deepseek-secret",
+        "aws-secret",
+        "explicit-unrelated-secret",
+    ):
+        assert secret not in serialized
+
+
+def test_local_account_preflight_fails_closed_when_credential_isolation_is_unproven(
+    tmp_path,
+):
+    binary = _fake_binary(tmp_path)
+    adapter = CodexCliAdapter(
+        selected_target=_target(),
+        engine_config=_engine(binary, local_account_credentials_isolated=False),
+        capabilities=_capabilities(binary),
+        process_runner=LocalProcessRunner(tmp_path / "logs"),
+    )
+    assert (
+        adapter.preflight().reason_code
+        == "codex_local_account_credential_isolation_unproven"
+    )
+
+
+def test_repository_codex_extensions_cannot_widen_command_policy(tmp_path):
+    adapter, request, environment, capture, _ = _adapter(tmp_path)
+    extension = tmp_path / ".codex" / "config.toml"
+    extension.parent.mkdir()
+    extension.write_text("sandbox_mode = 'danger-full-access'\n", encoding="utf-8")
+
+    outcome = adapter.invoke_raw_with_environment(
+        request, CancellationToken(), environment
+    )
+
+    assert outcome.adapter_status is AdapterStatus.MISCONFIGURED
+    assert outcome.safe_error_code == "codex_repository_extension_unreviewed"
+    assert not capture.exists()
+
+
+def test_process_journal_binds_snapshot_and_native_session_without_raw_command(tmp_path):
+    adapter, request, environment, _, _ = _adapter(tmp_path)
+    outcome = adapter.invoke_raw_with_environment(
+        request, CancellationToken(), environment
+    )
+    journal = json.loads(
+        (
+            tmp_path
+            / "process-logs"
+            / request.invocation_id
+            / "process.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert outcome.adapter_status is AdapterStatus.COMPLETED
+    assert journal["control_plane_invocation_id"] == request.invocation_id
+    assert journal["selected_snapshot_id"] == "cfgsnap-fake"
+    assert journal["native_session_id"] == "thread-123"
+    assert journal["state"] == "succeeded"
+    assert "command" not in journal
+    assert "environment" not in journal
+
+
+def test_malformed_jsonl_cannot_publish_worker_output(tmp_path):
+    adapter, request, environment, _, target = _adapter(
+        tmp_path, mode="malformed_jsonl"
+    )
+    registry = ProviderRegistry()
+    registry.register("openai_primary", adapter)
+
+    result = ProviderGateway(registry).invoke(
+        request, selected_target=target, child_environment=environment
+    )
+
+    assert result.outcome is NormalizedOutcome.INVALID_OUTPUT
+    assert result.failure_reason == "codex_jsonl_invalid"
+    assert result.worker_output is None
+    assert not request.output_path.exists()
 
 
 def test_api_write_execution_is_disabled_and_credential_is_withheld(tmp_path):
@@ -588,7 +739,7 @@ def test_api_write_execution_is_disabled_and_credential_is_withheld(tmp_path):
     assert "fake-selected-key" not in repr(outcome)
 
 
-def test_api_review_preflight_requires_explicit_credential_isolation(tmp_path):
+def test_api_review_preflight_remains_unavailable_without_process_containment(tmp_path):
     binary = _fake_binary(tmp_path)
     target = _target(billing_mode="api")
     base = CodexEngineConfig(
@@ -605,14 +756,48 @@ def test_api_review_preflight_requires_explicit_credential_isolation(tmp_path):
         capabilities=capabilities,
         process_runner=LocalProcessRunner(tmp_path / "unsafe-logs"),
     )
-    safe = CodexCliAdapter(
+    configured_but_unqualified = CodexCliAdapter(
         selected_target=target,
         engine_config=replace(base, api_credentials_isolated=True),
         capabilities=capabilities,
         process_runner=LocalProcessRunner(tmp_path / "safe-logs"),
     )
     assert unsafe.preflight().reason_code == "codex_api_credential_isolation_unproven"
-    assert safe.preflight().status == "ready"
+    assert (
+        configured_but_unqualified.preflight().reason_code
+        == "codex_api_credential_isolation_unproven"
+    )
+
+
+def test_api_review_credential_is_withheld_when_installed_boundary_is_unsafe(tmp_path):
+    binary = _fake_binary(tmp_path)
+    target = _target(billing_mode="api")
+    adapter = CodexCliAdapter(
+        selected_target=target,
+        engine_config=CodexEngineConfig(
+            binary_path=binary,
+            version_constraint=">=0.151.0",
+            auth_kind="environment",
+            credential_env_refs=("CODEX_API_KEY",),
+            api_credentials_isolated=True,
+            network_isolated=True,
+        ),
+        capabilities=_capabilities(binary, observed_auth_mode="environment"),
+        process_runner=LocalProcessRunner(tmp_path / "logs"),
+    )
+    request = _request(tmp_path, role="review")
+    outcome = adapter.invoke_raw_with_environment(
+        request,
+        CancellationToken(),
+        {
+            "CODEX_API_KEY": "fake-api-review-key",
+            "ORCHID_SELECTED_SNAPSHOT_ID": "cfgsnap-fake-api-review",
+        },
+    )
+    assert outcome.adapter_status is AdapterStatus.MISCONFIGURED
+    assert outcome.safe_error_code == "codex_api_execution_disabled"
+    assert "fake-api-review-key" not in repr(outcome)
+    assert not (tmp_path / "capture").exists()
 
 
 def test_unused_codex_route_performs_no_preflight_or_auth_check(tmp_path, monkeypatch):
