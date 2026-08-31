@@ -6,20 +6,18 @@ import json
 import subprocess
 import time
 from copy import deepcopy
-from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Mapping
 
 from contracts import (
     AdapterIdentity,
-    AuditMetadata,
     CancellationToken,
-    NormalizedOutcome,
-    ProviderExecutionResult,
     ProviderRequest,
     WorkerOutput,
 )
 from .base import PreflightResult
+from .outcome import AdapterArtifact, AdapterStatus, RawAdapterOutcome
 from execution.process import LocalProcessRunner, ProcessState
 
 
@@ -49,15 +47,17 @@ class DeterministicMockProvider:
     def preflight(self) -> PreflightResult:
         return PreflightResult("ready")
 
-    def invoke(self, request: ProviderRequest, cancellation: CancellationToken) -> ProviderExecutionResult:
+    def invoke_raw(
+        self, request: ProviderRequest, cancellation: CancellationToken
+    ) -> RawAdapterOutcome:
         return self._invoke(request, cancellation, child_environment=None)
 
-    def invoke_with_environment(
+    def invoke_raw_with_environment(
         self,
         request: ProviderRequest,
         cancellation: CancellationToken,
         child_environment: Mapping[str, str],
-    ) -> ProviderExecutionResult:
+    ) -> RawAdapterOutcome:
         """Configured provider entry point requiring a complete explicit environment."""
 
         return self._invoke(
@@ -70,42 +70,94 @@ class DeterministicMockProvider:
         cancellation: CancellationToken,
         *,
         child_environment: Mapping[str, str] | None,
-    ) -> ProviderExecutionResult:
-        audit = AuditMetadata.for_request(request, self._identity)
+    ) -> RawAdapterOutcome:
+        started_at = datetime.now(UTC).isoformat()
+
+        def raw(
+            status: AdapterStatus,
+            *,
+            safe_error_code: str | None = None,
+            exit_code: int | None = None,
+            stdout_path: Path | None = None,
+            stderr_path: Path | None = None,
+            structured_output_path: Path | None = None,
+        ) -> RawAdapterOutcome:
+            termination_signal = (
+                -exit_code if exit_code is not None and exit_code < 0 else None
+            )
+            return RawAdapterOutcome(
+                adapter_status=status,
+                started_at=started_at,
+                completed_at=datetime.now(UTC).isoformat(),
+                exit_code=exit_code,
+                termination_signal=termination_signal,
+                timed_out=status is AdapterStatus.TIMED_OUT,
+                cancelled=status is AdapterStatus.CANCELLED,
+                stdout_artifact=(
+                    AdapterArtifact(stdout_path) if stdout_path is not None else None
+                ),
+                stderr_artifact=(
+                    AdapterArtifact(stderr_path) if stderr_path is not None else None
+                ),
+                structured_output_artifact=(
+                    AdapterArtifact(structured_output_path)
+                    if structured_output_path is not None
+                    else None
+                ),
+                safe_error_code=safe_error_code,
+            )
+
         plan = (
             self._configured_plan
             if self._configured_plan is not None
             else request.worker.context_packet.get("mock_plan", {})
         )
         if not isinstance(plan, Mapping):
-            return ProviderExecutionResult(NormalizedOutcome.INVALID_OUTPUT, audit, failure_reason="mock_plan_not_object")
+            return raw(AdapterStatus.INVALID_OUTPUT, safe_error_code="mock_plan_not_object")
         delay = float(plan.get("delay_seconds", 0))
         while delay > 0:
             if cancellation.cancelled:
-                return ProviderExecutionResult(NormalizedOutcome.CANCELLED, audit, failure_reason="cancelled")
+                return raw(AdapterStatus.CANCELLED, safe_error_code="cancelled")
             interval = min(delay, 0.01)
             time.sleep(interval)
             delay -= interval
         if cancellation.cancelled:
-            return ProviderExecutionResult(NormalizedOutcome.CANCELLED, audit, failure_reason="cancelled")
+            return raw(AdapterStatus.CANCELLED, safe_error_code="cancelled")
         requested_outcome = plan.get("outcome", "SUCCESS")
         if requested_outcome != "SUCCESS":
+            status_by_fixture = {
+                "FAILED": AdapterStatus.PROCESS_FAILED,
+                "TIMEOUT": AdapterStatus.TIMED_OUT,
+                "CANCELLED": AdapterStatus.CANCELLED,
+                "RATE_LIMITED": AdapterStatus.RATE_LIMITED,
+                "SESSION_LIMIT": AdapterStatus.CAPACITY_EXHAUSTED,
+                "INVALID_OUTPUT": AdapterStatus.INVALID_OUTPUT,
+                "NEEDS_HUMAN": AdapterStatus.MISCONFIGURED,
+            }
             try:
-                outcome = NormalizedOutcome(requested_outcome)
+                status = status_by_fixture.get(str(requested_outcome))
+                if status is None:
+                    status = AdapterStatus(str(requested_outcome))
             except ValueError:
-                return ProviderExecutionResult(NormalizedOutcome.INVALID_OUTPUT, audit, failure_reason="unknown_mock_outcome")
-            return ProviderExecutionResult(outcome, audit, failure_reason=plan.get("failure_reason", "mocked_failure"))
+                return raw(
+                    AdapterStatus.INVALID_OUTPUT,
+                    safe_error_code="unknown_mock_outcome",
+                )
+            failure_reason = plan.get("failure_reason", "mocked_failure")
+            if not isinstance(failure_reason, str) or not failure_reason.replace("_", "").isalnum():
+                failure_reason = "mocked_failure"
+            return raw(status, safe_error_code=failure_reason.lower())
         writes = plan.get("writes", {})
         if not isinstance(writes, Mapping):
-            return ProviderExecutionResult(NormalizedOutcome.INVALID_OUTPUT, audit, failure_reason="mock_writes_not_object")
+            return raw(AdapterStatus.INVALID_OUTPUT, safe_error_code="mock_writes_not_object")
         if writes and "filesystem.write" not in request.worker.permitted_tools:
-            return ProviderExecutionResult(NormalizedOutcome.NEEDS_HUMAN, audit, failure_reason="write_tool_not_permitted")
+            return raw(AdapterStatus.MISCONFIGURED, safe_error_code="write_tool_not_permitted")
         changed: list[str] = []
         root = request.worker.worktree_path.resolve()
         for relative, content in sorted(writes.items()):
             target = (root / str(relative)).resolve()
             if root not in target.parents and target != root:
-                return ProviderExecutionResult(NormalizedOutcome.INVALID_OUTPUT, audit, failure_reason="mock_write_escapes_worktree")
+                return raw(AdapterStatus.INVALID_OUTPUT, safe_error_code="mock_write_escapes_worktree")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(str(content), encoding="utf-8")
             changed.append(target.relative_to(root).as_posix())
@@ -115,9 +167,9 @@ class DeterministicMockProvider:
         stderr_path = None
         commands = plan.get("commands", [])
         if not isinstance(commands, (list, tuple)):
-            return ProviderExecutionResult(NormalizedOutcome.INVALID_OUTPUT, audit, failure_reason="mock_commands_not_list")
+            return raw(AdapterStatus.INVALID_OUTPUT, safe_error_code="mock_commands_not_list")
         if commands and self._process_runner is None:
-            return ProviderExecutionResult(NormalizedOutcome.FAILED, audit, failure_reason="mock_process_runner_missing")
+            return raw(AdapterStatus.MISCONFIGURED, safe_error_code="mock_process_runner_missing")
         for index, raw_command in enumerate(commands, start=1):
             if isinstance(raw_command, (list, tuple)):
                 command = raw_command
@@ -130,9 +182,9 @@ class DeterministicMockProvider:
                 allow_failure = raw_command.get("allow_failure") is True
                 test_id = raw_command.get("test_id")
             else:
-                return ProviderExecutionResult(NormalizedOutcome.INVALID_OUTPUT, audit, failure_reason="mock_command_not_argv")
+                return raw(AdapterStatus.INVALID_OUTPUT, safe_error_code="mock_command_not_argv")
             if not isinstance(command, (list, tuple)) or not command or not all(isinstance(arg, str) and arg for arg in command):
-                return ProviderExecutionResult(NormalizedOutcome.INVALID_OUTPUT, audit, failure_reason="mock_command_not_argv")
+                return raw(AdapterStatus.INVALID_OUTPUT, safe_error_code="mock_command_not_argv")
             expanded = tuple(
                 argument.replace("${execution_id}", request.worker.execution_id)
                 .replace("${task_id}", request.worker.task_id)
@@ -166,28 +218,25 @@ class DeterministicMockProvider:
                 command_result["claimed_exit_code"] = result.exit_code
             command_results.append(command_result)
             if result.state is ProcessState.TIMED_OUT:
-                return ProviderExecutionResult(
-                    NormalizedOutcome.TIMEOUT,
-                    audit,
-                    failure_reason=f"mock_command_{index}_timeout",
+                return raw(
+                    AdapterStatus.TIMED_OUT,
+                    safe_error_code="mock_command_timeout",
                     exit_code=result.exit_code,
                     stdout_path=result.stdout_path,
                     stderr_path=result.stderr_path,
                 )
             if result.state is ProcessState.CANCELLED:
-                return ProviderExecutionResult(
-                    NormalizedOutcome.CANCELLED,
-                    audit,
-                    failure_reason="cancelled",
+                return raw(
+                    AdapterStatus.CANCELLED,
+                    safe_error_code="cancelled",
                     exit_code=result.exit_code,
                     stdout_path=result.stdout_path,
                     stderr_path=result.stderr_path,
                 )
             if result.state is not ProcessState.SUCCEEDED and not allow_failure:
-                return ProviderExecutionResult(
-                    NormalizedOutcome.FAILED,
-                    audit,
-                    failure_reason=f"mock_command_{index}_failed",
+                return raw(
+                    AdapterStatus.PROCESS_FAILED,
+                    safe_error_code="mock_command_failed",
                     exit_code=result.exit_code,
                     stdout_path=result.stdout_path,
                     stderr_path=result.stderr_path,
@@ -245,13 +294,12 @@ class DeterministicMockProvider:
         )
         request.output_path.parent.mkdir(parents=True, exist_ok=True)
         request.output_path.write_text(json.dumps(output.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        return ProviderExecutionResult(
-            NormalizedOutcome.SUCCESS,
-            audit,
-            worker_output=output,
+        return raw(
+            AdapterStatus.COMPLETED,
             exit_code=0,
             stdout_path=stdout_path,
             stderr_path=stderr_path,
+            structured_output_path=request.output_path,
         )
 
     @staticmethod

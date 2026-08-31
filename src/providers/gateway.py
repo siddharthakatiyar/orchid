@@ -1,12 +1,14 @@
-"""Single in-process provider-neutral invocation boundary."""
+"""Single in-process provider-neutral invocation and classification boundary."""
 
 from __future__ import annotations
 
+import json
+import re
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Mapping
+from typing import Any, Mapping
 
 from contracts import (
     AdapterIdentity,
@@ -15,29 +17,59 @@ from contracts import (
     NormalizedOutcome,
     ProviderExecutionResult,
     ProviderRequest,
-    ProviderUsage,
     validate_worker_output,
+)
+
+from .outcome import (
+    AdapterStatus,
+    OutcomeClassificationContext,
+    RawAdapterOutcome,
+    classify_adapter_outcome,
 )
 from .registry import ProviderRegistry
 
 
+_SAFE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,95}$")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 def _finished(audit: AuditMetadata) -> AuditMetadata:
-    return replace(audit, finished_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
+    return replace(audit, finished_at=_now())
+
+
+def _selected_matches_identity(selected: Any, identity: AdapterIdentity) -> bool:
+    return (
+        getattr(selected, "provider_alias", None) == identity.provider
+        and getattr(selected, "independence_group", None) == identity.provider_org
+        and getattr(selected, "native_model_id", None)
+        in identity.model_by_class.values()
+    )
+
+
+def _safe_preflight_reason(reason: str | None) -> str:
+    return (
+        reason
+        if reason is not None and _SAFE_CODE.fullmatch(reason)
+        else "provider_preflight_failed"
+    )
 
 
 class ProviderGateway:
-    """Routes requests without exposing provider-specific behavior to callers.
+    """Invoke raw adapter behavior and return the frozen normalized result.
 
-    Cancellation is cooperative: on deadline expiry the gateway signals the adapter's token and
-    returns TIMEOUT. Adapters must stop promptly and must not mutate after observing cancellation.
-    This is intentionally a P0 contract, not process-group supervision.
+    Configured selected identity is authoritative. Cancellation remains cooperative at this
+    boundary; process-backed adapters additionally own process-group termination through the
+    generic process runner.
     """
 
     def __init__(self, registry: ProviderRegistry) -> None:
         self._registry = registry
 
     def identity(self, provider_name: str) -> AdapterIdentity | None:
-        """Return configured control-plane identity without invoking a provider."""
+        """Return the registered identity without invoking or preflighting a provider."""
 
         adapter = self._registry.get(provider_name)
         return adapter.identity() if adapter is not None else None
@@ -47,41 +79,144 @@ class ProviderGateway:
         request: ProviderRequest,
         cancellation: CancellationToken | None = None,
         *,
+        selected_target: Any | None = None,
         child_environment: Mapping[str, str] | None = None,
     ) -> ProviderExecutionResult:
         adapter = self._registry.get(request.provider_name)
         if adapter is None:
-            audit = AuditMetadata(request.invocation_id, request.worker.execution_id, request.provider_name,
-                                  "unconfigured", "unconfigured", request.model_class, "none")
-            return ProviderExecutionResult(NormalizedOutcome.NEEDS_HUMAN, _finished(audit),
-                                           failure_reason="provider_not_registered")
-        identity = adapter.identity()
-        audit = AuditMetadata.for_request(request, identity)
+            audit = AuditMetadata(
+                request.invocation_id,
+                request.worker.execution_id,
+                request.provider_name,
+                "unconfigured",
+                "unconfigured",
+                request.model_class,
+                "none",
+            )
+            return ProviderExecutionResult(
+                NormalizedOutcome.NEEDS_HUMAN,
+                _finished(audit),
+                failure_reason="provider_not_registered",
+            )
+        try:
+            identity = adapter.identity()
+        except Exception:
+            identity = None
+        if not isinstance(identity, AdapterIdentity):
+            audit = AuditMetadata(
+                request.invocation_id,
+                request.worker.execution_id,
+                request.provider_name,
+                "unconfigured",
+                "unconfigured",
+                request.model_class,
+                "none",
+            )
+            return ProviderExecutionResult(
+                NormalizedOutcome.NEEDS_HUMAN,
+                _finished(audit),
+                failure_reason="invalid_adapter_identity",
+            )
+        configured_target = selected_target or identity
+        if selected_target is not None and (
+            request.provider_name != getattr(selected_target, "provider_alias", None)
+            or not _selected_matches_identity(selected_target, identity)
+        ):
+            context = OutcomeClassificationContext(request, identity.adapter_version)
+            raw = RawAdapterOutcome(
+                AdapterStatus.MISCONFIGURED,
+                _now(),
+                _now(),
+                safe_error_code="configured_identity_mismatch",
+            )
+            return classify_adapter_outcome(raw, configured_target, context)
+        if request.provider_name != identity.provider:
+            audit = AuditMetadata.for_request(request, identity)
+            return ProviderExecutionResult(
+                NormalizedOutcome.NEEDS_HUMAN,
+                _finished(audit),
+                failure_reason="configured_identity_mismatch",
+            )
         if request.model_class not in identity.qualified_model_classes:
-            return ProviderExecutionResult(NormalizedOutcome.NEEDS_HUMAN, _finished(audit),
-                                           failure_reason="model_class_not_qualified")
+            audit = AuditMetadata.for_request(request, identity)
+            return ProviderExecutionResult(
+                NormalizedOutcome.NEEDS_HUMAN,
+                _finished(audit),
+                failure_reason="model_class_not_qualified",
+            )
         if request.model_class not in identity.model_by_class:
-            return ProviderExecutionResult(NormalizedOutcome.NEEDS_HUMAN, _finished(audit),
-                                           failure_reason="model_class_not_configured")
-        preflight = adapter.preflight()
+            audit = AuditMetadata.for_request(request, identity)
+            return ProviderExecutionResult(
+                NormalizedOutcome.NEEDS_HUMAN,
+                _finished(audit),
+                failure_reason="model_class_not_configured",
+            )
+
+        context = OutcomeClassificationContext(request, identity.adapter_version)
+        try:
+            preflight = adapter.preflight()
+        except Exception:
+            raw = RawAdapterOutcome(
+                AdapterStatus.MISCONFIGURED,
+                _now(),
+                _now(),
+                safe_error_code="provider_preflight_error",
+            )
+            return classify_adapter_outcome(raw, configured_target, context)
         if preflight.status != "ready":
-            return ProviderExecutionResult(NormalizedOutcome.NEEDS_HUMAN, _finished(audit),
-                                           failure_reason=preflight.reason_code or preflight.status)
+            raw_status = (
+                AdapterStatus.CAPACITY_EXHAUSTED
+                if preflight.status == "capacity_exhausted"
+                else AdapterStatus.MISCONFIGURED
+            )
+            raw = RawAdapterOutcome(
+                raw_status,
+                _now(),
+                _now(),
+                safe_error_code=_safe_preflight_reason(
+                    preflight.reason_code or preflight.status
+                ),
+            )
+            return classify_adapter_outcome(raw, configured_target, context)
+
         token = cancellation or CancellationToken()
         if token.cancelled:
-            return ProviderExecutionResult(NormalizedOutcome.CANCELLED, _finished(audit), failure_reason="cancelled")
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="orchid-provider")
+            raw = RawAdapterOutcome(
+                AdapterStatus.CANCELLED,
+                _now(),
+                _now(),
+                cancelled=True,
+                safe_error_code="cancelled",
+            )
+            return classify_adapter_outcome(raw, configured_target, context)
+
+        executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="orchid-provider"
+        )
+        invocation_started_at = _now()
         if child_environment is None:
-            future = executor.submit(adapter.invoke, request, token)
+            invoke_raw = getattr(adapter, "invoke_raw", None)
+            if invoke_raw is None:
+                executor.shutdown(wait=False, cancel_futures=True)
+                raw = RawAdapterOutcome(
+                    AdapterStatus.MISCONFIGURED,
+                    invocation_started_at,
+                    _now(),
+                    safe_error_code="raw_invocation_unsupported",
+                )
+                return classify_adapter_outcome(raw, configured_target, context)
+            future = executor.submit(invoke_raw, request, token)
         else:
-            explicit_invoke = getattr(adapter, "invoke_with_environment", None)
+            explicit_invoke = getattr(adapter, "invoke_raw_with_environment", None)
             if explicit_invoke is None:
                 executor.shutdown(wait=False, cancel_futures=True)
-                return ProviderExecutionResult(
-                    NormalizedOutcome.NEEDS_HUMAN,
-                    _finished(audit),
-                    failure_reason="explicit_environment_unsupported",
+                raw = RawAdapterOutcome(
+                    AdapterStatus.MISCONFIGURED,
+                    _now(),
+                    _now(),
+                    safe_error_code="explicit_environment_unsupported",
                 )
+                return classify_adapter_outcome(raw, configured_target, context)
             future = executor.submit(
                 explicit_invoke, request, token, dict(child_environment)
             )
@@ -90,62 +225,115 @@ class ProviderGateway:
         except FutureTimeout:
             token.cancel()
             executor.shutdown(wait=False, cancel_futures=True)
-            return ProviderExecutionResult(NormalizedOutcome.TIMEOUT, _finished(audit), failure_reason="timeout")
-        except Exception as exc:  # Providers cannot leak native errors into task contracts.
+            raw = RawAdapterOutcome(
+                AdapterStatus.TIMED_OUT,
+                invocation_started_at,
+                _now(),
+                timed_out=True,
+                safe_error_code="timeout",
+            )
+        except Exception:
             executor.shutdown(wait=True, cancel_futures=True)
-            return ProviderExecutionResult(NormalizedOutcome.FAILED, _finished(audit), failure_reason=f"adapter_error:{type(exc).__name__}")
-        executor.shutdown(wait=True, cancel_futures=True)
-        if not isinstance(raw, ProviderExecutionResult) or not isinstance(raw.outcome, NormalizedOutcome):
-            return ProviderExecutionResult(
-                NormalizedOutcome.INVALID_OUTPUT,
-                _finished(audit),
-                failure_reason="invalid_provider_result",
+            raw = RawAdapterOutcome(
+                AdapterStatus.UNCERTAIN,
+                _now(),
+                _now(),
+                safe_error_code="adapter_invocation_error",
             )
-        if not isinstance(raw.usage, ProviderUsage):
-            return ProviderExecutionResult(
-                NormalizedOutcome.INVALID_OUTPUT,
-                _finished(audit),
-                failure_reason="invalid_provider_usage",
+        else:
+            executor.shutdown(wait=True, cancel_futures=True)
+        if not isinstance(raw, RawAdapterOutcome):
+            raw = RawAdapterOutcome(
+                AdapterStatus.INVALID_OUTPUT,
+                _now(),
+                _now(),
+                safe_error_code="invalid_adapter_result",
             )
-        for output_path in (raw.stdout_path, raw.stderr_path):
-            if output_path is not None and not Path(output_path).is_file():
-                return ProviderExecutionResult(
-                    NormalizedOutcome.INVALID_OUTPUT,
-                    _finished(audit),
-                    failure_reason="invalid_provider_artifact_path",
-                )
-        # Provider/model identity is control-plane configuration. Never accept
-        # adapter-returned audit identity as authority: doing so lets a review
-        # adapter forge organizational independence.
-        raw = replace(raw, audit=_finished(audit))
-        if raw.outcome is not NormalizedOutcome.SUCCESS:
-            return replace(raw, worker_output=None)
-        if raw.exit_code is not None and raw.exit_code != 0:
-            return ProviderExecutionResult(
-                NormalizedOutcome.INVALID_OUTPUT,
-                raw.audit,
-                failure_reason="success_with_nonzero_exit",
+
+        artifacts = (
+            raw.stdout_artifact,
+            raw.stderr_artifact,
+            raw.structured_output_artifact,
+            raw.diagnostic_artifact,
+        )
+        if any(
+            artifact is not None and not artifact.path.is_file()
+            for artifact in artifacts
+        ):
+            raw = RawAdapterOutcome(
+                AdapterStatus.INVALID_OUTPUT,
+                raw.started_at,
+                raw.completed_at,
                 exit_code=raw.exit_code,
-                stdout_path=raw.stdout_path,
-                stderr_path=raw.stderr_path,
-                usage=raw.usage,
+                safe_error_code="invalid_provider_artifact_path",
+            )
+        result = classify_adapter_outcome(raw, configured_target, context)
+
+        configured_provider = (
+            configured_target.provider
+            if isinstance(configured_target, AdapterIdentity)
+            else configured_target.provider_alias
+        )
+        configured_org = (
+            configured_target.provider_org
+            if isinstance(configured_target, AdapterIdentity)
+            else configured_target.independence_group
+        )
+        configured_model = (
+            configured_target.model_by_class.get(request.model_class)
+            if isinstance(configured_target, AdapterIdentity)
+            else configured_target.native_model_id
+        )
+        if (
+            result.audit.provider != configured_provider
+            or result.audit.provider_org != configured_org
+            or result.audit.model != configured_model
+        ):
+            configured_audit = replace(
+                result.audit,
+                provider=configured_provider,
+                provider_org=configured_org,
+                model=configured_model or request.model_class,
+            )
+            return ProviderExecutionResult(
+                NormalizedOutcome.NEEDS_HUMAN,
+                configured_audit,
+                failure_reason="configured_identity_mismatch",
+                exit_code=result.exit_code,
+                stdout_path=result.stdout_path,
+                stderr_path=result.stderr_path,
+                usage=result.usage,
+            )
+        if result.outcome is not NormalizedOutcome.SUCCESS:
+            return replace(result, worker_output=None)
+
+        if (
+            raw.structured_output_artifact is not None
+            and raw.structured_output_artifact.path.resolve()
+            != Path(request.output_path).resolve()
+        ):
+            return replace(
+                result,
+                outcome=NormalizedOutcome.INVALID_OUTPUT,
+                failure_reason="structured_output_path_mismatch",
             )
         try:
-            output = raw.worker_output
-            if output is None:
-                import json
-                output = validate_worker_output(json.loads(Path(request.output_path).read_text(encoding="utf-8")), request)
-            else:
-                output = validate_worker_output(output.to_dict(), request)
-        except Exception as exc:
-            return ProviderExecutionResult(NormalizedOutcome.INVALID_OUTPUT, _finished(audit),
-                                           failure_reason=f"invalid_worker_output:{type(exc).__name__}", exit_code=raw.exit_code,
-                                           stdout_path=raw.stdout_path, stderr_path=raw.stderr_path, usage=raw.usage)
+            output = validate_worker_output(
+                json.loads(Path(request.output_path).read_text(encoding="utf-8")),
+                request,
+            )
+        except Exception:
+            return replace(
+                result,
+                outcome=NormalizedOutcome.INVALID_OUTPUT,
+                worker_output=None,
+                failure_reason="invalid_worker_output",
+            )
         if output.status != "completed":
             return replace(
-                raw,
+                result,
                 outcome=NormalizedOutcome.FAILED,
                 worker_output=output,
                 failure_reason=f"worker_{output.status}",
             )
-        return replace(raw, worker_output=output)
+        return replace(result, worker_output=output)

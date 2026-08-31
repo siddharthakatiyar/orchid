@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
-from contracts import AdapterIdentity, CancellationToken, ProviderExecutionResult, ProviderRequest
+from contracts import AdapterIdentity, CancellationToken, ProviderRequest
+from .outcome import RawAdapterOutcome
 
 
 @dataclass(frozen=True)
@@ -14,7 +15,13 @@ class PreflightResult:
     reason_code: str | None = None
 
     def __post_init__(self) -> None:
-        if self.status not in {"ready", "unavailable", "misconfigured"}:
+        if self.status not in {
+            "ready",
+            "disabled",
+            "unavailable",
+            "misconfigured",
+            "capacity_exhausted",
+        }:
             raise ValueError("invalid preflight status")
 
 
@@ -23,4 +30,6 @@ class ProviderAdapter(Protocol):
 
     def identity(self) -> AdapterIdentity: ...
     def preflight(self) -> PreflightResult: ...
-    def invoke(self, request: ProviderRequest, cancellation: CancellationToken) -> ProviderExecutionResult: ...
+    def invoke_raw(
+        self, request: ProviderRequest, cancellation: CancellationToken
+    ) -> RawAdapterOutcome: ...

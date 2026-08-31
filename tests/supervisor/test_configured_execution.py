@@ -23,12 +23,9 @@ from config import (
 from config.schema import ExhaustedBehavior, LogicalRole, RetryableFailureKind
 from contracts import (
     AdapterIdentity,
-    AuditMetadata,
-    NormalizedOutcome,
-    ProviderExecutionResult,
 )
 from execution.process import LocalProcessRunner
-from providers import DeterministicMockProvider
+from providers import AdapterStatus, DeterministicMockProvider, RawAdapterOutcome
 from state import StateStore
 from supervisor.demo import create_demo_fixture
 
@@ -122,10 +119,10 @@ def test_snapshot_is_verified_and_persisted_before_gateway_invocation(tmp_path):
         def preflight(self):
             return self.delegate.preflight()
 
-        def invoke(self, request, cancellation):
+        def invoke_raw(self, request, cancellation):
             raise AssertionError("configured invocation must use the explicit environment entry point")
 
-        def invoke_with_environment(self, request, cancellation, environment):
+        def invoke_raw_with_environment(self, request, cancellation, environment):
             store = StateStore(fixture.database)
             snapshots = [
                 item
@@ -150,7 +147,7 @@ def test_snapshot_is_verified_and_persisted_before_gateway_invocation(tmp_path):
             assert set(environment) == {"ORCHID_EXECUTION_ID", "ORCHID_INVOCATION_ROLE"}
             assert request.provider_name not in str(request.worker)
             observations.append(request.provider_name)
-            return self.delegate.invoke_with_environment(
+            return self.delegate.invoke_raw_with_environment(
                 request, cancellation, environment
             )
 
@@ -181,9 +178,9 @@ def test_snapshot_persistence_failure_prevents_provider_invocation(tmp_path, mon
         def preflight(self):
             return self.delegate.preflight()
 
-        def invoke_with_environment(self, request, cancellation, environment):
+        def invoke_raw_with_environment(self, request, cancellation, environment):
             calls.append(request.invocation_id)
-            return self.delegate.invoke_with_environment(request, cancellation, environment)
+            return self.delegate.invoke_raw_with_environment(request, cancellation, environment)
 
     supervisor = fixture.configured_supervisor(adapter_factory=CountingAdapter)
     service = supervisor.configured_execution
@@ -225,16 +222,11 @@ def test_adapter_returned_identity_cannot_replace_selected_execution_facts(tmp_p
         def preflight(self):
             return self.delegate.preflight()
 
-        def invoke_with_environment(self, request, cancellation, environment):
-            raw = self.delegate.invoke_with_environment(request, cancellation, environment)
+        def invoke_raw_with_environment(self, request, cancellation, environment):
+            raw = self.delegate.invoke_raw_with_environment(request, cancellation, environment)
             return replace(
                 raw,
-                audit=replace(
-                    raw.audit,
-                    provider="forged-provider",
-                    provider_org="forged-org",
-                    model="forged-model",
-                ),
+                native_session_id="forged-provider:forged-org:forged-model",
             )
 
     outcome = fixture.configured_supervisor(
@@ -370,7 +362,7 @@ def test_uncertain_invocation_recovery_uses_original_snapshot_across_profile_cha
 
             return PreflightResult("ready")
 
-        def invoke_with_environment(self, request, cancellation, environment):
+        def invoke_raw_with_environment(self, request, cancellation, environment):
             raise SimulatedProcessDeath()
 
     with pytest.raises(SimulatedProcessDeath):
@@ -387,7 +379,7 @@ def test_uncertain_invocation_recovery_uses_original_snapshot_across_profile_cha
     calls = []
 
     class CountingAdapter(CrashingAdapter):
-        def invoke_with_environment(self, request, cancellation, environment):
+        def invoke_raw_with_environment(self, request, cancellation, environment):
             calls.append(request.provider_name)
             raise AssertionError("uncertain invocation must not be dispatched")
 
@@ -491,13 +483,15 @@ def test_uncertain_retry_wins_over_older_known_result_and_is_not_redispatched(tm
 
             return PreflightResult("ready")
 
-        def invoke_with_environment(self, request, cancellation, environment):
+        def invoke_raw_with_environment(self, request, cancellation, environment):
             calls.append(request.invocation_id)
             if len(calls) == 1:
-                return ProviderExecutionResult(
-                    NormalizedOutcome.TIMEOUT,
-                    AuditMetadata.for_request(request, self._identity),
-                    failure_reason="timeout",
+                return RawAdapterOutcome(
+                    AdapterStatus.TIMED_OUT,
+                    "2026-08-31T00:00:00Z",
+                    "2026-08-31T00:00:01Z",
+                    timed_out=True,
+                    safe_error_code="timeout",
                 )
             raise SimulatedProcessDeath()
 
@@ -537,7 +531,7 @@ def test_uncertain_retry_wins_over_older_known_result_and_is_not_redispatched(tm
     restarted_calls = []
 
     class MustNotInvokeAdapter(TerminalThenUncertainAdapter):
-        def invoke_with_environment(self, request, cancellation, environment):
+        def invoke_raw_with_environment(self, request, cancellation, environment):
             restarted_calls.append(request.invocation_id)
             raise AssertionError("uncertain retry must win over an older known result")
 

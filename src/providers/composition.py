@@ -25,7 +25,6 @@ from config.schema import (
 from contracts import (
     AdapterIdentity,
     CancellationToken,
-    NormalizedOutcome,
     ProviderExecutionResult,
     ProviderRequest,
     WorkerInput,
@@ -390,28 +389,11 @@ def invoke_selected_target(
         output_path=output_path,
     )
     result = composition.gateway.invoke(
-        request, cancellation, child_environment=child_environment
+        request,
+        cancellation,
+        selected_target=selected_target,
+        child_environment=child_environment,
     )
-    if (
-        result.audit.provider != selected_target.provider_alias
-        or result.audit.provider_org != selected_target.independence_group
-        or result.audit.model != selected_target.native_model_id
-    ):
-        configured_audit = replace(
-            result.audit,
-            provider=selected_target.provider_alias,
-            provider_org=selected_target.independence_group,
-            model=selected_target.native_model_id,
-        )
-        return ProviderExecutionResult(
-            NormalizedOutcome.NEEDS_HUMAN,
-            configured_audit,
-            failure_reason="configured_identity_mismatch",
-            exit_code=result.exit_code,
-            stdout_path=result.stdout_path,
-            stderr_path=result.stderr_path,
-            usage=result.usage,
-        )
     return result
 
 

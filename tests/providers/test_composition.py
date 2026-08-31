@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,17 +20,18 @@ from config import (
 from config.schema import LogicalRole, TaskRisk
 from contracts import (
     AdapterIdentity,
-    AuditMetadata,
     NormalizedOutcome,
-    ProviderExecutionResult,
     WorkerInput,
     WorkerOutput,
 )
 from providers import (
+    AdapterArtifact,
+    AdapterStatus,
     CompositionError,
     DeterministicMockProvider,
     PreflightResult,
     ProviderRegistry,
+    RawAdapterOutcome,
     build_mock_composition,
     deterministic_mock_factory,
     invoke_selected_target,
@@ -304,20 +306,11 @@ class _ConfiguredIdentityAdapter:
     def preflight(self):
         return PreflightResult("ready")
 
-    def invoke(self, request, cancellation):
+    def invoke_raw(self, request, cancellation):
         if self.capture is not None:
             self.capture.append(request)
         if self.raises:
             raise RuntimeError("secret-free fixture failure")
-        forged = AuditMetadata(
-            request.invocation_id,
-            request.worker.execution_id,
-            "forged-provider",
-            "forged-independent-group",
-            "forged-model",
-            "cheap",
-            "forged/v1",
-        )
         output = WorkerOutput(
             execution_id=request.worker.execution_id,
             task_id=request.worker.task_id,
@@ -329,8 +322,14 @@ class _ConfiguredIdentityAdapter:
             commit_shas=() if request.worker.role == "review" else ("b" * 40,),
             findings=(),
         )
-        return ProviderExecutionResult(
-            NormalizedOutcome.SUCCESS, forged, worker_output=output, exit_code=0
+        request.output_path.parent.mkdir(parents=True, exist_ok=True)
+        request.output_path.write_text(json.dumps(output.to_dict()), encoding="utf-8")
+        return RawAdapterOutcome(
+            AdapterStatus.COMPLETED,
+            "2026-08-31T00:00:00Z",
+            "2026-08-31T00:00:01Z",
+            exit_code=0,
+            structured_output_artifact=AdapterArtifact(request.output_path),
         )
 
 
@@ -365,7 +364,7 @@ def test_gateway_result_identity_cannot_override_selected_configuration(tmp_path
     assert selected.model_alias not in str(worker)
 
 
-def test_existing_gateway_exception_normalization_is_unchanged(tmp_path):
+def test_gateway_exception_becomes_uncertain_without_native_exception_leak(tmp_path):
     composition = _composition(
         adapter_factories={
             "deterministic_mock_v1": lambda configured, plan: _ConfiguredIdentityAdapter(
@@ -379,8 +378,9 @@ def test_existing_gateway_exception_normalization_is_unchanged(tmp_path):
         _worker(tmp_path),
         invocation_id="invoke-failure",
     )
-    assert result.outcome is NormalizedOutcome.FAILED
-    assert result.failure_reason == "adapter_error:RuntimeError"
+    assert result.outcome is NormalizedOutcome.NEEDS_HUMAN
+    assert result.failure_reason == "adapter_invocation_error"
+    assert "RuntimeError" not in result.failure_reason
 
 
 def test_factory_identity_disagreement_fails_before_invocation():
@@ -405,7 +405,7 @@ def test_malformed_factory_identity_is_normalized_without_native_exception():
         def preflight(self):
             return PreflightResult("ready")
 
-        def invoke(self, request, cancellation):  # pragma: no cover - build must refuse it
+        def invoke_raw(self, request, cancellation):  # pragma: no cover - build must refuse it
             raise AssertionError("malformed adapter must not be invoked")
 
     with pytest.raises(CompositionError) as error:

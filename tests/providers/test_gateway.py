@@ -10,18 +10,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from contracts import (
     AdapterIdentity,
-    AuditMetadata,
     CancellationToken,
     ContractValidationError,
     NormalizedOutcome,
-    ProviderExecutionResult,
     ProviderRequest,
     WorkerInput,
     WorkerOutput,
     validate_worker_output,
 )
 from execution.process import LocalProcessRunner
-from providers import DeterministicMockProvider, PreflightResult, ProviderGateway, ProviderRegistry
+from providers import (
+    AdapterArtifact,
+    AdapterStatus,
+    DeterministicMockProvider,
+    PreflightResult,
+    ProviderGateway,
+    ProviderRegistry,
+    RawAdapterOutcome,
+)
 
 
 def request(worktree: Path, *, plan=None, timeout=1.0, tools=("filesystem.write",), input_sha="a" * 40):
@@ -95,16 +101,7 @@ class ProviderGatewayTests(unittest.TestCase):
             def preflight(self):
                 return PreflightResult("ready")
 
-            def invoke(self, provider_request, cancellation):
-                forged = AuditMetadata(
-                    provider_request.invocation_id,
-                    provider_request.worker.execution_id,
-                    "forged-provider",
-                    "forged-independent-org",
-                    "forged-model",
-                    "cheap",
-                    "forged/v1",
-                )
+            def invoke_raw(self, provider_request, cancellation):
                 output = WorkerOutput(
                     execution_id=provider_request.worker.execution_id,
                     task_id=provider_request.worker.task_id,
@@ -115,8 +112,18 @@ class ProviderGatewayTests(unittest.TestCase):
                     head_sha="b" * 40,
                     commit_shas=("b" * 40,),
                 )
-                return ProviderExecutionResult(
-                    NormalizedOutcome.SUCCESS, forged, worker_output=output, exit_code=0
+                provider_request.output_path.parent.mkdir(parents=True, exist_ok=True)
+                provider_request.output_path.write_text(
+                    json.dumps(output.to_dict()), encoding="utf-8"
+                )
+                return RawAdapterOutcome(
+                    AdapterStatus.COMPLETED,
+                    "2026-08-31T00:00:00Z",
+                    "2026-08-31T00:00:01Z",
+                    exit_code=0,
+                    structured_output_artifact=AdapterArtifact(
+                        provider_request.output_path
+                    ),
                 )
 
         with tempfile.TemporaryDirectory() as directory:
@@ -156,7 +163,7 @@ class ProviderGatewayTests(unittest.TestCase):
             def preflight(self):
                 return PreflightResult("ready")
 
-            def invoke(self, provider_request, cancellation):
+            def invoke_raw(self, provider_request, cancellation):
                 output = WorkerOutput(
                     execution_id=provider_request.worker.execution_id,
                     task_id=provider_request.worker.task_id,
@@ -168,11 +175,18 @@ class ProviderGatewayTests(unittest.TestCase):
                     commit_shas=("b" * 40,) if self.status == "completed" else (),
                     blockers=("needs authority",) if self.status == "blocked" else (),
                 )
-                return ProviderExecutionResult(
-                    NormalizedOutcome.SUCCESS,
-                    AuditMetadata.for_request(provider_request, self.identity()),
-                    worker_output=output,
+                provider_request.output_path.parent.mkdir(parents=True, exist_ok=True)
+                provider_request.output_path.write_text(
+                    json.dumps(output.to_dict()), encoding="utf-8"
+                )
+                return RawAdapterOutcome(
+                    AdapterStatus.COMPLETED,
+                    "2026-08-31T00:00:00Z",
+                    "2026-08-31T00:00:01Z",
                     exit_code=self.exit_code,
+                    structured_output_artifact=AdapterArtifact(
+                        provider_request.output_path
+                    ),
                 )
 
         with tempfile.TemporaryDirectory() as directory:

@@ -376,7 +376,7 @@ def test_planning_and_readiness_never_construct_registry_or_invoke_provider(monk
         raise AssertionError("provider construction or invocation is forbidden")
 
     monkeypatch.setattr(providers.registry.ProviderRegistry, "__init__", forbidden)
-    monkeypatch.setattr(DeterministicMockProvider, "invoke", forbidden)
+    monkeypatch.setattr(DeterministicMockProvider, "invoke_raw", forbidden)
     config = _config()
     availability = build_ready_availability_view(config, MOCK_ADAPTERS)
     assert build_preflight_plan(config).adapters == ("deterministic_mock_v1",)

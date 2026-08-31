@@ -99,11 +99,11 @@ def _run_profile(root: Path, profile: str):
         def preflight(self):
             return self.delegate.preflight()
 
-        def invoke_with_environment(self, request, cancellation, environment):
+        def invoke_raw_with_environment(self, request, cancellation, environment):
             calls.append((request.worker.role, request.provider_name))
             requests.append(repr(request))
             environments.append(dict(environment))
-            result = self.delegate.invoke_with_environment(
+            result = self.delegate.invoke_raw_with_environment(
                 request, cancellation, environment
             )
             results.append(repr(result))
@@ -361,9 +361,9 @@ def test_both_profiles_reject_same_group_review_without_invocation_or_integratio
             def preflight(self):
                 return self.delegate.preflight()
 
-            def invoke_with_environment(self, request, cancellation, environment):
+            def invoke_raw_with_environment(self, request, cancellation, environment):
                 calls.append((request.worker.role, request.provider_name))
-                return self.delegate.invoke_with_environment(
+                return self.delegate.invoke_raw_with_environment(
                     request, cancellation, environment
                 )
 

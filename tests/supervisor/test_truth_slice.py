@@ -278,13 +278,13 @@ class TruthSliceAcceptanceTests(unittest.TestCase):
             def preflight(self):
                 return PreflightResult("ready")
 
-            def invoke(self, request, cancellation):
+            def invoke_raw(self, request, cancellation):
                 raise SimulatedProcessDeath()
 
         class CountingAdapter(CrashingAdapter):
             calls = 0
 
-            def invoke(self, request, cancellation):
+            def invoke_raw(self, request, cancellation):
                 self.calls += 1
                 raise AssertionError("an uncertain invocation must not be dispatched again")
 
