@@ -7,7 +7,12 @@ Runtime profile rendering and host qualification are added in later checkpoints.
 
 from __future__ import annotations
 
+import json
+import os
+import shutil
 from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
@@ -29,6 +34,356 @@ PERMISSION_CAPABILITY_FIELDS = (
     "supports_execution_scoped_permission_config",
     "supports_local_account_with_execution_scoped_permissions",
 )
+
+ORCHID_WORKSPACE_PROFILE = "orchid_workspace_only_v1"
+ORCHID_READ_ONLY_PROFILE = "orchid_read_only_v1"
+MODEL_SHELL_PATH = "/usr/bin:/bin"
+MODEL_SHELL_LOCALE = "C.UTF-8"
+
+
+class CodexPermissionError(ValueError):
+    """A permission profile or repository boundary cannot be built safely."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = message
+        super().__init__(f"{code}: {message}")
+
+
+@dataclass(frozen=True)
+class CodexInvocationScratch:
+    root: Path
+    home: Path
+    tmp: Path
+    cache: Path
+    config: Path
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        scratch_base: Path,
+        invocation_id: str,
+        worktree_path: Path,
+    ) -> "CodexInvocationScratch":
+        base = Path(scratch_base)
+        worktree = Path(worktree_path).resolve(strict=True)
+        if not base.is_absolute():
+            raise CodexPermissionError(
+                "codex_scratch_base_invalid", "scratch base must be absolute"
+            )
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        base = base.resolve(strict=True)
+        stat = base.stat()
+        if stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
+            raise CodexPermissionError(
+                "codex_scratch_base_unsafe",
+                "scratch base must be control-plane-owned and private",
+            )
+        if base == worktree or worktree in base.parents:
+            raise CodexPermissionError(
+                "codex_scratch_inside_worktree",
+                "execution scratch must remain outside the assigned worktree",
+            )
+        if not invocation_id or any(value in invocation_id for value in ("/", "\\")):
+            raise CodexPermissionError(
+                "codex_scratch_invocation_invalid", "scratch invocation name is unsafe"
+            )
+        root = base / invocation_id
+        try:
+            root.mkdir(mode=0o700)
+            children = {
+                name: root / name for name in ("home", "tmp", "cache", "config")
+            }
+            for path in children.values():
+                path.mkdir(mode=0o700)
+        except OSError as error:
+            raise CodexPermissionError(
+                "codex_scratch_create_failed", "fresh invocation scratch is unavailable"
+            ) from error
+        return cls(root=root, **children)
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.root)
+
+
+@dataclass(frozen=True)
+class CodexPermissionProfile:
+    name: str
+    lifecycle_role: str
+    worktree_path: Path
+    scratch: CodexInvocationScratch
+    filesystem: Mapping[str, Any]
+    network: Mapping[str, Any]
+    shell_environment: Mapping[str, str]
+    extends: str | None
+    config_overrides: tuple[str, ...]
+    canonical_config: str
+    canonical_sha256: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "worktree_path", Path(self.worktree_path))
+        object.__setattr__(self, "filesystem", MappingProxyType(dict(self.filesystem)))
+        object.__setattr__(self, "network", MappingProxyType(dict(self.network)))
+        object.__setattr__(
+            self, "shell_environment", MappingProxyType(dict(self.shell_environment))
+        )
+        object.__setattr__(self, "config_overrides", tuple(self.config_overrides))
+
+
+def _toml_string(value: str) -> str:
+    if "\x00" in value:
+        raise CodexPermissionError(
+            "codex_permission_value_invalid", "permission config cannot contain NUL"
+        )
+    return json.dumps(value, ensure_ascii=True)
+
+
+def _toml_value(value: Any) -> str:
+    if isinstance(value, str):
+        return _toml_string(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, Mapping):
+        return "{" + ",".join(
+            f"{_toml_string(str(key))}={_toml_value(value[key])}"
+            for key in sorted(value)
+        ) + "}"
+    raise CodexPermissionError(
+        "codex_permission_value_invalid", "permission config has an unsupported value"
+    )
+
+
+def _path_rule(path: Path) -> str:
+    resolved = Path(path).resolve(strict=True)
+    if not resolved.is_absolute():
+        raise CodexPermissionError(
+            "codex_permission_path_invalid", "permission paths must be absolute"
+        )
+    return str(resolved)
+
+
+def build_permission_profile(
+    *,
+    lifecycle_role: str,
+    worktree_path: Path,
+    scratch: CodexInvocationScratch,
+    trusted_runtime_paths: Sequence[Path],
+    git_read_paths: Sequence[Path] = (),
+) -> CodexPermissionProfile:
+    """Render the exact deterministic installed-Codex permission config for one run."""
+
+    if lifecycle_role not in {"implement", "revise", "review"}:
+        raise CodexPermissionError(
+            "codex_permission_role_invalid", "unsupported lifecycle role"
+        )
+    worktree = Path(worktree_path).resolve(strict=True)
+    writable = lifecycle_role in {"implement", "revise"}
+    name = ORCHID_WORKSPACE_PROFILE if writable else ORCHID_READ_ONLY_PROFILE
+    extends = ":workspace" if writable else None
+    workspace_rules: dict[str, str] = {
+        ".": "write" if writable else "read",
+        ".codex/**": "deny",
+        ".env": "deny",
+        ".env.*": "deny",
+        "**/.codex": "deny",
+        "**/.codex/**": "deny",
+        "**/.env": "deny",
+        "**/.env.*": "deny",
+    }
+    if writable:
+        workspace_rules[".git"] = "read"
+        workspace_rules["**/.git"] = "read"
+    filesystem: dict[str, Any] = {
+        ":root": "deny",
+        ":minimal": "read",
+        ":tmpdir": "deny",
+        ":slash_tmp": "deny",
+        ":workspace_roots": workspace_rules,
+        _path_rule(scratch.root): "write",
+    }
+    runtime_paths = tuple(trusted_runtime_paths)
+    if not runtime_paths:
+        raise CodexPermissionError(
+            "codex_runtime_paths_missing", "an exact Codex runtime path is required"
+        )
+    for path in (*runtime_paths, *tuple(git_read_paths)):
+        filesystem[_path_rule(path)] = "read"
+    network = {
+        "dangerously_allow_all_unix_sockets": False,
+        "enabled": False,
+        "unix_sockets": {},
+    }
+    shell_environment = {
+        "HOME": str(scratch.home),
+        "LANG": MODEL_SHELL_LOCALE,
+        "LC_ALL": MODEL_SHELL_LOCALE,
+        "PATH": MODEL_SHELL_PATH,
+        "TMPDIR": str(scratch.tmp),
+        "XDG_CACHE_HOME": str(scratch.cache),
+        "XDG_CONFIG_HOME": str(scratch.config),
+    }
+    profile_table: dict[str, Any] = {
+        "filesystem": filesystem,
+        "network": network,
+    }
+    if extends is not None:
+        profile_table["extends"] = extends
+    overrides = (
+        f"default_permissions={_toml_string(name)}",
+        f"permissions.{name}={_toml_value(profile_table)}",
+        'shell_environment_policy.inherit="none"',
+        f"shell_environment_policy.set={_toml_value(shell_environment)}",
+    )
+    canonical = "\n".join(overrides) + "\n"
+    return CodexPermissionProfile(
+        name=name,
+        lifecycle_role=lifecycle_role,
+        worktree_path=worktree,
+        scratch=scratch,
+        filesystem=filesystem,
+        network=network,
+        shell_environment=shell_environment,
+        extends=extends,
+        config_overrides=overrides,
+        canonical_config=canonical,
+        canonical_sha256=sha256(canonical.encode("utf-8")).hexdigest(),
+    )
+
+
+def _inside(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _validate_relative_policy_path(value: str, *, field: str) -> None:
+    path = Path(value)
+    if path.is_absolute() or ".." in path.parts:
+        raise CodexPermissionError(
+            "codex_repository_path_escape",
+            f"{field} contains a path outside the assigned worktree",
+        )
+
+
+def _context_paths(value: Any, *, key: str | None = None):
+    if isinstance(value, Mapping):
+        for child_key, child in value.items():
+            yield from _context_paths(child, key=str(child_key))
+    elif isinstance(value, (tuple, list)):
+        for child in value:
+            yield from _context_paths(child, key=key)
+    elif isinstance(value, str) and key is not None:
+        normalized = key.lower().replace("-", "_")
+        if normalized in {"path", "paths", "file", "files"} or normalized.endswith(
+            ("_path", "_paths", "_file", "_files")
+        ):
+            yield value
+
+
+def _git_read_paths(worktree: Path, repository: Path) -> tuple[Path, ...]:
+    dot_git = worktree / ".git"
+    if not dot_git.exists():
+        return ()
+    if dot_git.is_symlink():
+        raise CodexPermissionError(
+            "codex_git_control_path_unsafe", ".git cannot be a symlink"
+        )
+    if dot_git.is_dir():
+        return (dot_git.resolve(strict=True),)
+    try:
+        text = dot_git.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise CodexPermissionError(
+            "codex_git_control_path_unsafe", "Git control file cannot be validated"
+        ) from error
+    if len(text) > 4096 or not text.startswith("gitdir: "):
+        raise CodexPermissionError(
+            "codex_git_control_path_unsafe", "Git control file is malformed"
+        )
+    raw = text.splitlines()[0][len("gitdir: ") :]
+    git_dir = Path(raw)
+    if not git_dir.is_absolute():
+        git_dir = dot_git.parent / git_dir
+    git_dir = git_dir.resolve(strict=True)
+    allowed_git_root = (repository / ".git").resolve(strict=True)
+    if not _inside(git_dir, allowed_git_root):
+        raise CodexPermissionError(
+            "codex_git_control_path_escape",
+            "Git control path is outside repository metadata",
+        )
+    paths = [git_dir]
+    common_file = git_dir / "commondir"
+    if common_file.is_file():
+        raw_common = common_file.read_text(encoding="utf-8").strip()
+        common = Path(raw_common)
+        if not common.is_absolute():
+            common = git_dir / common
+        common = common.resolve(strict=True)
+        if not _inside(common, allowed_git_root):
+            raise CodexPermissionError(
+                "codex_git_control_path_escape",
+                "Git common metadata is outside repository metadata",
+            )
+        paths.append(common)
+    return tuple(paths)
+
+
+def validate_repository_boundary(request: Any) -> tuple[Path, ...]:
+    """Reject repository-controlled paths that could escape the assigned worktree."""
+
+    worktree = Path(request.worker.worktree_path).resolve(strict=True)
+    repository = Path(request.worker.repository_path).resolve(strict=True)
+    if not worktree.is_dir() or not repository.is_dir():
+        raise CodexPermissionError(
+            "codex_worktree_invalid", "repository and worktree must be directories"
+        )
+    for field in ("owned_files", "prohibited_files"):
+        values = request.worker.task.get(field, ())
+        if isinstance(values, str) or not isinstance(values, (tuple, list)):
+            raise CodexPermissionError(
+                "codex_repository_path_invalid", f"{field} must be a path sequence"
+            )
+        for value in values:
+            if not isinstance(value, str):
+                raise CodexPermissionError(
+                    "codex_repository_path_invalid", f"{field} contains a non-text path"
+                )
+            _validate_relative_policy_path(value, field=field)
+    for root, directories, files in os.walk(worktree, followlinks=False):
+        for name in (*directories, *files):
+            candidate = Path(root) / name
+            if not candidate.is_symlink():
+                continue
+            try:
+                target = candidate.resolve(strict=False)
+            except RuntimeError as error:
+                raise CodexPermissionError(
+                    "codex_repository_symlink_escape", "repository symlink is cyclic"
+                ) from error
+            if not _inside(target, worktree):
+                raise CodexPermissionError(
+                    "codex_repository_symlink_escape",
+                    "repository symlink resolves outside the assigned worktree",
+                )
+    for value in _context_paths(request.worker.context_packet):
+        path = Path(value)
+        if ".." in path.parts:
+            raise CodexPermissionError(
+                "codex_context_path_escape", "context packet contains parent traversal"
+            )
+        resolved = (path if path.is_absolute() else worktree / path).resolve(
+            strict=False
+        )
+        if not _inside(resolved, worktree):
+            raise CodexPermissionError(
+                "codex_context_path_escape",
+                "context packet path resolves outside the assigned worktree",
+            )
+    output = Path(request.output_path).resolve(strict=False)
+    if output == worktree or not _inside(output, worktree):
+        raise CodexPermissionError(
+            "codex_output_path_escape", "provider output escapes the assigned worktree"
+        )
+    return _git_read_paths(worktree, repository)
 
 
 @dataclass(frozen=True)
@@ -230,9 +585,18 @@ def validate_permission_mechanism(
 
 
 __all__ = [
+    "CodexInvocationScratch",
+    "CodexPermissionError",
     "CodexPermissionCapabilityObservations",
+    "CodexPermissionProfile",
+    "MODEL_SHELL_LOCALE",
+    "MODEL_SHELL_PATH",
+    "ORCHID_READ_ONLY_PROFILE",
+    "ORCHID_WORKSPACE_PROFILE",
     "PERMISSION_CAPABILITY_FIELDS",
+    "build_permission_profile",
     "detect_permission_capabilities",
     "required_permission_capabilities_present",
+    "validate_repository_boundary",
     "validate_permission_mechanism",
 ]

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from dataclasses import fields, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,10 +23,12 @@ from providers import (
     CodexCliCapabilities,
     CodexEngineConfig,
     CodexJsonlParser,
+    CodexInvocationScratch,
     ProviderGateway,
     ProviderRegistry,
     build_codex_command,
     build_codex_prompt,
+    build_permission_profile,
     codex_final_output_schema,
     validate_codex_final_output,
 )
@@ -166,6 +169,21 @@ def _capabilities(binary: Path, **changes) -> CodexCliCapabilities:
         supports_network_isolation=True,
         supports_local_account_credential_isolation=True,
         supports_api_credential_isolation=False,
+        supports_permission_profiles=True,
+        supports_default_permissions=True,
+        supports_permission_profile_extends=True,
+        supports_root_deny=True,
+        supports_minimal_read=True,
+        supports_workspace_root_rules=True,
+        supports_tmpdir_deny=True,
+        supports_slash_tmp_deny=True,
+        supports_filesystem_permission_rules=True,
+        supports_network_disable=True,
+        supports_permission_selection=True,
+        supports_shell_environment_none=True,
+        supports_shell_environment_set=True,
+        supports_execution_scoped_permission_config=True,
+        supports_local_account_with_execution_scoped_permissions=True,
     )
     return replace(base, **changes)
 
@@ -177,6 +195,11 @@ def _engine(binary: Path, **changes) -> CodexEngineConfig:
         auth_kind="local_account",
         local_account_credentials_isolated=True,
         network_isolated=True,
+        scratch_base_path=(
+            binary.parent.parent / f"{binary.parent.name}-codex-scratch"
+        ),
+        parent_home_path=binary.parent,
+        trusted_runtime_paths=(binary,),
     )
     return replace(base, **changes)
 
@@ -302,6 +325,50 @@ def test_review_command_is_read_only_and_resume_is_explicit(tmp_path):
         "thread-123",
     )
     assert "--color" not in command
+
+
+def test_permission_profile_command_uses_no_legacy_sandbox_and_keeps_output_contract(
+    tmp_path,
+):
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    binary = _fake_binary(worktree)
+    engine = _engine(binary)
+    assert engine.scratch_base_path is not None
+    scratch = CodexInvocationScratch.create(
+        scratch_base=engine.scratch_base_path,
+        invocation_id="profile-command",
+        worktree_path=worktree,
+    )
+    profile = build_permission_profile(
+        lifecycle_role="implement",
+        worktree_path=worktree,
+        scratch=scratch,
+        trusted_runtime_paths=engine.trusted_runtime_paths,
+    )
+    command = build_codex_command(
+        selected_target=_target(),
+        lifecycle_role="implement",
+        worktree_path=worktree,
+        prompt_path=worktree / "prompt",
+        context_manifest_path=worktree / "manifest",
+        output_schema_path=worktree / "schema",
+        final_output_path=worktree / "final",
+        sandbox_policy=None,
+        engine_config=engine,
+        capabilities=_capabilities(binary),
+        permission_profile=profile,
+    )
+
+    assert "--sandbox" not in command
+    assert not any(value.startswith("sandbox_mode=") for value in command)
+    assert not any(value.startswith("sandbox_workspace_write.") for value in command)
+    assert "--ignore-user-config" in command
+    assert "--profile" not in command
+    assert command[command.index("--model") + 1] == "gpt-5.6-terra"
+    assert command[command.index("--output-schema") + 1] == str(worktree / "schema")
+    assert profile.config_overrides[0] in command
+    assert profile.config_overrides[1] in command
 
 
 @pytest.mark.parametrize(
@@ -449,11 +516,37 @@ def test_valid_fake_cli_success_through_gateway_and_no_shell(monkeypatch, tmp_pa
     assert observations and observations[0][1].get("shell", False) is False
     argv = json.loads((capture / "argv.json").read_text())
     assert "--json" in argv and "--output-schema" in argv
-    assert "sandbox_workspace_write.network_access=false" in argv
-    assert "network.enabled=false" in argv
+    assert "--sandbox" not in argv
+    assert any(value.startswith("default_permissions=") for value in argv)
+    assert any(value.startswith("permissions.orchid_workspace_only_v1=") for value in argv)
+    assert "sandbox_workspace_write.network_access=false" not in argv
     assert "danger-full-access" not in argv
     assert (capture / "prompt.txt").read_text().startswith("You are one execution worker")
     assert request.output_path.is_file()
+    assert adapter.engine_config.scratch_base_path is not None
+    assert not (
+        adapter.engine_config.scratch_base_path / request.invocation_id
+    ).exists()
+
+
+def test_review_invocation_selects_native_read_only_profile(tmp_path):
+    adapter, request, environment, capture, _ = _adapter(tmp_path, role="review")
+    outcome = adapter.invoke_raw_with_environment(
+        request, CancellationToken(), environment
+    )
+    argv = json.loads((capture / "argv.json").read_text())
+
+    assert outcome.adapter_status is AdapterStatus.COMPLETED
+    assert "--sandbox" not in argv
+    assert 'default_permissions="orchid_read_only_v1"' in argv
+    profile_override = next(
+        value
+        for value in argv
+        if value.startswith("permissions.orchid_read_only_v1=")
+    )
+    assert '":workspace_roots"={".":"read"}' not in profile_override
+    assert '"."="read"' in profile_override
+    assert str(adapter.engine_config.scratch_base_path) in profile_override
 
 
 @pytest.mark.parametrize(
@@ -475,6 +568,25 @@ def test_fake_cli_failure_modes(tmp_path, mode, expected_status, safe_code):
     assert outcome.adapter_status is expected_status
     assert outcome.safe_error_code == safe_code
     assert "unsafe native text" not in repr(outcome)
+
+
+def test_failed_execution_retains_only_private_bounded_scratch(tmp_path):
+    adapter, request, environment, _, _ = _adapter(tmp_path, mode="nonzero")
+    outcome = adapter.invoke_raw_with_environment(
+        request, CancellationToken(), environment
+    )
+    assert adapter.engine_config.scratch_base_path is not None
+    scratch = adapter.engine_config.scratch_base_path / request.invocation_id
+
+    assert outcome.adapter_status is AdapterStatus.PROCESS_FAILED
+    assert scratch.is_dir()
+    assert scratch.stat().st_mode & 0o077 == 0
+    assert {path.name for path in scratch.iterdir()} == {
+        "home",
+        "tmp",
+        "cache",
+        "config",
+    }
 
 
 @pytest.mark.parametrize(
@@ -605,6 +717,10 @@ def test_environment_is_explicit_and_unrelated_secrets_are_not_inherited(monkeyp
             "FAKE_DEEPSEEK_KEY": "deepseek-secret",
             "FAKE_AWS_KEY": "aws-secret",
             "UNRELATED_SECRET": "explicit-unrelated-secret",
+            "SSH_AUTH_SOCK": "/tmp/fake-ssh-agent",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/fake-dbus",
+            "GPG_AGENT_INFO": "/tmp/fake-gpg-agent",
+            "CODEX_HOME": "/tmp/fake-codex-home",
         }
     )
     outcome = adapter.invoke_raw_with_environment(request, CancellationToken(), environment)
@@ -617,8 +733,24 @@ def test_environment_is_explicit_and_unrelated_secrets_are_not_inherited(monkeyp
         "FAKE_DEEPSEEK_KEY",
         "FAKE_AWS_KEY",
         "UNRELATED_SECRET",
+        "SSH_AUTH_SOCK",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "GPG_AGENT_INFO",
+        "CODEX_HOME",
     ):
         assert name not in child
+    assert child["HOME"] == str(adapter.engine_config.parent_home_path)
+    argv = json.loads((capture / "argv.json").read_text())
+    shell_override = next(
+        value
+        for value in argv
+        if value.startswith("shell_environment_policy.set=")
+    )
+    shell_set = tomllib.loads(shell_override)["shell_environment_policy"]["set"]
+    assert shell_set["HOME"] != str(adapter.engine_config.parent_home_path)
+    assert shell_set["HOME"].endswith("/home")
+    assert "SSH_AUTH_SOCK" not in shell_override
+    assert "CODEX_HOME" not in shell_override
     serialized = "\n".join(
         path.read_text(errors="replace")
         for path in (
@@ -639,6 +771,10 @@ def test_environment_is_explicit_and_unrelated_secrets_are_not_inherited(monkeyp
         "deepseek-secret",
         "aws-secret",
         "explicit-unrelated-secret",
+        "/tmp/fake-ssh-agent",
+        "unix:path=/tmp/fake-dbus",
+        "/tmp/fake-gpg-agent",
+        "/tmp/fake-codex-home",
     ):
         assert secret not in serialized
 
@@ -672,6 +808,22 @@ def test_repository_codex_extensions_cannot_widen_command_policy(tmp_path):
     assert outcome.adapter_status is AdapterStatus.MISCONFIGURED
     assert outcome.safe_error_code == "codex_repository_extension_unreviewed"
     assert not capture.exists()
+
+
+def test_fake_execution_does_not_create_global_config_or_copy_auth(tmp_path):
+    adapter, request, environment, _, _ = _adapter(tmp_path)
+    parent_home = adapter.engine_config.parent_home_path
+    assert parent_home is not None
+    assert not (parent_home / ".codex").exists()
+
+    outcome = adapter.invoke_raw_with_environment(
+        request, CancellationToken(), environment
+    )
+
+    assert outcome.adapter_status is AdapterStatus.COMPLETED
+    assert not (parent_home / ".codex").exists()
+    assert not list(tmp_path.rglob("auth.json"))
+    assert not list(tmp_path.rglob("*.config.toml"))
 
 
 def test_process_journal_binds_snapshot_and_native_session_without_raw_command(tmp_path):
@@ -748,6 +900,8 @@ def test_api_review_preflight_remains_unavailable_without_process_containment(tm
         auth_kind="environment",
         credential_env_refs=("CODEX_API_KEY",),
         network_isolated=True,
+        scratch_base_path=tmp_path.parent / f"{tmp_path.name}-api-scratch",
+        trusted_runtime_paths=(binary,),
     )
     capabilities = _capabilities(binary, observed_auth_mode="environment")
     unsafe = CodexCliAdapter(

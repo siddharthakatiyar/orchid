@@ -29,6 +29,15 @@ from .codex_cli import (
     codex_final_output_schema,
     validate_codex_final_output,
 )
+from .codex_permissions import (
+    CodexInvocationScratch,
+    CodexPermissionError,
+    CodexPermissionProfile,
+    ORCHID_READ_ONLY_PROFILE,
+    ORCHID_WORKSPACE_PROFILE,
+    build_permission_profile,
+    validate_repository_boundary,
+)
 from .gateway import ProviderGateway
 from .mock import DeterministicMockProvider
 from .outcome import (
@@ -56,7 +65,10 @@ __all__ = [
     "CodexCliCapabilities",
     "CodexEngineConfig",
     "CodexEventRecord",
+    "CodexInvocationScratch",
     "CodexJsonlParser",
+    "CodexPermissionError",
+    "CodexPermissionProfile",
     "CompositionError",
     "ConfiguredMockAdapterIdentity",
     "ConfiguredMockComposition",
@@ -70,14 +82,18 @@ __all__ = [
     "ProviderRegistry",
     "ParsedCodexEvents",
     "OutcomeClassificationContext",
+    "ORCHID_READ_ONLY_PROFILE",
+    "ORCHID_WORKSPACE_PROFILE",
     "RawAdapterOutcome",
     "build_mock_composition",
     "build_codex_command",
     "build_codex_prompt",
+    "build_permission_profile",
     "classify_adapter_outcome",
     "codex_final_output_schema",
     "deterministic_mock_factory",
     "invoke_selected_target",
     "provider_request_for_selected_target",
     "validate_codex_final_output",
+    "validate_repository_boundary",
 ]

@@ -33,6 +33,17 @@ from execution.process import (
 )
 
 from .base import PreflightResult
+from .codex_permissions import (
+    CodexInvocationScratch,
+    CodexPermissionError,
+    CodexPermissionProfile,
+    ORCHID_READ_ONLY_PROFILE,
+    ORCHID_WORKSPACE_PROFILE,
+    PERMISSION_CAPABILITY_FIELDS,
+    build_permission_profile,
+    validate_permission_mechanism,
+    validate_repository_boundary,
+)
 from .outcome import AdapterArtifact, AdapterStatus, RawAdapterOutcome
 
 
@@ -40,22 +51,31 @@ CODEX_CLI_ADAPTER_ALIAS = "codex_cli_v1"
 CODEX_CLI_ADAPTER_VERSION = "codex_cli_v1/1"
 CONTROL_PLANE_DISABLED_CODEX_FEATURES = (
     "apps",
+    "auth_elicitation",
     "browser_use",
     "browser_use_external",
     "browser_use_full_cdp_access",
+    "computer_use",
     "enable_mcp_apps",
     "hooks",
     "image_generation",
+    "in_app_browser",
+    "in_app_chat",
+    "in_app_local_automation",
     "multi_agent",
     "network_proxy",
     "plugin_sharing",
     "plugins",
     "recommended_plugins",
     "remote_plugin",
+    "request_permissions_tool",
     "skill_mcp_dependency_install",
     "skill_search",
     "standalone_web_search",
     "tool_call_mcp_elicitation",
+    "tool_suggest",
+    "web_search_cached",
+    "web_search_request",
     "workspace_dependencies",
 )
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -192,11 +212,41 @@ class CodexEngineConfig:
     max_event_line_bytes: int = 256 * 1024
     max_total_output_bytes: int = 4 * 1024 * 1024
     max_final_output_bytes: int = 1024 * 1024
+    scratch_base_path: Path | None = None
+    parent_home_path: Path | None = None
+    parent_codex_home_path: Path | None = None
+    trusted_runtime_paths: tuple[Path, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "binary_path", Path(self.binary_path))
         object.__setattr__(
             self, "credential_env_refs", tuple(self.credential_env_refs)
+        )
+        object.__setattr__(
+            self,
+            "scratch_base_path",
+            Path(self.scratch_base_path).resolve()
+            if self.scratch_base_path is not None
+            else None,
+        )
+        object.__setattr__(
+            self,
+            "parent_home_path",
+            Path(self.parent_home_path).resolve()
+            if self.parent_home_path is not None
+            else None,
+        )
+        object.__setattr__(
+            self,
+            "parent_codex_home_path",
+            Path(self.parent_codex_home_path).resolve()
+            if self.parent_codex_home_path is not None
+            else None,
+        )
+        object.__setattr__(
+            self,
+            "trusted_runtime_paths",
+            tuple(Path(path).resolve() for path in self.trusted_runtime_paths),
         )
         if self.auth_kind not in {"local_account", "environment"}:
             raise ValueError("Codex auth_kind must be local_account or environment")
@@ -547,9 +597,10 @@ def build_codex_command(
     context_manifest_path: Path,
     output_schema_path: Path,
     final_output_path: Path,
-    sandbox_policy: str,
+    sandbox_policy: str | None,
     engine_config: CodexEngineConfig,
     capabilities: CodexCliCapabilities,
+    permission_profile: CodexPermissionProfile | None = None,
     resume_session_id: str | None = None,
 ) -> tuple[str, ...]:
     """Pure argv builder for a new or explicitly authorized resumed Codex invocation."""
@@ -558,13 +609,8 @@ def build_codex_command(
     paths = (worktree_path, prompt_path, output_schema_path, final_output_path)
     if any(not Path(path).is_absolute() for path in paths):
         raise ValueError("Codex command paths must be absolute")
-    required_sandbox = "read-only" if lifecycle_role == "review" else "workspace-write"
     if lifecycle_role not in {"implement", "revise", "review"}:
         raise ValueError("unsupported Codex lifecycle role")
-    if sandbox_policy != required_sandbox:
-        raise ValueError("Codex sandbox does not match lifecycle role")
-    if sandbox_policy == "danger-full-access":
-        raise ValueError("danger-full-access is forbidden")
     if not all(
         (
             capabilities.supports_exec,
@@ -572,22 +618,58 @@ def build_codex_command(
             capabilities.supports_output_schema,
             capabilities.supports_output_last_message,
             capabilities.supports_model_flag,
-            capabilities.supports_sandbox,
             capabilities.supports_config_override,
             capabilities.supports_ignore_user_config,
             capabilities.supports_ignore_rules,
             capabilities.supports_approval_policy,
             capabilities.supports_feature_overrides,
             capabilities.supports_skip_host_skill_discovery,
-            capabilities.supports_network_isolation,
             engine_config.network_isolated,
         )
     ):
         raise ValueError("installed Codex CLI lacks a required safe execution capability")
-    if sandbox_policy == "read-only" and not capabilities.supports_read_only:
-        raise ValueError("installed Codex CLI lacks read-only sandbox")
-    if sandbox_policy == "workspace-write" and not capabilities.supports_workspace_write:
-        raise ValueError("installed Codex CLI lacks workspace-write sandbox")
+    profile_mode = permission_profile is not None
+    if profile_mode:
+        assert permission_profile is not None
+        expected_profile = (
+            ORCHID_READ_ONLY_PROFILE
+            if lifecycle_role == "review"
+            else ORCHID_WORKSPACE_PROFILE
+        )
+        if (
+            permission_profile.name != expected_profile
+            or permission_profile.lifecycle_role != lifecycle_role
+            or permission_profile.worktree_path != Path(worktree_path).resolve()
+        ):
+            raise ValueError("Codex permission profile does not match invocation authority")
+        if not all(
+            getattr(capabilities, field, False)
+            for field in PERMISSION_CAPABILITY_FIELDS
+        ):
+            raise ValueError("installed Codex CLI lacks native permission-profile support")
+        validate_permission_mechanism(
+            permission_profile=permission_profile.name,
+            sandbox_policy=sandbox_policy,
+            config_overrides=permission_profile.config_overrides,
+        )
+    else:
+        required_sandbox = (
+            "read-only" if lifecycle_role == "review" else "workspace-write"
+        )
+        if sandbox_policy != required_sandbox:
+            raise ValueError("Codex sandbox does not match lifecycle role")
+        if sandbox_policy == "danger-full-access":
+            raise ValueError("danger-full-access is forbidden")
+        if not capabilities.supports_sandbox or not capabilities.supports_network_isolation:
+            raise ValueError("installed Codex CLI lacks legacy sandbox support")
+        if sandbox_policy == "read-only" and not capabilities.supports_read_only:
+            raise ValueError("installed Codex CLI lacks read-only sandbox")
+        if sandbox_policy == "workspace-write" and not capabilities.supports_workspace_write:
+            raise ValueError("installed Codex CLI lacks workspace-write sandbox")
+        validate_permission_mechanism(
+            permission_profile=None,
+            sandbox_policy=sandbox_policy,
+        )
     if resume_session_id is not None and (
         not capabilities.supports_resume
         or _SAFE_COMPONENT.fullmatch(resume_session_id) is None
@@ -596,27 +678,35 @@ def build_codex_command(
     native_model_id = getattr(selected_target, "native_model_id", None)
     if not isinstance(native_model_id, str) or not native_model_id:
         raise ValueError("selected Codex target has no native model ID")
-    argv = [
-        str(engine_config.binary_path),
-        "--sandbox",
-        sandbox_policy,
-        "--ask-for-approval",
-        "never",
-        "--cd",
-        str(worktree_path),
-        "exec",
-    ]
+    argv = [str(engine_config.binary_path)]
+    if not profile_mode:
+        assert sandbox_policy is not None
+        argv.extend(("--sandbox", sandbox_policy))
+    argv.extend(
+        (
+            "--ask-for-approval",
+            "never",
+            "--cd",
+            str(worktree_path),
+            "exec",
+        )
+    )
     if resume_session_id is not None:
         argv.extend(("resume", resume_session_id))
-    trailing: list[str] = [
-        "--ignore-user-config",
-        "--ignore-rules",
-        "--strict-config",
-        "--config",
-        "sandbox_workspace_write.network_access=false",
-        "--config",
-        "network.enabled=false",
-    ]
+    trailing: list[str] = ["--ignore-user-config", "--ignore-rules", "--strict-config"]
+    if profile_mode:
+        assert permission_profile is not None
+        for override in permission_profile.config_overrides:
+            trailing.extend(("--config", override))
+    else:
+        trailing.extend(
+            (
+                "--config",
+                "sandbox_workspace_write.network_access=false",
+                "--config",
+                "network.enabled=false",
+            )
+        )
     for feature in CONTROL_PLANE_DISABLED_CODEX_FEATURES:
         trailing.extend(("--disable", feature))
     trailing.extend(("--enable", "skip_host_skill_discovery"))
@@ -728,17 +818,30 @@ class CodexCliAdapter:
             capability.supports_output_schema,
             capability.supports_output_last_message,
             capability.supports_model_flag,
-            capability.supports_sandbox,
-            capability.supports_read_only,
-            capability.supports_workspace_write,
             capability.supports_config_override,
             capability.supports_ignore_user_config,
             capability.supports_ignore_rules,
             capability.supports_approval_policy,
             capability.supports_feature_overrides,
             capability.supports_skip_host_skill_discovery,
-            capability.supports_network_isolation,
+            capability.supports_permission_profiles,
+            capability.supports_default_permissions,
+            capability.supports_permission_profile_extends,
+            capability.supports_root_deny,
+            capability.supports_minimal_read,
+            capability.supports_workspace_root_rules,
+            capability.supports_tmpdir_deny,
+            capability.supports_slash_tmp_deny,
+            capability.supports_filesystem_permission_rules,
+            capability.supports_network_disable,
+            capability.supports_permission_selection,
+            capability.supports_shell_environment_none,
+            capability.supports_shell_environment_set,
+            capability.supports_execution_scoped_permission_config,
+            capability.supports_local_account_with_execution_scoped_permissions,
             config.network_isolated,
+            config.scratch_base_path is not None,
+            bool(config.trusted_runtime_paths),
         )
         if not all(required):
             return PreflightResult("unavailable", "codex_required_capability_missing")
@@ -753,6 +856,8 @@ class CodexCliAdapter:
         if config.auth_kind != expected_auth:
             return PreflightResult("misconfigured", "codex_billing_auth_mismatch")
         if config.auth_kind == "local_account":
+            if config.parent_home_path is None or not config.parent_home_path.is_dir():
+                return PreflightResult("misconfigured", "codex_parent_home_unavailable")
             if capability.observed_auth_mode != "local_account":
                 return PreflightResult("misconfigured", "codex_local_account_unavailable")
             if (
@@ -853,6 +958,25 @@ class CodexCliAdapter:
                     AdapterStatus.MISCONFIGURED,
                     safe_error_code="codex_repository_extension_unreviewed",
                 )
+        try:
+            git_read_paths = validate_repository_boundary(request)
+        except CodexPermissionError as error:
+            return self._simple_raw(
+                AdapterStatus.MISCONFIGURED,
+                safe_error_code=error.code,
+            )
+        assert self.engine_config.scratch_base_path is not None
+        try:
+            scratch = CodexInvocationScratch.create(
+                scratch_base=self.engine_config.scratch_base_path,
+                invocation_id=request.invocation_id,
+                worktree_path=request.worker.worktree_path,
+            )
+        except CodexPermissionError as error:
+            return self._simple_raw(
+                AdapterStatus.MISCONFIGURED,
+                safe_error_code=error.code,
+            )
         artifact_dir = (
             request.worker.worktree_path
             / ".orchid"
@@ -891,8 +1015,14 @@ class CodexCliAdapter:
             ),
             encoding="utf-8",
         )
-        sandbox = "read-only" if request.worker.role == "review" else "workspace-write"
         try:
+            permission_profile = build_permission_profile(
+                lifecycle_role=request.worker.role,
+                worktree_path=request.worker.worktree_path,
+                scratch=scratch,
+                trusted_runtime_paths=self.engine_config.trusted_runtime_paths,
+                git_read_paths=git_read_paths,
+            )
             command = build_codex_command(
                 selected_target=self.selected_target,
                 lifecycle_role=request.worker.role,
@@ -901,12 +1031,13 @@ class CodexCliAdapter:
                 context_manifest_path=manifest_path,
                 output_schema_path=schema_path,
                 final_output_path=final_path,
-                sandbox_policy=sandbox,
+                sandbox_policy=None,
                 engine_config=self.engine_config,
                 capabilities=self.capabilities,
+                permission_profile=permission_profile,
                 resume_session_id=resume_session_id,
             )
-        except ValueError:
+        except (CodexPermissionError, ValueError):
             return self._simple_raw(
                 AdapterStatus.MISCONFIGURED,
                 safe_error_code="codex_command_policy_unsatisfied",
@@ -1024,9 +1155,18 @@ class CodexCliAdapter:
                 safe_error_code="codex_final_output_invalid",
                 **common,
             )
+        structured_output_artifact = _artifact(request.output_path)
+        try:
+            scratch.cleanup()
+        except OSError:
+            return RawAdapterOutcome(
+                AdapterStatus.PROCESS_FAILED,
+                safe_error_code="codex_scratch_cleanup_failed",
+                **common,
+            )
         return RawAdapterOutcome(
             AdapterStatus.COMPLETED,
-            structured_output_artifact=_artifact(request.output_path),
+            structured_output_artifact=structured_output_artifact,
             **common,
         )
 
@@ -1045,7 +1185,24 @@ class CodexCliAdapter:
                 or not self.engine_config.api_credentials_isolated
             ):
                 continue
+            if name in {
+                "CODEX_HOME",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "GPG_AGENT_INFO",
+                "HOME",
+                "SSH_AUTH_SOCK",
+                "TMPDIR",
+                "XDG_CACHE_HOME",
+                "XDG_CONFIG_HOME",
+            }:
+                continue
             environment[name] = value
+        if self.engine_config.parent_home_path is not None:
+            environment["HOME"] = str(self.engine_config.parent_home_path)
+        if self.engine_config.parent_codex_home_path is not None:
+            environment["CODEX_HOME"] = str(
+                self.engine_config.parent_codex_home_path
+            )
         return environment
 
     @staticmethod
