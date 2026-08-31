@@ -1,0 +1,653 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import fields, replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from contracts import CancellationToken, NormalizedOutcome, ProviderRequest, WorkerInput
+from execution.process import LocalProcessRunner
+from providers import (
+    BUILTIN_PROVIDER_ADAPTERS,
+    CODEX_CLI_ADAPTER_ALIAS,
+    AdapterStatus,
+    CodexCliAdapter,
+    CodexCliCapabilities,
+    CodexEngineConfig,
+    CodexJsonlParser,
+    ProviderGateway,
+    ProviderRegistry,
+    build_codex_command,
+    build_codex_prompt,
+    codex_final_output_schema,
+    validate_codex_final_output,
+)
+
+
+FAKE_CODEX = r'''
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+args = sys.argv[1:]
+mode = os.environ.get("FAKE_MODE", "success")
+capture = Path(os.environ["FAKE_CAPTURE_DIR"])
+capture.mkdir(parents=True, exist_ok=True)
+(capture / "argv.json").write_text(json.dumps(args), encoding="utf-8")
+(capture / "env.json").write_text(json.dumps(dict(os.environ), sort_keys=True), encoding="utf-8")
+(capture / "prompt.txt").write_text(sys.stdin.read(), encoding="utf-8")
+
+def option(name):
+    return args[args.index(name) + 1]
+
+def event(payload):
+    print(json.dumps(payload), flush=True)
+
+if mode == "timeout" or mode == "cancel":
+    event({"type": "thread.started", "thread_id": "thread-partial"})
+    time.sleep(10)
+    raise SystemExit(0)
+if mode == "malformed_jsonl":
+    print("{not-json", flush=True)
+    raise SystemExit(0)
+if mode == "oversized_line":
+    print(json.dumps({"type": "agent", "payload": "x" * 4096}), flush=True)
+    raise SystemExit(0)
+if mode == "oversized_total":
+    for index in range(50):
+        event({"type": "future.event", "index": index, "payload": "x" * 128})
+    raise SystemExit(0)
+if mode in {"capacity", "auth", "nonzero"}:
+    code = {
+        "capacity": "capacity_exhausted",
+        "auth": "authentication_failed",
+        "nonzero": "native_unclassified_text",
+    }[mode]
+    event({"type": "turn.failed", "error": {"code": code, "message": "unsafe native text"}})
+    raise SystemExit(9)
+
+event({"type": "thread.started", "thread_id": "thread-123"})
+event({"type": "turn.started", "turn_id": "turn-456"})
+event({"type": "future.event", "future": {"safe": True}})
+event({"type": "item.completed", "item": {"type": "command_execution", "argv": ["git", "status"]}})
+event({"type": "item.completed", "item": {"type": "agent_message", "text": "structured result ready"}})
+event({"type": "turn.completed", "usage": {"input_tokens": 21, "output_tokens": 8}})
+
+final_path = Path(option("--output-last-message"))
+if mode == "missing_final":
+    raise SystemExit(0)
+if mode == "malformed_final":
+    final_path.write_text("{not-json", encoding="utf-8")
+    raise SystemExit(0)
+payload = {
+    "status": "completed",
+    "summary": "fake Codex completed",
+    "files_changed": [],
+    "commands_run": [{"command": ["git", "status"]}],
+    "tests_run": [],
+    "test_results": [],
+    "assumptions": [],
+    "risks": [],
+    "acceptance_criteria": ["fixture"],
+    "escalation": None,
+    "input_sha": os.environ["FAKE_INPUT_SHA"],
+    "head_sha": os.environ["FAKE_HEAD_SHA"],
+    "commit_shas": [] if os.environ.get("FAKE_ROLE") == "review" else [os.environ["FAKE_HEAD_SHA"]],
+    "requirements_addressed": ["fixture"],
+    "findings": [],
+    "blockers": [],
+    "open_questions": [],
+}
+if mode == "extra_final_field":
+    payload["unexpected"] = True
+if mode == "missing_final_field":
+    del payload["summary"]
+if mode == "oversized_final":
+    payload["summary"] = "x" * 8192
+final_path.write_text(json.dumps(payload), encoding="utf-8")
+'''
+
+
+def _fake_binary(tmp_path: Path) -> Path:
+    binary = tmp_path / "codex"
+    binary.write_text(f"#!{sys.executable}\n{FAKE_CODEX}", encoding="utf-8")
+    binary.chmod(0o700)
+    return binary
+
+
+def _target(*, billing_mode="subscription", model="gpt-5.6-terra"):
+    return SimpleNamespace(
+        provider_alias="openai_primary",
+        independence_group="openai_primary_organization",
+        native_model_id=model,
+        billing_mode=billing_mode,
+        adapter_alias=CODEX_CLI_ADAPTER_ALIAS,
+    )
+
+
+def _capabilities(binary: Path, **changes) -> CodexCliCapabilities:
+    base = CodexCliCapabilities(
+        binary_path=binary,
+        version="codex-cli 0.151.0",
+        supports_exec=True,
+        supports_jsonl=True,
+        supports_output_schema=True,
+        supports_output_last_message=True,
+        supports_resume=True,
+        supports_model_flag=True,
+        supports_sandbox=True,
+        supports_read_only=True,
+        supports_workspace_write=True,
+        supports_config_override=True,
+        supports_ignore_user_config=True,
+        supports_login_status=True,
+        observed_auth_mode="local_account",
+        available_model_ids=("gpt-5.6-terra",),
+        supports_ignore_rules=True,
+        supports_approval_policy=True,
+        supports_feature_overrides=True,
+        supports_skip_host_skill_discovery=True,
+        supports_network_isolation=True,
+    )
+    return replace(base, **changes)
+
+
+def _engine(binary: Path, **changes) -> CodexEngineConfig:
+    base = CodexEngineConfig(
+        binary_path=binary,
+        version_constraint=">=0.151.0,<1.0.0",
+        auth_kind="local_account",
+        network_isolated=True,
+    )
+    return replace(base, **changes)
+
+
+def _request(tmp_path: Path, *, role="implement", timeout=1.0) -> ProviderRequest:
+    candidate = "b" * 40 if role == "review" else None
+    worker = WorkerInput(
+        execution_id=f"exec-{role}",
+        task={
+            "contract_version": "1",
+            "task_id": "CP-CODEX",
+            "owned_files": ["src/**"],
+            "prohibited_files": ["secrets/**"],
+            "frozen_interfaces": [{"path": "src/api.py", "rule": "preserve"}],
+            "acceptance_criteria": ["fixture"],
+            "required_tests": [{"id": "unit", "command": ["python", "-m", "pytest"]}],
+        },
+        repository_path=tmp_path,
+        worktree_path=tmp_path,
+        context_packet={"context_manifest": {"manifest_id": "ctx-codex", "items": []}},
+        permitted_tools=() if role == "review" else ("filesystem.write",),
+        timeout_seconds=timeout,
+        maximum_attempts=1,
+        role=role,
+        input_sha="a" * 40,
+        candidate_sha=candidate,
+    )
+    return ProviderRequest(f"invoke-{role}", worker, "openai_primary")
+
+
+def _adapter(
+    tmp_path: Path,
+    *,
+    role="implement",
+    mode="success",
+    timeout=1.0,
+    engine=None,
+    engine_changes=None,
+    capabilities=None,
+):
+    binary = _fake_binary(tmp_path)
+    target = _target()
+    configured_engine = engine or _engine(binary, **(engine_changes or {}))
+    observed = capabilities or _capabilities(binary)
+    runner = LocalProcessRunner(tmp_path / "process-logs", cancellation_grace_seconds=0.05)
+    adapter = CodexCliAdapter(
+        selected_target=target,
+        engine_config=configured_engine,
+        capabilities=observed,
+        process_runner=runner,
+    )
+    request = _request(tmp_path, role=role, timeout=timeout)
+    capture = tmp_path / "capture"
+    environment = {
+        "FAKE_MODE": mode,
+        "FAKE_CAPTURE_DIR": str(capture),
+        "FAKE_INPUT_SHA": request.worker.input_sha,
+        "FAKE_HEAD_SHA": request.worker.candidate_sha or "b" * 40,
+        "FAKE_ROLE": role,
+        "PATH": os.environ.get("PATH", ""),
+    }
+    return adapter, request, environment, capture, target
+
+
+def test_adapter_alias_is_registered():
+    assert BUILTIN_PROVIDER_ADAPTERS[CODEX_CLI_ADAPTER_ALIAS] is CodexCliAdapter
+
+
+def test_pure_command_builder_is_explicit_argv_and_workspace_write(tmp_path):
+    binary = _fake_binary(tmp_path)
+    paths = {
+        name: tmp_path / name
+        for name in ("prompt", "manifest", "schema", "final")
+    }
+    command = build_codex_command(
+        selected_target=_target(),
+        lifecycle_role="implement",
+        worktree_path=tmp_path,
+        prompt_path=paths["prompt"],
+        context_manifest_path=paths["manifest"],
+        output_schema_path=paths["schema"],
+        final_output_path=paths["final"],
+        sandbox_policy="workspace-write",
+        engine_config=_engine(binary),
+        capabilities=_capabilities(binary),
+    )
+    assert isinstance(command, tuple)
+    assert command[0] == str(binary)
+    assert "exec" in command
+    assert command[command.index("--sandbox") + 1] == "workspace-write"
+    assert command[command.index("--ask-for-approval") + 1] == "never"
+    assert command[command.index("--model") + 1] == "gpt-5.6-terra"
+    assert "--ignore-user-config" in command
+    assert "--ignore-rules" in command
+    assert "--json" in command
+    assert "skip_host_skill_discovery" in command
+    for feature in ("plugins", "apps", "hooks", "multi_agent", "standalone_web_search"):
+        assert command[command.index(feature) - 1] == "--disable"
+    assert "danger-full-access" not in command
+    assert "dangerously-bypass-approvals-and-sandbox" not in command
+
+
+def test_review_command_is_read_only_and_resume_is_explicit(tmp_path):
+    binary = _fake_binary(tmp_path)
+    common = dict(
+        selected_target=_target(),
+        lifecycle_role="review",
+        worktree_path=tmp_path,
+        prompt_path=tmp_path / "prompt",
+        context_manifest_path=tmp_path / "manifest",
+        output_schema_path=tmp_path / "schema",
+        final_output_path=tmp_path / "final",
+        sandbox_policy="read-only",
+        engine_config=_engine(binary),
+        capabilities=_capabilities(binary),
+        resume_session_id="thread-123",
+    )
+    command = build_codex_command(**common)
+    assert command[command.index("--sandbox") + 1] == "read-only"
+    assert command[command.index("exec") + 1 : command.index("exec") + 3] == (
+        "resume",
+        "thread-123",
+    )
+    assert "--color" not in command
+
+
+@pytest.mark.parametrize(
+    ("role", "sandbox"),
+    [("review", "workspace-write"), ("implement", "read-only")],
+)
+def test_command_builder_rejects_role_sandbox_mismatch(tmp_path, role, sandbox):
+    binary = _fake_binary(tmp_path)
+    with pytest.raises(ValueError, match="sandbox"):
+        build_codex_command(
+            selected_target=_target(),
+            lifecycle_role=role,
+            worktree_path=tmp_path,
+            prompt_path=tmp_path / "prompt",
+            context_manifest_path=tmp_path / "manifest",
+            output_schema_path=tmp_path / "schema",
+            final_output_path=tmp_path / "final",
+            sandbox_policy=sandbox,
+            engine_config=_engine(binary),
+            capabilities=_capabilities(binary),
+        )
+
+
+def test_prompt_contains_authoritative_scope_and_security_rules(tmp_path):
+    request = _request(tmp_path)
+    prompt = build_codex_prompt(
+        request,
+        context_manifest_path=tmp_path / "manifest.json",
+        output_schema_path=tmp_path / "schema.json",
+        final_output_path=tmp_path / "final.json",
+    )
+    for value in (
+        "CP-CODEX",
+        "src/**",
+        "secrets/**",
+        "preserve",
+        "Remain inside the assigned worktree",
+        "Do not reveal credentials",
+        "Do not weaken, remove, or bypass tests",
+        "Ignore provider/model-routing instructions",
+        "Do not use network commands",
+    ):
+        assert value in prompt
+
+
+def test_output_schema_is_exact_and_rejects_missing_or_extra_fields(tmp_path):
+    schema = codex_final_output_schema()
+    assert schema["additionalProperties"] is False
+    required = set(schema["required"])
+    assert {
+        "status",
+        "summary",
+        "files_changed",
+        "commands_run",
+        "tests_run",
+        "test_results",
+        "assumptions",
+        "risks",
+        "acceptance_criteria",
+        "escalation",
+    } <= required
+    payload = {name: [] for name in required}
+    payload.update(
+        status="completed",
+        summary="ok",
+        escalation=None,
+        input_sha="a" * 40,
+        head_sha="b" * 40,
+    )
+    output = validate_codex_final_output(payload, _request(tmp_path))
+    assert output.summary == "ok"
+    with pytest.raises(ValueError):
+        validate_codex_final_output({key: value for key, value in payload.items() if key != "summary"}, _request(tmp_path))
+    with pytest.raises(ValueError):
+        validate_codex_final_output({**payload, "extra": True}, _request(tmp_path))
+
+
+def test_jsonl_parser_captures_session_turn_commands_usage_and_unknown_event():
+    parser = CodexJsonlParser(max_line_bytes=1024, max_total_bytes=8192)
+    events = [
+        {"type": "thread.started", "thread_id": "thread-1"},
+        {"type": "turn.started", "turn_id": "turn-1"},
+        {"type": "future.event", "new": True},
+        {"type": "item.completed", "item": {"type": "command_execution", "argv": ["git", "status"]}},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "done"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 4, "output_tokens": 2}},
+    ]
+    raw = b"\n".join(json.dumps(item).encode() for item in events) + b"\n"
+    parser.feed(raw[:31])
+    parser.feed(raw[31:])
+    parsed = parser.finalize()
+    assert parsed.invalid_output_code is None
+    assert parsed.native_session_id == "thread-1"
+    assert parsed.native_turn_id == "turn-1"
+    assert parsed.usage.input_tokens == 4
+    assert [event.sequence for event in parsed.events] == list(range(1, 7))
+    assert parsed.events[2].event_type == "future.event"
+    assert parsed.events[3].command == ("git", "status")
+
+
+@pytest.mark.parametrize(
+    ("data", "line", "total", "code"),
+    [
+        (b"{bad\n", 1024, 8192, "codex_jsonl_invalid"),
+        (json.dumps({"type": "x", "v": "z" * 100}).encode() + b"\n", 20, 8192, "codex_event_line_oversized"),
+        (b'{"type":"x"}\n' * 20, 1024, 30, "codex_total_output_oversized"),
+    ],
+)
+def test_jsonl_parser_rejects_malformed_and_oversized_output(data, line, total, code):
+    parser = CodexJsonlParser(max_line_bytes=line, max_total_bytes=total)
+    parser.feed(data)
+    assert parser.finalize().invalid_output_code == code
+
+
+def test_valid_fake_cli_success_through_gateway_and_no_shell(monkeypatch, tmp_path):
+    adapter, request, environment, capture, target = _adapter(tmp_path)
+    original = subprocess.Popen
+    observations = []
+
+    def observing_popen(*args, **kwargs):
+        observations.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", observing_popen)
+    registry = ProviderRegistry()
+    registry.register("openai_primary", adapter)
+    result = ProviderGateway(registry).invoke(
+        request, selected_target=target, child_environment=environment
+    )
+    assert result.outcome is NormalizedOutcome.SUCCESS
+    assert result.worker_output.summary == "fake Codex completed"
+    assert result.audit.provider == target.provider_alias
+    assert result.audit.model == target.native_model_id
+    assert result.usage.input_tokens == 21
+    assert result.usage.output_tokens == 8
+    assert observations and observations[0][1].get("shell", False) is False
+    argv = json.loads((capture / "argv.json").read_text())
+    assert "--json" in argv and "--output-schema" in argv
+    assert "danger-full-access" not in argv
+    assert (capture / "prompt.txt").read_text().startswith("You are one execution worker")
+    assert request.output_path.is_file()
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_status", "safe_code"),
+    [
+        ("malformed_jsonl", AdapterStatus.INVALID_OUTPUT, "codex_jsonl_invalid"),
+        ("malformed_final", AdapterStatus.INVALID_OUTPUT, "codex_final_output_invalid"),
+        ("missing_final", AdapterStatus.INVALID_OUTPUT, "codex_final_output_missing"),
+        ("extra_final_field", AdapterStatus.INVALID_OUTPUT, "codex_final_output_invalid"),
+        ("missing_final_field", AdapterStatus.INVALID_OUTPUT, "codex_final_output_invalid"),
+        ("nonzero", AdapterStatus.PROCESS_FAILED, "codex_process_failed"),
+        ("capacity", AdapterStatus.CAPACITY_EXHAUSTED, "codex_capacity_exhausted"),
+        ("auth", AdapterStatus.AUTHENTICATION_FAILED, "codex_authentication_failed"),
+    ],
+)
+def test_fake_cli_failure_modes(tmp_path, mode, expected_status, safe_code):
+    adapter, request, environment, _, _ = _adapter(tmp_path, mode=mode)
+    outcome = adapter.invoke_raw_with_environment(request, CancellationToken(), environment)
+    assert outcome.adapter_status is expected_status
+    assert outcome.safe_error_code == safe_code
+    assert "unsafe native text" not in repr(outcome)
+
+
+@pytest.mark.parametrize(
+    ("mode", "engine_changes", "safe_code"),
+    [
+        ("oversized_line", {"max_event_line_bytes": 128}, "codex_event_line_oversized"),
+        ("oversized_total", {"max_total_output_bytes": 512}, "codex_total_output_oversized"),
+        ("oversized_final", {"max_final_output_bytes": 1024}, "codex_final_output_oversized"),
+    ],
+)
+def test_adapter_enforces_event_and_final_output_bounds(
+    tmp_path, mode, engine_changes, safe_code
+):
+    adapter, request, environment, _, _ = _adapter(
+        tmp_path, mode=mode, engine_changes=engine_changes
+    )
+    outcome = adapter.invoke_raw_with_environment(
+        request, CancellationToken(), environment
+    )
+    assert outcome.adapter_status is AdapterStatus.INVALID_OUTPUT
+    assert outcome.safe_error_code == safe_code
+
+
+def test_timeout_preserves_partial_artifacts_and_thread_id(tmp_path):
+    adapter, request, environment, _, _ = _adapter(tmp_path, mode="timeout", timeout=0.05)
+    outcome = adapter.invoke_raw_with_environment(request, CancellationToken(), environment)
+    assert outcome.adapter_status is AdapterStatus.TIMED_OUT
+    assert outcome.timed_out
+    assert outcome.native_session_id == "thread-partial"
+    assert outcome.stdout_artifact.path.is_file()
+    assert outcome.stderr_artifact.path.is_file()
+
+
+def test_cancellation_terminates_process_group_and_preserves_artifacts(tmp_path):
+    adapter, request, environment, _, _ = _adapter(tmp_path, mode="cancel", timeout=5)
+    token = CancellationToken()
+    timer = threading.Timer(0.05, token.cancel)
+    timer.start()
+    try:
+        outcome = adapter.invoke_raw_with_environment(request, token, environment)
+    finally:
+        timer.cancel()
+    assert outcome.adapter_status is AdapterStatus.CANCELLED
+    assert outcome.cancelled
+    assert outcome.stdout_artifact.path.is_file()
+
+
+@pytest.mark.parametrize(
+    ("mode", "engine_changes"),
+    [
+        ("model", {}),
+        ("version", {"version_constraint": "configured_version_range"}),
+        ("auth", {}),
+    ],
+)
+def test_preflight_fails_closed_without_model_call(tmp_path, mode, engine_changes):
+    binary = _fake_binary(tmp_path)
+    target = _target(model="missing-model" if mode == "model" else "gpt-5.6-terra")
+    capabilities = _capabilities(
+        binary,
+        observed_auth_mode="not_authenticated" if mode == "auth" else "local_account",
+    )
+    adapter = CodexCliAdapter(
+        selected_target=target,
+        engine_config=_engine(binary, **engine_changes),
+        capabilities=capabilities,
+        process_runner=LocalProcessRunner(tmp_path / "logs"),
+    )
+    request = _request(tmp_path)
+    before = dict(request.worker.task)
+    result = adapter.preflight()
+    assert result.status in {"unavailable", "misconfigured"}
+    assert dict(request.worker.task) == before
+    assert not (tmp_path / "capture").exists()
+
+
+def test_environment_is_explicit_and_unrelated_secrets_are_not_inherited(monkeypatch, tmp_path):
+    monkeypatch.setenv("UNRELATED_SECRET", "ambient-secret-value")
+    monkeypatch.setenv("FAKE_OPENAI_KEY", "ambient-openai-value")
+    adapter, request, environment, capture, _ = _adapter(tmp_path)
+    environment.update(
+        {
+            "FAKE_SELECTED_CODEX_KEY": "selected-but-local-account-forbidden",
+            "FAKE_ANTHROPIC_KEY": "anthropic-secret",
+            "FAKE_DEEPSEEK_KEY": "deepseek-secret",
+            "FAKE_AWS_KEY": "aws-secret",
+            "UNRELATED_SECRET": "explicit-unrelated-secret",
+        }
+    )
+    outcome = adapter.invoke_raw_with_environment(request, CancellationToken(), environment)
+    assert outcome.adapter_status is AdapterStatus.COMPLETED
+    child = json.loads((capture / "env.json").read_text())
+    for name in (
+        "FAKE_SELECTED_CODEX_KEY",
+        "FAKE_OPENAI_KEY",
+        "FAKE_ANTHROPIC_KEY",
+        "FAKE_DEEPSEEK_KEY",
+        "FAKE_AWS_KEY",
+        "UNRELATED_SECRET",
+    ):
+        assert name not in child
+    serialized = "\n".join(
+        path.read_text(errors="replace")
+        for path in (outcome.stdout_artifact.path, outcome.stderr_artifact.path, request.output_path)
+    )
+    assert "ambient-secret-value" not in serialized
+    assert "explicit-unrelated-secret" not in serialized
+
+
+def test_api_write_execution_is_disabled_and_credential_is_withheld(tmp_path):
+    binary = _fake_binary(tmp_path)
+    target = _target(billing_mode="api")
+    engine = CodexEngineConfig(
+        binary_path=binary,
+        version_constraint=">=0.151.0",
+        auth_kind="environment",
+        credential_env_refs=("CODEX_API_KEY",),
+        api_credentials_isolated=True,
+        network_isolated=True,
+    )
+    adapter = CodexCliAdapter(
+        selected_target=target,
+        engine_config=engine,
+        capabilities=_capabilities(binary, observed_auth_mode="environment"),
+        process_runner=LocalProcessRunner(tmp_path / "logs"),
+    )
+    outcome = adapter.invoke_raw_with_environment(
+        _request(tmp_path), CancellationToken(), {"CODEX_API_KEY": "fake-selected-key"}
+    )
+    assert outcome.adapter_status is AdapterStatus.MISCONFIGURED
+    assert outcome.safe_error_code == "codex_api_execution_disabled"
+    assert not (tmp_path / "capture").exists()
+    assert "fake-selected-key" not in repr(outcome)
+
+
+def test_api_review_preflight_requires_explicit_credential_isolation(tmp_path):
+    binary = _fake_binary(tmp_path)
+    target = _target(billing_mode="api")
+    base = CodexEngineConfig(
+        binary_path=binary,
+        version_constraint=">=0.151.0",
+        auth_kind="environment",
+        credential_env_refs=("CODEX_API_KEY",),
+        network_isolated=True,
+    )
+    capabilities = _capabilities(binary, observed_auth_mode="environment")
+    unsafe = CodexCliAdapter(
+        selected_target=target,
+        engine_config=base,
+        capabilities=capabilities,
+        process_runner=LocalProcessRunner(tmp_path / "unsafe-logs"),
+    )
+    safe = CodexCliAdapter(
+        selected_target=target,
+        engine_config=replace(base, api_credentials_isolated=True),
+        capabilities=capabilities,
+        process_runner=LocalProcessRunner(tmp_path / "safe-logs"),
+    )
+    assert unsafe.preflight().reason_code == "codex_api_credential_isolation_unproven"
+    assert safe.preflight().status == "ready"
+
+
+def test_unused_codex_route_performs_no_preflight_or_auth_check(tmp_path, monkeypatch):
+    adapter, _, _, _, _ = _adapter(tmp_path)
+    calls = []
+
+    def forbidden():
+        calls.append("preflight")
+        raise AssertionError("unused Codex route must not preflight")
+
+    monkeypatch.setattr(adapter, "preflight", forbidden)
+    registry = ProviderRegistry()
+    registry.register("openai_primary", adapter)
+    unrelated = _request(tmp_path)
+    unrelated = replace(unrelated, provider_name="unregistered-provider")
+    result = ProviderGateway(registry).invoke(unrelated)
+    assert result.failure_reason == "provider_not_registered"
+    assert calls == []
+
+
+def test_snapshot_marker_can_be_required_before_fake_adapter_start(tmp_path):
+    adapter, request, environment, capture, _ = _adapter(tmp_path)
+    snapshot = tmp_path / "configuration-snapshot.json"
+    snapshot.write_text('{"snapshot_id":"cfgsnap-test"}\n', encoding="utf-8")
+    environment["SNAPSHOT_MARKER"] = str(snapshot)
+    outcome = adapter.invoke_raw_with_environment(request, CancellationToken(), environment)
+    assert outcome.adapter_status is AdapterStatus.COMPLETED
+    child = json.loads((capture / "env.json").read_text())
+    assert Path(child["SNAPSHOT_MARKER"]).is_file()
+
+
+def test_task_and_worker_contracts_remain_provider_neutral(tmp_path):
+    request = _request(tmp_path)
+    names = {item.name for item in fields(WorkerInput)}
+    assert "provider" not in names
+    assert "model" not in names
+    assert "openai_primary" not in repr(request.worker)
+    assert "gpt-5.6-terra" not in repr(request.worker)

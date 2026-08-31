@@ -104,6 +104,7 @@ class LocalProcessRunner:
         environment: Mapping[str, str] | None = None,
         inherit_ambient_environment: bool = True,
         run_id: str | None = None,
+        stdin_path: str | Path | None = None,
     ) -> ProcessHandle:
         """Start a command and immediately return its PID, handles, and log paths."""
 
@@ -125,12 +126,18 @@ class LocalProcessRunner:
             raise ProcessExecutionError(f"cwd does not exist or is not a directory: {resolved_cwd}")
         if environment is not None and any("\x00" in key or "\x00" in value for key, value in environment.items()):
             raise ProcessExecutionError("environment cannot contain NUL bytes")
+        resolved_stdin = Path(stdin_path).resolve() if stdin_path is not None else None
+        if resolved_stdin is not None and not resolved_stdin.is_file():
+            raise ProcessExecutionError("stdin_path does not exist or is not a file")
 
         stdout_stream = stdout_path.open("xb")
         stderr_stream = stderr_path.open("xb")
+        stdin_stream = None
         started_at = datetime.now(UTC).isoformat()
         started_monotonic = time.monotonic()
         try:
+            if resolved_stdin is not None:
+                stdin_stream = resolved_stdin.open("rb")
             child_environment = (
                 ({**os.environ, **environment} if environment is not None else None)
                 if inherit_ambient_environment
@@ -140,12 +147,14 @@ class LocalProcessRunner:
                 argv,
                 cwd=str(resolved_cwd) if resolved_cwd is not None else None,
                 env=child_environment,
-                stdin=subprocess.DEVNULL,
+                stdin=stdin_stream if stdin_stream is not None else subprocess.DEVNULL,
                 stdout=stdout_stream,
                 stderr=stderr_stream,
                 start_new_session=True,
             )
         except OSError as error:
+            if stdin_stream is not None:
+                stdin_stream.close()
             stdout_stream.close()
             stderr_stream.close()
             result = ProcessResult(
@@ -168,6 +177,9 @@ class LocalProcessRunner:
                 result=result,
             )
             raise ProcessExecutionError(f"failed to start {argv[0]!r}: {error}") from error
+        finally:
+            if stdin_stream is not None:
+                stdin_stream.close()
 
         lock = threading.RLock()
         completed = threading.Condition(lock)
