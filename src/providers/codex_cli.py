@@ -94,6 +94,21 @@ class CodexCliCapabilities:
     supports_local_account_credential_isolation: bool = False
     supports_api_credential_isolation: bool = False
     doctor_observation: str = "not_run"
+    supports_permission_profiles: bool = False
+    supports_default_permissions: bool = False
+    supports_permission_profile_extends: bool = False
+    supports_root_deny: bool = False
+    supports_minimal_read: bool = False
+    supports_workspace_root_rules: bool = False
+    supports_tmpdir_deny: bool = False
+    supports_slash_tmp_deny: bool = False
+    supports_filesystem_permission_rules: bool = False
+    supports_network_disable: bool = False
+    supports_permission_selection: bool = False
+    supports_shell_environment_none: bool = False
+    supports_shell_environment_set: bool = False
+    supports_execution_scoped_permission_config: bool = False
+    supports_local_account_with_execution_scoped_permissions: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "binary_path", Path(self.binary_path))
@@ -138,6 +153,29 @@ class CodexCliCapabilities:
                 self.supports_api_credential_isolation
             ),
             "doctor_observation": self.doctor_observation,
+            "supports_permission_profiles": self.supports_permission_profiles,
+            "supports_default_permissions": self.supports_default_permissions,
+            "supports_permission_profile_extends": (
+                self.supports_permission_profile_extends
+            ),
+            "supports_root_deny": self.supports_root_deny,
+            "supports_minimal_read": self.supports_minimal_read,
+            "supports_workspace_root_rules": self.supports_workspace_root_rules,
+            "supports_tmpdir_deny": self.supports_tmpdir_deny,
+            "supports_slash_tmp_deny": self.supports_slash_tmp_deny,
+            "supports_filesystem_permission_rules": (
+                self.supports_filesystem_permission_rules
+            ),
+            "supports_network_disable": self.supports_network_disable,
+            "supports_permission_selection": self.supports_permission_selection,
+            "supports_shell_environment_none": self.supports_shell_environment_none,
+            "supports_shell_environment_set": self.supports_shell_environment_set,
+            "supports_execution_scoped_permission_config": (
+                self.supports_execution_scoped_permission_config
+            ),
+            "supports_local_account_with_execution_scoped_permissions": (
+                self.supports_local_account_with_execution_scoped_permissions
+            ),
         }
 
 
