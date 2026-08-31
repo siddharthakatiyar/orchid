@@ -1870,6 +1870,8 @@ class TruthSliceSupervisor:
         reason: str,
     ) -> str:
         durable = self.store.get_task(str(task["task_id"]))
+        if durable["state"] == TaskState.CANCELLED.value:
+            return "STOP_ALL"
         if durable["retry_count"] < durable["max_retries"]:
             self.store.transition_task(
                 str(task["task_id"]),

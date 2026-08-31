@@ -154,10 +154,11 @@ class TruthSliceAcceptanceTests(unittest.TestCase):
 
         outcome = self.fixture.supervisor(worker_plan=timeout_plan).run(self.fixture.ticket)
 
-        self.assertEqual(outcome.state, TaskState.RETRYABLE.value)
+        self.assertEqual(outcome.state, TaskState.PROVIDER_WAIT.value)
         execution = self.store().list_executions("TS-0001")[0]
         self.assertEqual(execution["status"], "timed_out")
         self.assertEqual(execution["metadata"]["failure_kind"], "timeout")
+        self.assertEqual(self.store().get_task("TS-0001")["retry_count"], 0)
         self.assertEqual(self.default_head(), self.fixture.base_sha)
         self.assertIsNone(self.store().get_integration_result("TS-0001"))
 

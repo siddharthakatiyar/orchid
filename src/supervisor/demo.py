@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -84,10 +85,29 @@ class DemoFixture:
     def supervisor(
         self,
         *,
+        profile: str = "mock_a",
         worker_plan: dict[str, Any] | None = None,
         review_plan: dict[str, Any] | None = None,
         crash_after_state: str | None = None,
     ) -> TruthSliceSupervisor:
+        """Build the normal, explicitly mock-profile-routed truth-slice supervisor."""
+
+        return self.configured_supervisor(
+            profile=profile,
+            worker_plan=worker_plan,
+            review_plan=review_plan,
+            crash_after_state=crash_after_state,
+        )
+
+    def legacy_supervisor(
+        self,
+        *,
+        worker_plan: dict[str, Any] | None = None,
+        review_plan: dict[str, Any] | None = None,
+        crash_after_state: str | None = None,
+    ) -> TruthSliceSupervisor:
+        """Deprecated one-window compatibility wrapper for legacy mock construction."""
+
         return TruthSliceSupervisor(
             StateStore(self.database),
             self.repo,
@@ -109,7 +129,7 @@ class DemoFixture:
         invocation_id_generator: Any | None = None,
         adapter_factory: Any | None = None,
     ) -> TruthSliceSupervisor:
-        """Explicit Phase 1D1 construction path; normal cutover occurs in Phase 1D2."""
+        """Build one explicitly selected profile without provider-name literals."""
 
         repository_root = Path(__file__).resolve().parents[2]
         loaded = load_configuration(
@@ -200,6 +220,11 @@ def create_demo_fixture(root: str | Path, *, task_id: str = "TS-0001") -> DemoFi
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env={
+                **os.environ,
+                "GIT_AUTHOR_DATE": "2026-08-31T00:00:00Z",
+                "GIT_COMMITTER_DATE": "2026-08-31T00:00:00Z",
+            },
         )
         if result.returncode != 0:
             raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
@@ -300,21 +325,27 @@ def create_demo_fixture(root: str | Path, *, task_id: str = "TS-0001") -> DemoFi
     )
 
 
-def run_demo(root: str | Path) -> tuple[DemoFixture, SupervisorOutcome]:
+def run_demo(root: str | Path, *, profile: str = "mock_a") -> tuple[DemoFixture, SupervisorOutcome]:
     fixture = create_demo_fixture(root)
-    return fixture, fixture.supervisor().run(fixture.ticket)
+    return fixture, fixture.supervisor(profile=profile).run(fixture.ticket)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="orchid-truth-slice-demo")
     parser.add_argument("--keep", type=Path, help="Keep the fixture at this directory")
+    parser.add_argument(
+        "--profile",
+        choices=("mock_a", "mock_b"),
+        default="mock_a",
+        help="Explicit safe mock profile (default: mock_a)",
+    )
     args = parser.parse_args(argv)
     if args.keep:
-        fixture, outcome = run_demo(args.keep)
+        fixture, outcome = run_demo(args.keep, profile=args.profile)
         payload = {"root": str(fixture.root), "outcome": outcome.to_dict()}
     else:
         with tempfile.TemporaryDirectory(prefix="orchid-truth-slice-") as directory:
-            fixture, outcome = run_demo(directory)
+            fixture, outcome = run_demo(directory, profile=args.profile)
             payload = {"root": "disposed", "outcome": outcome.to_dict()}
     print(json.dumps(payload, indent=2, sort_keys=True))
     return 0 if outcome.state == "DONE" else 1

@@ -12,6 +12,22 @@ worktree, retested in a clean integration worktree, and fast-forwarded to `main`
 This is the requested mock-provider slice, not the real-model P0 acceptance run described in
 `CONTROL_PLANE_MVP.md`.
 
+## Phase 1D2 profile cutover
+
+The normal demo/factory path is now configuration-driven. The same complete truth slice is proven
+under both safe mock profiles with no lifecycle source change:
+
+| Profile | Implementation | Review |
+|---|---|---|
+| `mock_a` | `mock_b_provider` / `mock_model_b` / `mock_group_b` | `mock_c_provider` / `mock_model_c` / `mock_group_c` |
+| `mock_b` | `mock_a_provider` / `mock_model_a` / `mock_group_a` | `mock_b_provider` / `mock_model_b` / `mock_group_b` |
+
+Both runs have the exact `READY -> RUNNING -> SELF_TEST -> REVIEW -> INTEGRATION -> DONE`
+sequence, equivalent source/test/review/integration/final-tree evidence, one implementation call,
+one review call, and verified pre-invocation configuration snapshots. A profile-changing restart
+does not redispatch an uncertain invocation or replace its original snapshot. See
+`PHASE1D2_PROFILE_CUTOVER_REPORT.md` for the complete proof.
+
 ## Exact scenario
 
 The disposable fixture is built by `supervisor.demo.create_demo_fixture` in a temporary Git
@@ -51,6 +67,9 @@ Run the disposable demo with:
 ```bash
 PYTHONPATH=src python -m supervisor.demo
 ```
+
+The safe default is explicitly `mock_a`. Select the other proven mock profile with
+`--profile mock_b`; real profiles are not accepted by this demo entry point.
 
 Use `--keep <directory>` to inspect its SQLite database, worktrees, logs, reports, and review
 artifacts instead of disposing them at process exit.
@@ -125,11 +144,10 @@ The candidate verifier also passed commit ancestry, minimum commit count, exact 
 owned/prohibited scope, frozen-interface preservation, absence of unexpected untracked files,
 and worker-report identity/head/file checks.
 
-The complete Orchid repository suite passed after the implementation:
+The complete Orchid repository suite passed after the Phase 1D2 cutover:
 
 ```text
-PYTHONPATH=src python -m unittest discover -v  # 31 passed
-PYTHONPATH=src python -m pytest -q             # 31 passed
+PYTHONPATH=src python -m pytest -q             # 284 passed
 git diff --check                              # passed
 ```
 
@@ -139,12 +157,13 @@ git diff --check                              # passed
 |---|---|---|
 | Failed candidate test | `RETRYABLE` after `SELF_TEST` | No review, no integration result, and `main` remained at the base. |
 | Reviewer rejection | `RETRYABLE` with `CHANGES_REQUESTED` and one blocking `major` finding | No integration result and `main` remained at the base. |
-| Mock-worker process timeout | Execution normalized to `timed_out` with `failure_kind: timeout`; task `RETRYABLE` | Timed-out process group was terminated; no candidate or integration. |
+| Mock-worker process timeout | Execution normalized to `timed_out` with `failure_kind: timeout`; configured route moved to `PROVIDER_WAIT` | Timed-out process group was terminated; no candidate or integration, and no task revision retry was consumed. |
 | Supervisor restart | First supervisor terminated immediately after durable `SELF_TEST`; a fresh supervisor loaded the database and worktree journals and reached `DONE` | Exactly one implementation execution existed; the provider was not redispatched. |
 | `STOP_ALL` during execution | Global mode became `STOPPED`; task became terminal `CANCELLED`; live cancellation token stopped the mock invocation | Worker write did not occur, no integration result existed, and `main` remained at the base. |
 | `PAUSE` / `RESUME` | `PAUSED` held the ticket in durable `DRAFT`; `RUNNING` resumed the same supervisor loop | The resumed ticket completed normally and both control events remained recorded. |
 
-These are automated by `tests/supervisor/test_truth_slice.py`. Failed implementation and review
+These are automated by `tests/supervisor/test_truth_slice.py`, with the two-profile proof in
+`tests/supervisor/test_profile_cutover.py`. Failed implementation and review
 worktrees are retained for inspection. Idempotent action keys, execution-scoped worktree journals,
 content-addressed artifacts, exact-SHA test rows, and the persisted integration intent allow a
 fresh supervisor to reconcile completed side effects instead of duplicating them.
