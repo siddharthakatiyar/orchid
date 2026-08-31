@@ -154,7 +154,12 @@ class ProviderGateway:
 
         context = OutcomeClassificationContext(request, identity.adapter_version)
         try:
-            preflight = adapter.preflight()
+            request_preflight = getattr(adapter, "preflight_for_request", None)
+            preflight = (
+                request_preflight(request)
+                if request_preflight is not None
+                else adapter.preflight()
+            )
         except Exception:
             raw = RawAdapterOutcome(
                 AdapterStatus.MISCONFIGURED,

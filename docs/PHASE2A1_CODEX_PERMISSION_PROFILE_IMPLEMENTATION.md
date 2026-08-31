@@ -22,7 +22,8 @@ invocation preparation:
 :slash_tmp = deny
 :workspace_roots "." = write
 :workspace_roots ".git" = read
-:workspace_roots "**/.git" = read
+:workspace_roots "**/.git" = deny
+:workspace_roots "**/.git/**" = deny
 :workspace_roots ".codex/**" = deny
 :workspace_roots ".env" = deny
 :workspace_roots ".env.*" = deny

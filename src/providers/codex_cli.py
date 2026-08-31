@@ -41,8 +41,14 @@ from .codex_permissions import (
     ORCHID_WORKSPACE_PROFILE,
     PERMISSION_CAPABILITY_FIELDS,
     build_permission_profile,
+    permission_policy_sha256,
     validate_permission_mechanism,
     validate_repository_boundary,
+)
+from .codex_qualification import (
+    CodexContainmentQualification,
+    current_qualification_facts,
+    evaluate_qualification,
 )
 from .outcome import AdapterArtifact, AdapterStatus, RawAdapterOutcome
 
@@ -216,6 +222,7 @@ class CodexEngineConfig:
     parent_home_path: Path | None = None
     parent_codex_home_path: Path | None = None
     trusted_runtime_paths: tuple[Path, ...] = ()
+    qualification_path: Path | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "binary_path", Path(self.binary_path))
@@ -247,6 +254,13 @@ class CodexEngineConfig:
             self,
             "trusted_runtime_paths",
             tuple(Path(path).resolve() for path in self.trusted_runtime_paths),
+        )
+        object.__setattr__(
+            self,
+            "qualification_path",
+            Path(self.qualification_path).resolve()
+            if self.qualification_path is not None
+            else None,
         )
         if self.auth_kind not in {"local_account", "environment"}:
             raise ValueError("Codex auth_kind must be local_account or environment")
@@ -812,6 +826,16 @@ class CodexCliAdapter:
             return PreflightResult("misconfigured", "codex_version_constraint_invalid")
         if not satisfies:
             return PreflightResult("unavailable", "codex_version_incompatible")
+        billing = getattr(
+            self.selected_target.billing_mode,
+            "value",
+            self.selected_target.billing_mode,
+        )
+        expected_auth = "local_account" if billing == "subscription" else "environment"
+        if config.auth_kind != expected_auth:
+            return PreflightResult("misconfigured", "codex_billing_auth_mismatch")
+        if config.auth_kind != "local_account":
+            return PreflightResult("unavailable", "codex_api_execution_disabled")
         required = (
             capability.supports_exec,
             capability.supports_jsonl,
@@ -851,28 +875,106 @@ class CodexCliAdapter:
             not in capability.available_model_ids
         ):
             return PreflightResult("unavailable", "codex_model_unavailable")
-        billing = getattr(self.selected_target.billing_mode, "value", self.selected_target.billing_mode)
-        expected_auth = "local_account" if billing == "subscription" else "environment"
-        if config.auth_kind != expected_auth:
-            return PreflightResult("misconfigured", "codex_billing_auth_mismatch")
-        if config.auth_kind == "local_account":
-            if config.parent_home_path is None or not config.parent_home_path.is_dir():
-                return PreflightResult("misconfigured", "codex_parent_home_unavailable")
-            if capability.observed_auth_mode != "local_account":
-                return PreflightResult("misconfigured", "codex_local_account_unavailable")
-            if (
-                not config.local_account_credentials_isolated
-                or not capability.supports_local_account_credential_isolation
-            ):
-                return PreflightResult(
-                    "misconfigured", "codex_local_account_credential_isolation_unproven"
-                )
-        elif (
-            not config.api_credentials_isolated
-            or not capability.supports_api_credential_isolation
+        if config.parent_home_path is None or not config.parent_home_path.is_dir():
+            return PreflightResult("misconfigured", "codex_parent_home_unavailable")
+        if capability.observed_auth_mode != "local_account":
+            return PreflightResult("misconfigured", "codex_local_account_unavailable")
+        loaded = self._qualification_evidence_and_facts()
+        if isinstance(loaded, PreflightResult):
+            return loaded
+        evidence, facts = loaded
+        decisions = tuple(
+            evaluate_qualification(
+                evidence,
+                facts,
+                lifecycle_role=role,
+                billing_mode="subscription",
+                permission_profile=profile,
+            )
+            for role, profile in (
+                ("implement", ORCHID_WORKSPACE_PROFILE),
+                ("review", ORCHID_READ_ONLY_PROFILE),
+            )
+        )
+        if any(ready for ready, _ in decisions):
+            return PreflightResult("ready")
+        return PreflightResult("misconfigured", decisions[0][1])
+
+    def preflight_for_request(self, request: ProviderRequest) -> PreflightResult:
+        base = self.preflight()
+        if base.status != "ready":
+            return base
+        qualification_path = self.engine_config.qualification_path
+        assert qualification_path is not None
+        worktree = request.worker.worktree_path
+        if qualification_path == worktree or worktree in qualification_path.parents:
+            return PreflightResult(
+                "misconfigured", "codex_qualification_inside_worktree"
+            )
+        loaded = self._qualification_evidence_and_facts()
+        if isinstance(loaded, PreflightResult):
+            return loaded
+        evidence, facts = loaded
+        role = request.worker.role
+        profile = (
+            ORCHID_READ_ONLY_PROFILE
+            if role == "review"
+            else ORCHID_WORKSPACE_PROFILE
+        )
+        billing = getattr(
+            self.selected_target.billing_mode,
+            "value",
+            self.selected_target.billing_mode,
+        )
+        ready, reason = evaluate_qualification(
+            evidence,
+            facts,
+            lifecycle_role=role,
+            billing_mode=billing,
+            permission_profile=profile,
+        )
+        return (
+            PreflightResult("ready")
+            if ready
+            else PreflightResult("misconfigured", reason)
+        )
+
+    def _qualification_evidence_and_facts(
+        self,
+    ) -> tuple[CodexContainmentQualification, Any] | PreflightResult:
+        config = self.engine_config
+        if config.qualification_path is None or not config.qualification_path.is_file():
+            return PreflightResult(
+                "misconfigured", "codex_qualification_evidence_missing"
+            )
+        if not config.trusted_runtime_paths or any(
+            not path.is_file() for path in config.trusted_runtime_paths
         ):
-            return PreflightResult("misconfigured", "codex_api_credential_isolation_unproven")
-        return PreflightResult("ready")
+            return PreflightResult("unavailable", "codex_runtime_path_unavailable")
+        try:
+            evidence = CodexContainmentQualification.load(config.qualification_path)
+            profile_hashes = {
+                ORCHID_WORKSPACE_PROFILE: permission_policy_sha256(
+                    lifecycle_role="implement",
+                    trusted_runtime_paths=config.trusted_runtime_paths,
+                ),
+                ORCHID_READ_ONLY_PROFILE: permission_policy_sha256(
+                    lifecycle_role="review",
+                    trusted_runtime_paths=config.trusted_runtime_paths,
+                ),
+            }
+            facts = current_qualification_facts(
+                adapter_alias=config.adapter_alias,
+                codex_version=self.capabilities.version,
+                codex_binary_path=config.trusted_runtime_paths[0],
+                codex_launcher_path=config.binary_path,
+                permission_profile_hashes=profile_hashes,
+            )
+        except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
+            return PreflightResult(
+                "misconfigured", "codex_qualification_evidence_invalid"
+            )
+        return evidence, facts
 
     def invoke_raw(
         self, request: ProviderRequest, cancellation: CancellationToken
@@ -922,22 +1024,13 @@ class CodexCliAdapter:
                 AdapterStatus.MISCONFIGURED,
                 safe_error_code="codex_invocation_id_unsafe",
             )
-        if self.engine_config.auth_kind == "environment" and (
-            request.worker.role in {"implement", "revise"}
-            or not self.engine_config.api_credentials_isolated
-            or not self.capabilities.supports_api_credential_isolation
-        ):
+        request_preflight = self.preflight_for_request(request)
+        if request_preflight.status != "ready":
             return self._simple_raw(
                 AdapterStatus.MISCONFIGURED,
-                safe_error_code="codex_api_execution_disabled",
-            )
-        if self.engine_config.auth_kind == "local_account" and (
-            not self.engine_config.local_account_credentials_isolated
-            or not self.capabilities.supports_local_account_credential_isolation
-        ):
-            return self._simple_raw(
-                AdapterStatus.MISCONFIGURED,
-                safe_error_code="codex_local_account_credential_isolation_unproven",
+                safe_error_code=(
+                    request_preflight.reason_code or "codex_preflight_failed"
+                ),
             )
         snapshot_id = child_environment.get("ORCHID_SELECTED_SNAPSHOT_ID")
         if (
@@ -1023,6 +1116,21 @@ class CodexCliAdapter:
                 trusted_runtime_paths=self.engine_config.trusted_runtime_paths,
                 git_read_paths=git_read_paths,
             )
+            loaded = self._qualification_evidence_and_facts()
+            if isinstance(loaded, PreflightResult):
+                raise CodexPermissionError(
+                    loaded.reason_code or "codex_qualification_evidence_invalid",
+                    "qualification evidence became unavailable",
+                )
+            evidence, _ = loaded
+            if (
+                evidence.permission_profile_hashes.get(permission_profile.name)
+                != permission_profile.policy_sha256
+            ):
+                raise CodexPermissionError(
+                    "codex_qualification_profile_mismatch",
+                    "generated profile differs from qualified policy",
+                )
             command = build_codex_command(
                 selected_target=self.selected_target,
                 lifecycle_role=request.worker.role,
@@ -1037,7 +1145,12 @@ class CodexCliAdapter:
                 permission_profile=permission_profile,
                 resume_session_id=resume_session_id,
             )
-        except (CodexPermissionError, ValueError):
+        except CodexPermissionError as error:
+            return self._simple_raw(
+                AdapterStatus.MISCONFIGURED,
+                safe_error_code=error.code,
+            )
+        except ValueError:
             return self._simple_raw(
                 AdapterStatus.MISCONFIGURED,
                 safe_error_code="codex_command_policy_unsatisfied",

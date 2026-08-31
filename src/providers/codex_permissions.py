@@ -120,6 +120,7 @@ class CodexPermissionProfile:
     config_overrides: tuple[str, ...]
     canonical_config: str
     canonical_sha256: str
+    policy_sha256: str
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "worktree_path", Path(self.worktree_path))
@@ -163,6 +164,94 @@ def _path_rule(path: Path) -> str:
     return str(resolved)
 
 
+def _workspace_rules(lifecycle_role: str) -> dict[str, str]:
+    writable = lifecycle_role in {"implement", "revise"}
+    rules = {
+        ".": "write" if writable else "read",
+        ".codex/**": "deny",
+        ".env": "deny",
+        ".env.*": "deny",
+        "**/.codex": "deny",
+        "**/.codex/**": "deny",
+        "**/.env": "deny",
+        "**/.env.*": "deny",
+    }
+    if writable:
+        rules[".git"] = "read"
+        rules["**/.git"] = "deny"
+        rules["**/.git/**"] = "deny"
+    return rules
+
+
+def _network_rules() -> dict[str, Any]:
+    return {
+        "dangerously_allow_all_unix_sockets": False,
+        "enabled": False,
+        "unix_sockets": {},
+    }
+
+
+def permission_policy_sha256(
+    *,
+    lifecycle_role: str,
+    trusted_runtime_paths: Sequence[Path],
+    git_read_path_count: int = 0,
+) -> str:
+    """Hash stable policy semantics while abstracting per-invocation authorized paths."""
+
+    if lifecycle_role not in {"implement", "revise", "review"}:
+        raise CodexPermissionError(
+            "codex_permission_role_invalid", "unsupported lifecycle role"
+        )
+    if git_read_path_count < 0:
+        raise CodexPermissionError(
+            "codex_git_path_count_invalid", "Git read path count cannot be negative"
+        )
+    writable = lifecycle_role in {"implement", "revise"}
+    name = ORCHID_WORKSPACE_PROFILE if writable else ORCHID_READ_ONLY_PROFILE
+    filesystem: dict[str, Any] = {
+        ":root": "deny",
+        ":minimal": "read",
+        ":tmpdir": "deny",
+        ":slash_tmp": "deny",
+        ":workspace_roots": _workspace_rules(lifecycle_role),
+        "<scratch_root>": "write",
+    }
+    runtime_paths = tuple(trusted_runtime_paths)
+    if not runtime_paths:
+        raise CodexPermissionError(
+            "codex_runtime_paths_missing", "an exact Codex runtime path is required"
+        )
+    for path in runtime_paths:
+        filesystem[_path_rule(path)] = "read"
+    # Validated linked-worktree metadata paths are invocation-specific and always constrained
+    # beneath the authoritative repository's .git tree, so they do not alter the policy hash.
+    profile_table: dict[str, Any] = {
+        "filesystem": filesystem,
+        "network": _network_rules(),
+    }
+    if writable:
+        profile_table["extends"] = ":workspace"
+    shell = {
+        "HOME": "<scratch_root>/home",
+        "LANG": MODEL_SHELL_LOCALE,
+        "LC_ALL": MODEL_SHELL_LOCALE,
+        "PATH": MODEL_SHELL_PATH,
+        "TMPDIR": "<scratch_root>/tmp",
+        "XDG_CACHE_HOME": "<scratch_root>/cache",
+        "XDG_CONFIG_HOME": "<scratch_root>/config",
+    }
+    canonical = "\n".join(
+        (
+            f"default_permissions={_toml_string(name)}",
+            f"permissions.{name}={_toml_value(profile_table)}",
+            'shell_environment_policy.inherit="none"',
+            f"shell_environment_policy.set={_toml_value(shell)}",
+        )
+    ) + "\n"
+    return sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def build_permission_profile(
     *,
     lifecycle_role: str,
@@ -181,19 +270,7 @@ def build_permission_profile(
     writable = lifecycle_role in {"implement", "revise"}
     name = ORCHID_WORKSPACE_PROFILE if writable else ORCHID_READ_ONLY_PROFILE
     extends = ":workspace" if writable else None
-    workspace_rules: dict[str, str] = {
-        ".": "write" if writable else "read",
-        ".codex/**": "deny",
-        ".env": "deny",
-        ".env.*": "deny",
-        "**/.codex": "deny",
-        "**/.codex/**": "deny",
-        "**/.env": "deny",
-        "**/.env.*": "deny",
-    }
-    if writable:
-        workspace_rules[".git"] = "read"
-        workspace_rules["**/.git"] = "read"
+    workspace_rules = _workspace_rules(lifecycle_role)
     filesystem: dict[str, Any] = {
         ":root": "deny",
         ":minimal": "read",
@@ -209,11 +286,7 @@ def build_permission_profile(
         )
     for path in (*runtime_paths, *tuple(git_read_paths)):
         filesystem[_path_rule(path)] = "read"
-    network = {
-        "dangerously_allow_all_unix_sockets": False,
-        "enabled": False,
-        "unix_sockets": {},
-    }
+    network = _network_rules()
     shell_environment = {
         "HOME": str(scratch.home),
         "LANG": MODEL_SHELL_LOCALE,
@@ -248,6 +321,11 @@ def build_permission_profile(
         config_overrides=overrides,
         canonical_config=canonical,
         canonical_sha256=sha256(canonical.encode("utf-8")).hexdigest(),
+        policy_sha256=permission_policy_sha256(
+            lifecycle_role=lifecycle_role,
+            trusted_runtime_paths=runtime_paths,
+            git_read_path_count=len(tuple(git_read_paths)),
+        ),
     )
 
 
@@ -288,7 +366,7 @@ def _git_read_paths(worktree: Path, repository: Path) -> tuple[Path, ...]:
             "codex_git_control_path_unsafe", ".git cannot be a symlink"
         )
     if dot_git.is_dir():
-        return (dot_git.resolve(strict=True),)
+        return ()
     try:
         text = dot_git.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as error:
@@ -596,6 +674,7 @@ __all__ = [
     "PERMISSION_CAPABILITY_FIELDS",
     "build_permission_profile",
     "detect_permission_capabilities",
+    "permission_policy_sha256",
     "required_permission_capabilities_present",
     "validate_repository_boundary",
     "validate_permission_mechanism",

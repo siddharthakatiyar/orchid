@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import subprocess
 import sys
 import threading
@@ -31,6 +32,14 @@ from providers import (
     build_permission_profile,
     codex_final_output_schema,
     validate_codex_final_output,
+)
+from providers.codex_permissions import permission_policy_sha256
+from providers.codex_qualification import (
+    CODEX_PROBE_SUITE_VERSION,
+    READ_ONLY_REQUIRED_PROBES,
+    WORKSPACE_REQUIRED_PROBES,
+    permission_profile_bundle_sha256,
+    sha256_file,
 )
 
 
@@ -167,7 +176,7 @@ def _capabilities(binary: Path, **changes) -> CodexCliCapabilities:
         supports_feature_overrides=True,
         supports_skip_host_skill_discovery=True,
         supports_network_isolation=True,
-        supports_local_account_credential_isolation=True,
+        supports_local_account_credential_isolation=False,
         supports_api_credential_isolation=False,
         supports_permission_profiles=True,
         supports_default_permissions=True,
@@ -189,17 +198,68 @@ def _capabilities(binary: Path, **changes) -> CodexCliCapabilities:
 
 
 def _engine(binary: Path, **changes) -> CodexEngineConfig:
+    runtime_paths = (binary,)
+    profile_hashes = {
+        "orchid_workspace_only_v1": permission_policy_sha256(
+            lifecycle_role="implement", trusted_runtime_paths=runtime_paths
+        ),
+        "orchid_read_only_v1": permission_policy_sha256(
+            lifecycle_role="review", trusted_runtime_paths=runtime_paths
+        ),
+    }
+    qualification_path = (
+        binary.parent.parent / f"{binary.parent.name}-codex-qualification.json"
+    )
+    qualification_path.write_text(
+        json.dumps(
+            {
+                "qualification_version": 1,
+                "adapter_alias": CODEX_CLI_ADAPTER_ALIAS,
+                "codex_version": "codex-cli 0.151.0",
+                "codex_binary_sha256": sha256_file(binary),
+                "codex_launcher_sha256": sha256_file(binary),
+                "os": "test",
+                "kernel": platform.release(),
+                "sandbox_backend": "fake",
+                "permission_profile_hash": permission_profile_bundle_sha256(
+                    profile_hashes
+                ),
+                "permission_profile_hashes": profile_hashes,
+                "probe_suite_version": CODEX_PROBE_SUITE_VERSION,
+                "qualified_at": "2020-01-01T00:00:00Z",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "local_account_read_only_qualified": True,
+                "local_account_workspace_write_qualified": True,
+                "api_read_only_qualified": False,
+                "api_workspace_write_qualified": False,
+                "probe_results": {
+                    name: True
+                    for name in (
+                        *WORKSPACE_REQUIRED_PROBES,
+                        *READ_ONLY_REQUIRED_PROBES,
+                    )
+                },
+                "safe_failure_codes": [],
+                "model_call_made": False,
+                "real_auth_store_opened": False,
+                "credential_values_inspected": False,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
     base = CodexEngineConfig(
         binary_path=binary,
         version_constraint=">=0.151.0,<1.0.0",
         auth_kind="local_account",
-        local_account_credentials_isolated=True,
+        local_account_credentials_isolated=False,
         network_isolated=True,
         scratch_base_path=(
             binary.parent.parent / f"{binary.parent.name}-codex-scratch"
         ),
         parent_home_path=binary.parent,
-        trusted_runtime_paths=(binary,),
+        trusted_runtime_paths=runtime_paths,
+        qualification_path=qualification_path,
     )
     return replace(base, **changes)
 
@@ -779,20 +839,42 @@ def test_environment_is_explicit_and_unrelated_secrets_are_not_inherited(monkeyp
         assert secret not in serialized
 
 
-def test_local_account_preflight_fails_closed_when_credential_isolation_is_unproven(
+def test_local_account_preflight_requires_evidence_not_legacy_isolation_flags(
     tmp_path,
 ):
     binary = _fake_binary(tmp_path)
+    engine = _engine(binary, local_account_credentials_isolated=True)
     adapter = CodexCliAdapter(
         selected_target=_target(),
-        engine_config=_engine(binary, local_account_credentials_isolated=False),
-        capabilities=_capabilities(binary),
+        engine_config=replace(engine, qualification_path=None),
+        capabilities=_capabilities(
+            binary, supports_local_account_credential_isolation=True
+        ),
         process_runner=LocalProcessRunner(tmp_path / "logs"),
     )
     assert (
         adapter.preflight().reason_code
-        == "codex_local_account_credential_isolation_unproven"
+        == "codex_qualification_evidence_missing"
     )
+
+
+def test_preflight_consumes_qualification_evidence_deterministically(tmp_path):
+    binary = _fake_binary(tmp_path)
+    engine = _engine(binary)
+    assert engine.qualification_path is not None
+    value = json.loads(engine.qualification_path.read_text(encoding="utf-8"))
+    value["codex_version"] = "codex-cli 0.150.0"
+    engine.qualification_path.write_text(
+        json.dumps(value, sort_keys=True), encoding="utf-8"
+    )
+    adapter = CodexCliAdapter(
+        selected_target=_target(),
+        engine_config=engine,
+        capabilities=_capabilities(binary),
+        process_runner=LocalProcessRunner(tmp_path / "logs"),
+    )
+
+    assert adapter.preflight().reason_code == "codex_qualification_cli_mismatch"
 
 
 def test_repository_codex_extensions_cannot_widen_command_policy(tmp_path):
@@ -916,10 +998,10 @@ def test_api_review_preflight_remains_unavailable_without_process_containment(tm
         capabilities=capabilities,
         process_runner=LocalProcessRunner(tmp_path / "safe-logs"),
     )
-    assert unsafe.preflight().reason_code == "codex_api_credential_isolation_unproven"
+    assert unsafe.preflight().reason_code == "codex_api_execution_disabled"
     assert (
         configured_but_unqualified.preflight().reason_code
-        == "codex_api_credential_isolation_unproven"
+        == "codex_api_execution_disabled"
     )
 
 

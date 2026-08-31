@@ -38,6 +38,14 @@ from .codex_permissions import (
     build_permission_profile,
     validate_repository_boundary,
 )
+from .codex_qualification import (
+    CODEX_PROBE_SUITE_VERSION,
+    CODEX_QUALIFICATION_VERSION,
+    CodexContainmentQualification,
+    CodexQualificationFacts,
+    current_qualification_facts,
+    evaluate_qualification,
+)
 from .gateway import ProviderGateway
 from .mock import DeterministicMockProvider
 from .outcome import (
@@ -60,15 +68,19 @@ __all__ = [
     "BUILTIN_PROVIDER_ADAPTERS",
     "CODEX_CLI_ADAPTER_ALIAS",
     "CODEX_CLI_ADAPTER_VERSION",
+    "CODEX_PROBE_SUITE_VERSION",
+    "CODEX_QUALIFICATION_VERSION",
     "CONTROL_PLANE_DISABLED_CODEX_FEATURES",
     "CodexCliAdapter",
     "CodexCliCapabilities",
+    "CodexContainmentQualification",
     "CodexEngineConfig",
     "CodexEventRecord",
     "CodexInvocationScratch",
     "CodexJsonlParser",
     "CodexPermissionError",
     "CodexPermissionProfile",
+    "CodexQualificationFacts",
     "CompositionError",
     "ConfiguredMockAdapterIdentity",
     "ConfiguredMockComposition",
@@ -91,8 +103,10 @@ __all__ = [
     "build_permission_profile",
     "classify_adapter_outcome",
     "codex_final_output_schema",
+    "current_qualification_facts",
     "deterministic_mock_factory",
     "invoke_selected_target",
+    "evaluate_qualification",
     "provider_request_for_selected_target",
     "validate_codex_final_output",
     "validate_repository_boundary",

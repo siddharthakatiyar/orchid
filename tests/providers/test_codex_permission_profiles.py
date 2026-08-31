@@ -234,9 +234,10 @@ def test_git_control_path_is_read_only_profile_input(tmp_path):
         trusted_runtime_paths=(runtime,),
         git_read_paths=git_paths,
     )
-    assert git_paths == (dot_git.resolve(),)
-    assert profile.filesystem[str(dot_git.resolve())] == "read"
+    assert git_paths == ()
+    assert str(dot_git.resolve()) not in profile.filesystem
     assert profile.filesystem[":workspace_roots"]["."] == "write"
+    assert profile.filesystem[":workspace_roots"][".git"] == "read"
 
 
 def test_scratch_base_with_group_access_is_rejected(tmp_path):
