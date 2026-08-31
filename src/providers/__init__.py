@@ -10,6 +10,7 @@ from .composition import (
     build_mock_composition,
     deterministic_mock_factory,
     invoke_selected_target,
+    provider_request_for_selected_target,
 )
 from .config import ProviderConfig, load_provider_config
 from .gateway import ProviderGateway
@@ -32,4 +33,5 @@ __all__ = [
     "build_mock_composition",
     "deterministic_mock_factory",
     "invoke_selected_target",
+    "provider_request_for_selected_target",
 ]

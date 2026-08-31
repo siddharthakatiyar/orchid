@@ -69,6 +69,26 @@ class LocalProcessRunnerTests(unittest.TestCase):
         self.assertEqual(cancellation.state, ProcessState.CANCELLED)
         self.assertNotEqual(cancellation.exit_code, 0)
 
+    def test_explicit_environment_mode_does_not_merge_ambient_values(self) -> None:
+        handle = self.runner.start(
+            (
+                sys.executable,
+                "-c",
+                (
+                    "import os,sys; "
+                    "sys.stdout.write(os.environ.get('ORCHID_ALLOWED', '') + '|' + "
+                    "str('PATH' in os.environ))"
+                ),
+            ),
+            environment={"ORCHID_ALLOWED": "yes"},
+            inherit_ambient_environment=False,
+            run_id="explicit-environment",
+        )
+        result = self.runner.wait(handle, timeout_seconds=3)
+
+        self.assertEqual(result.state, ProcessState.SUCCEEDED)
+        self.assertEqual(result.stdout_path.read_text(encoding="utf-8"), "yes|False")
+
 
 if __name__ == "__main__":
     unittest.main()

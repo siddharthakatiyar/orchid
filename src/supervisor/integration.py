@@ -22,11 +22,14 @@ class DeterministicIntegrator:
         worktrees: WorktreeManager,
         runner: LocalProcessRunner,
         verifier: DeterministicVerifier,
+        *,
+        git_timeout_seconds: float = 60,
     ) -> None:
         self.store = store
         self.worktrees = worktrees
         self.runner = runner
         self.verifier = verifier
+        self.git_timeout_seconds = git_timeout_seconds
 
     def integrate(
         self,
@@ -80,7 +83,7 @@ class DeterministicIntegrator:
                 handle = self.runner.start(
                     ("git", "rebase", expected_default_sha),
                     cwd=record.path,
-                    timeout_seconds=60,
+                    timeout_seconds=self.git_timeout_seconds,
                 )
                 while True:
                     rebase = self.runner.poll(handle)
@@ -212,7 +215,7 @@ class DeterministicIntegrator:
                     merge = self.runner.start(
                         ("git", "merge", "--ff-only", integrated_sha),
                         cwd=self.worktrees.repo_path,
-                        timeout_seconds=60,
+                        timeout_seconds=self.git_timeout_seconds,
                     )
                     while True:
                         merge_result = self.runner.poll(merge)

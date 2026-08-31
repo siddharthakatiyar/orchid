@@ -50,6 +50,27 @@ class DeterministicMockProvider:
         return PreflightResult("ready")
 
     def invoke(self, request: ProviderRequest, cancellation: CancellationToken) -> ProviderExecutionResult:
+        return self._invoke(request, cancellation, child_environment=None)
+
+    def invoke_with_environment(
+        self,
+        request: ProviderRequest,
+        cancellation: CancellationToken,
+        child_environment: Mapping[str, str],
+    ) -> ProviderExecutionResult:
+        """Configured provider entry point requiring a complete explicit environment."""
+
+        return self._invoke(
+            request, cancellation, child_environment=dict(child_environment)
+        )
+
+    def _invoke(
+        self,
+        request: ProviderRequest,
+        cancellation: CancellationToken,
+        *,
+        child_environment: Mapping[str, str] | None,
+    ) -> ProviderExecutionResult:
         audit = AuditMetadata.for_request(request, self._identity)
         plan = (
             self._configured_plan
@@ -122,6 +143,8 @@ class DeterministicMockProvider:
                 expanded,
                 cwd=root,
                 timeout_seconds=command_timeout,
+                environment=child_environment,
+                inherit_ambient_environment=child_environment is None,
             )
             while True:
                 result = self._process_runner.poll(handle)
@@ -173,17 +196,30 @@ class DeterministicMockProvider:
         head_sha = request.worker.candidate_sha or request.worker.input_sha
         commit_shas: tuple[str, ...] = ()
         try:
-            head_sha = self._git(root, "rev-parse", "HEAD").strip()
+            head_sha = self._git(root, "rev-parse", "HEAD", environment=child_environment).strip()
             input_sha = request.worker.input_sha
             if input_sha and head_sha != input_sha:
                 commit_shas = tuple(
                     line
-                    for line in self._git(root, "rev-list", "--reverse", f"{input_sha}..{head_sha}").splitlines()
+                    for line in self._git(
+                        root,
+                        "rev-list",
+                        "--reverse",
+                        f"{input_sha}..{head_sha}",
+                        environment=child_environment,
+                    ).splitlines()
                     if line
                 )
                 changed = [
                     line
-                    for line in self._git(root, "diff", "--name-only", input_sha, head_sha).splitlines()
+                    for line in self._git(
+                        root,
+                        "diff",
+                        "--name-only",
+                        input_sha,
+                        head_sha,
+                        environment=child_environment,
+                    ).splitlines()
                     if line
                 ]
         except RuntimeError:
@@ -219,13 +255,16 @@ class DeterministicMockProvider:
         )
 
     @staticmethod
-    def _git(root: Path, *args: str) -> str:
+    def _git(
+        root: Path, *args: str, environment: Mapping[str, str] | None = None
+    ) -> str:
         result = subprocess.run(
             ["git", "-C", str(root), *args],
             check=False,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=None if environment is None else dict(environment),
         )
         if result.returncode != 0:
             raise RuntimeError(result.stderr.strip())

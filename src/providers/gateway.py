@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Mapping
 
 from contracts import (
     AdapterIdentity,
@@ -41,7 +42,13 @@ class ProviderGateway:
         adapter = self._registry.get(provider_name)
         return adapter.identity() if adapter is not None else None
 
-    def invoke(self, request: ProviderRequest, cancellation: CancellationToken | None = None) -> ProviderExecutionResult:
+    def invoke(
+        self,
+        request: ProviderRequest,
+        cancellation: CancellationToken | None = None,
+        *,
+        child_environment: Mapping[str, str] | None = None,
+    ) -> ProviderExecutionResult:
         adapter = self._registry.get(request.provider_name)
         if adapter is None:
             audit = AuditMetadata(request.invocation_id, request.worker.execution_id, request.provider_name,
@@ -64,7 +71,20 @@ class ProviderGateway:
         if token.cancelled:
             return ProviderExecutionResult(NormalizedOutcome.CANCELLED, _finished(audit), failure_reason="cancelled")
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="orchid-provider")
-        future = executor.submit(adapter.invoke, request, token)
+        if child_environment is None:
+            future = executor.submit(adapter.invoke, request, token)
+        else:
+            explicit_invoke = getattr(adapter, "invoke_with_environment", None)
+            if explicit_invoke is None:
+                executor.shutdown(wait=False, cancel_futures=True)
+                return ProviderExecutionResult(
+                    NormalizedOutcome.NEEDS_HUMAN,
+                    _finished(audit),
+                    failure_reason="explicit_environment_unsupported",
+                )
+            future = executor.submit(
+                explicit_invoke, request, token, dict(child_environment)
+            )
         try:
             raw = future.result(timeout=request.worker.timeout_seconds)
         except FutureTimeout:

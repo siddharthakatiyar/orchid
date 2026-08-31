@@ -7,12 +7,24 @@ import json
 import subprocess
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from state import StateStore
+from config import (
+    AdapterCapabilityView,
+    build_ready_availability_view,
+    build_resolved_control_plane_config,
+    load_configuration,
+)
+from execution.environment import ExplicitEnvironmentCredentialSource
+from execution.process import LocalProcessRunner
+from providers import DeterministicMockProvider, build_mock_composition
 
+from .configured_execution import ConfiguredExecutionService
 from .supervisor import SupervisorOutcome, TruthSliceSupervisor
 
 
@@ -83,6 +95,92 @@ class DemoFixture:
             implementation_plan=worker_plan or self.worker_plan,
             review_plan=review_plan or self.review_plan,
             provider_timeout_seconds=5,
+            crash_after_state=crash_after_state,
+        )
+
+    def configured_supervisor(
+        self,
+        *,
+        profile: str = "mock_a",
+        worker_plan: dict[str, Any] | None = None,
+        review_plan: dict[str, Any] | None = None,
+        process_environment: dict[str, str] | None = None,
+        crash_after_state: str | None = None,
+        invocation_id_generator: Any | None = None,
+        adapter_factory: Any | None = None,
+    ) -> TruthSliceSupervisor:
+        """Explicit Phase 1D1 construction path; normal cutover occurs in Phase 1D2."""
+
+        repository_root = Path(__file__).resolve().parents[2]
+        loaded = load_configuration(
+            repository_root / "config" / "control-plane.yaml",
+            profile_name=profile,
+            environment={},
+            runtime_override_path=None,
+        )
+        resolved = build_resolved_control_plane_config(
+            loaded, reload_generation=1, repository_root=repository_root
+        )
+        capabilities = AdapterCapabilityView(frozenset({"deterministic_mock_v1"}))
+        availability = build_ready_availability_view(loaded.config, capabilities)
+        implementation_candidate = loaded.config.roles[
+            next(role for role in loaded.config.roles if role.value == "implementation_worker")
+        ].candidates["mock_implementation"]
+        review_candidate = loaded.config.roles[
+            next(role for role in loaded.config.roles if role.value == "standard_reviewer")
+        ].candidates["mock_reviewer"]
+        implementation_provider = loaded.config.models[
+            implementation_candidate.model
+        ].provider
+        review_provider = loaded.config.models[review_candidate.model].provider
+        plans = {
+            alias: {"summary": f"Unused configured plan for {alias}."}
+            for alias, provider in loaded.config.providers.items()
+            if provider.family.value == "local_mock"
+        }
+        plans[implementation_provider] = dict(worker_plan or self.worker_plan)
+        plans[review_provider] = dict(review_plan or self.review_plan)
+        provider_runner = LocalProcessRunner(
+            self.artifacts / "configured-provider-process-logs",
+            cancellation_grace_seconds=resolved.config.runtime.limits.cancellation_grace_seconds,
+        )
+
+        def default_factory(identity, plan):
+            return DeterministicMockProvider(
+                name=identity.provider_alias,
+                provider_org=identity.independence_group,
+                model=identity.native_model_id,
+                process_runner=provider_runner,
+                plan=plan,
+            )
+
+        composition = build_mock_composition(
+            resolved,
+            adapter_factories={
+                "deterministic_mock_v1": adapter_factory or default_factory
+            },
+            mock_plans=plans,
+        )
+        store = StateStore(self.database)
+        service = ConfiguredExecutionService(
+            resolved=resolved,
+            availability=availability,
+            adapter_capabilities=capabilities,
+            composition=composition,
+            store=store,
+            clock=lambda: datetime.now(UTC),
+            invocation_id_generator=(
+                invocation_id_generator
+                or (lambda execution_id: f"invoke-{execution_id}-{uuid.uuid4().hex}")
+            ),
+            credential_source=ExplicitEnvironmentCredentialSource(),
+            process_environment=process_environment or {},
+        )
+        return TruthSliceSupervisor(
+            store,
+            self.repo,
+            self.artifacts,
+            configured_execution=service,
             crash_after_state=crash_after_state,
         )
 

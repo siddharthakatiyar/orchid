@@ -14,6 +14,17 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping
 
+from config import (
+    ContributorIdentity,
+    LifecycleRole,
+    PriorFailure,
+    RetryContext,
+    RouteExhaustedDecision,
+    RoutingReasonCode,
+    canonical_json_bytes,
+    sha256_hex,
+    to_primitive,
+)
 from contracts import (
     AuditMetadata,
     CancellationToken,
@@ -32,6 +43,11 @@ from providers import DeterministicMockProvider, ProviderGateway, ProviderRegist
 from state import InvalidTransitionError, NotFoundError, StateStore, TaskState
 
 from .context import ContextBuilder
+from .configured_execution import (
+    ConfiguredExecutionService,
+    PreparedInvocation,
+    selected_target_from_snapshot,
+)
 from .integration import DeterministicIntegrator
 from .verification import DeterministicVerifier
 
@@ -57,6 +73,15 @@ class SupervisorOutcome:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class _ConfiguredCallOutcome:
+    normalized: dict[str, Any] | None
+    worker_output: WorkerOutput | None
+    artifact: dict[str, Any] | None
+    exhausted: RouteExhaustedDecision | None = None
+    uncertain: bool = False
+
+
 class TruthSliceSupervisor:
     """Drive exactly one supplied ticket using only durable stage evidence."""
 
@@ -66,51 +91,93 @@ class TruthSliceSupervisor:
         repo_path: str | Path,
         artifact_root: str | Path,
         *,
-        implementation_plan: Mapping[str, Any],
+        implementation_plan: Mapping[str, Any] | None = None,
         review_plan: Mapping[str, Any] | None = None,
         gateway: ProviderGateway | None = None,
-        implementation_provider: str = "mock-worker",
-        review_provider: str = "mock-reviewer",
+        implementation_provider: str | None = None,
+        review_provider: str | None = None,
+        configured_execution: ConfiguredExecutionService | None = None,
         context_max_bytes: int = 64 * 1024,
-        provider_timeout_seconds: float = 30,
+        provider_timeout_seconds: float | None = None,
         crash_after_state: str | None = None,
     ) -> None:
+        if configured_execution is not None and any(
+            value is not None
+            for value in (
+                implementation_plan,
+                review_plan,
+                gateway,
+                implementation_provider,
+                review_provider,
+                provider_timeout_seconds,
+            )
+        ):
+            raise ValueError(
+                "configured execution cannot be mixed with legacy plans, gateway, providers, or timeout"
+            )
+        if configured_execution is None and implementation_plan is None:
+            raise ValueError("legacy supervisor construction requires an implementation plan")
+        if configured_execution is not None and configured_execution.store is not store:
+            raise ValueError("configured execution service must use the supervisor StateStore")
         self.store = store
         self.repo_path = Path(repo_path).resolve()
         self.artifact_root = Path(artifact_root).resolve()
         self.artifact_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        runtime_limits = (
+            configured_execution.runtime_limits if configured_execution is not None else None
+        )
         self.runner = LocalProcessRunner(
-            self.artifact_root / "process-logs", cancellation_grace_seconds=0.1
+            self.artifact_root / "process-logs",
+            cancellation_grace_seconds=(
+                runtime_limits.cancellation_grace_seconds
+                if runtime_limits is not None
+                else 0.1
+            ),
         )
         self.worktrees = WorktreeManager(self.repo_path)
         self.verifier = DeterministicVerifier(store, self.runner)
         self.integrator = DeterministicIntegrator(
-            store, self.worktrees, self.runner, self.verifier
+            store,
+            self.worktrees,
+            self.runner,
+            self.verifier,
+            git_timeout_seconds=(
+                runtime_limits.integration_git_timeout_seconds
+                if runtime_limits is not None
+                else 60
+            ),
         )
-        self.context_builder = ContextBuilder(max_bytes=context_max_bytes)
-        self.implementation_plan = dict(implementation_plan)
+        self.context_builder = ContextBuilder(
+            max_bytes=(
+                runtime_limits.context_max_bytes
+                if runtime_limits is not None
+                else context_max_bytes
+            )
+        )
+        self.implementation_plan = dict(implementation_plan or {})
         self.review_plan = dict(review_plan or {"summary": "No blocking findings.", "findings": []})
-        self.implementation_provider = implementation_provider
-        self.review_provider = review_provider
-        self.provider_timeout_seconds = provider_timeout_seconds
+        self.configured_execution = configured_execution
+        self.implementation_provider = implementation_provider or "mock-worker"
+        self.review_provider = review_provider or "mock-reviewer"
+        self.provider_timeout_seconds = provider_timeout_seconds or 30
         self.crash_after_state = crash_after_state
         self._crash_raised = False
         self._active_tokens: dict[str, CancellationToken] = {}
         self._token_lock = threading.Lock()
-        if gateway is None:
+        if configured_execution is None and gateway is None:
             registry = ProviderRegistry()
             registry.register(
-                implementation_provider,
+                self.implementation_provider,
                 DeterministicMockProvider(
-                    implementation_provider,
+                    self.implementation_provider,
                     "mock-worker-org",
                     process_runner=self.runner,
                 ),
             )
             registry.register(
-                review_provider,
+                self.review_provider,
                 DeterministicMockProvider(
-                    review_provider,
+                    self.review_provider,
                     "mock-review-org",
                     process_runner=self.runner,
                 ),
@@ -349,7 +416,11 @@ class TruthSliceSupervisor:
         packet = self.context_builder.build(
             task,
             manifest_id=f"ctx-{execution_id}",
-            extra={"mock_plan": self.implementation_plan},
+            extra=(
+                {"mock_plan": self.implementation_plan}
+                if self.configured_execution is None
+                else {}
+            ),
         )
         context_path, context_hash = self.context_builder.write(
             packet, self._task_artifacts(task_id) / execution_id / "context.json"
@@ -392,27 +463,61 @@ class TruthSliceSupervisor:
             )
         self.store.finish_action(dispatch_key, details={"reconciled": True})
         worktree = Path(self.store.get_worktree(execution_id)["path"])
-        request = self._provider_request(
-            task,
-            execution_id=execution_id,
-            role="implement" if attempt["attempt_number"] == 1 else "revise",
-            attempt=int(attempt["attempt_number"]),
-            branch=self.store.get_worktree(execution_id)["branch"],
-            worktree=worktree,
-            input_sha=str(task["base_sha"]),
-            candidate_sha=None,
-            context_path=context_path,
-            packet=packet,
-            provider=self.implementation_provider,
-        )
-        normalized, worker_output, artifact = self._invoke_or_recover(
-            task,
-            attempt_id=attempt["id"],
-            request=request,
-        )
+        role = "implement" if attempt["attempt_number"] == 1 else "revise"
+        if self.configured_execution is not None:
+            configured = self._invoke_configured_or_recover(
+                task,
+                attempt_id=attempt["id"],
+                execution_id=execution_id,
+                role=role,
+                attempt=int(attempt["attempt_number"]),
+                branch=self.store.get_worktree(execution_id)["branch"],
+                worktree=worktree,
+                input_sha=str(task["base_sha"]),
+                candidate_sha=None,
+                context_path=context_path,
+                packet=packet,
+                contributors=(),
+            )
+            if configured.exhausted is not None:
+                return self._handle_route_exhaustion(task, configured.exhausted)
+            if configured.uncertain:
+                assert configured.artifact is not None
+                return self._handle_uncertain_invocation(task, configured.artifact)
+            assert configured.normalized is not None and configured.artifact is not None
+            normalized, worker_output, artifact = (
+                configured.normalized,
+                configured.worker_output,
+                configured.artifact,
+            )
+        else:
+            request = self._provider_request(
+                task,
+                execution_id=execution_id,
+                role=role,
+                attempt=int(attempt["attempt_number"]),
+                branch=self.store.get_worktree(execution_id)["branch"],
+                worktree=worktree,
+                input_sha=str(task["base_sha"]),
+                candidate_sha=None,
+                context_path=context_path,
+                packet=packet,
+                provider=self.implementation_provider,
+            )
+            normalized, worker_output, artifact = self._invoke_or_recover(
+                task,
+                attempt_id=attempt["id"],
+                request=request,
+            )
         if self.store.get_task(task_id)["state"] == TaskState.CANCELLED.value:
             return "STOP_ALL"
         if normalized["status"] != "succeeded" or worker_output is None:
+            if self.configured_execution is not None:
+                return self._block(
+                    task,
+                    evidence=[self._artifact_evidence(artifact, "execution_result")],
+                    reason=f"configured_provider_{normalized['status']}",
+                )
             return self._retry_or_block(
                 task,
                 evidence=[self._artifact_evidence(artifact, "execution_result")],
@@ -448,7 +553,12 @@ class TruthSliceSupervisor:
     def _verify(self, task: Mapping[str, Any]) -> str | None:
         task_id = str(task["task_id"])
         implementation = self._latest_execution(task_id, roles={"implement", "revise"})
-        execution_id = str(implementation["external_id"]).removeprefix("invoke-")
+        snapshot = implementation["metadata"].get("configuration_snapshot")
+        execution_id = (
+            str(snapshot["execution_id"])
+            if isinstance(snapshot, Mapping)
+            else str(implementation["external_id"]).removeprefix("invoke-")
+        )
         worktree_record = self.store.get_worktree(execution_id)
         if worktree_record is None:
             raise RuntimeError("candidate worktree record is missing")
@@ -630,27 +740,72 @@ class TruthSliceSupervisor:
         packet = json.loads(
             Path(review_request_artifact["payload"]["context_path"]).read_text(encoding="utf-8")
         )
-        request = self._provider_request(
-            task,
-            execution_id=execution_id,
-            role="review",
-            attempt=int(attempt["attempt_number"]),
-            branch=review_worktree["branch"],
-            worktree=Path(review_worktree["path"]),
-            input_sha=str(candidate),
-            candidate_sha=str(candidate),
-            context_path=Path(review_request_artifact["payload"]["context_path"]),
-            packet=packet,
-            provider=self.review_provider,
-        )
-        normalized, worker_output, result_artifact = self._invoke_or_recover(
-            task,
-            attempt_id=attempt["id"],
-            request=request,
-        )
+        if self.configured_execution is not None:
+            implementation_executions = tuple(
+                execution
+                for execution in self.store.list_executions(task_id)
+                if execution["role"] in {"implement", "revise"}
+                and execution["status"] == "succeeded"
+            )
+            contributors = tuple(
+                self.configured_execution.contributor_from_execution(execution)
+                for execution in implementation_executions
+            )
+            configured = self._invoke_configured_or_recover(
+                task,
+                attempt_id=attempt["id"],
+                execution_id=execution_id,
+                role="review",
+                attempt=int(attempt["attempt_number"]),
+                branch=review_worktree["branch"],
+                worktree=Path(review_worktree["path"]),
+                input_sha=str(candidate),
+                candidate_sha=str(candidate),
+                context_path=Path(review_request_artifact["payload"]["context_path"]),
+                packet=packet,
+                contributors=contributors,
+            )
+            if configured.exhausted is not None:
+                return self._handle_route_exhaustion(task, configured.exhausted)
+            if configured.uncertain:
+                assert configured.artifact is not None
+                return self._handle_uncertain_invocation(task, configured.artifact)
+            assert configured.normalized is not None and configured.artifact is not None
+            normalized, worker_output, result_artifact = (
+                configured.normalized,
+                configured.worker_output,
+                configured.artifact,
+            )
+            request_invocation_id = normalized["invocation_id"]
+        else:
+            request = self._provider_request(
+                task,
+                execution_id=execution_id,
+                role="review",
+                attempt=int(attempt["attempt_number"]),
+                branch=review_worktree["branch"],
+                worktree=Path(review_worktree["path"]),
+                input_sha=str(candidate),
+                candidate_sha=str(candidate),
+                context_path=Path(review_request_artifact["payload"]["context_path"]),
+                packet=packet,
+                provider=self.review_provider,
+            )
+            normalized, worker_output, result_artifact = self._invoke_or_recover(
+                task,
+                attempt_id=attempt["id"],
+                request=request,
+            )
+            request_invocation_id = request.invocation_id
         if self.store.get_task(task_id)["state"] == TaskState.CANCELLED.value:
             return "STOP_ALL"
         if normalized["status"] != "succeeded" or worker_output is None:
+            if self.configured_execution is not None:
+                return self._block(
+                    task,
+                    evidence=[self._artifact_evidence(result_artifact, "execution_result")],
+                    reason=f"configured_review_provider_{normalized['status']}",
+                )
             return self._retry_or_block(
                 task,
                 evidence=[self._artifact_evidence(result_artifact, "execution_result")],
@@ -668,7 +823,7 @@ class TruthSliceSupervisor:
                 evidence=[self._artifact_evidence(result_artifact, "review")],
                 reason="reviewer_not_independent",
             )
-        review_execution = self._execution_by_external_id(task_id, request.invocation_id)
+        review_execution = self._execution_by_external_id(task_id, request_invocation_id)
         blocking_count = sum(1 for finding in findings if finding["blocking"])
         verdict = "APPROVED" if blocking_count == 0 else "CHANGES_REQUESTED"
         review = self.store.record_review(
@@ -870,15 +1025,48 @@ class TruthSliceSupervisor:
         packet: Mapping[str, Any],
         provider: str,
     ) -> ProviderRequest:
-        deadline = datetime.now(UTC) + timedelta(seconds=self.provider_timeout_seconds)
-        worker = WorkerInput(
+        worker = self._worker_input(
+            task,
+            execution_id=execution_id,
+            timeout_seconds=self.provider_timeout_seconds,
+            role=role,
+            attempt=attempt,
+            branch=branch,
+            worktree=worktree,
+            input_sha=input_sha,
+            candidate_sha=candidate_sha,
+            packet=packet,
+        )
+        return ProviderRequest(
+            f"invoke-{execution_id}",
+            worker,
+            provider,
+            output_path=worktree / task["required_report"]["relative_path"],
+        )
+
+    def _worker_input(
+        self,
+        task: Mapping[str, Any],
+        *,
+        execution_id: str,
+        timeout_seconds: float,
+        role: str,
+        attempt: int,
+        branch: str,
+        worktree: Path,
+        input_sha: str,
+        candidate_sha: str | None,
+        packet: Mapping[str, Any],
+    ) -> WorkerInput:
+        deadline = datetime.now(UTC) + timedelta(seconds=timeout_seconds)
+        return WorkerInput(
             execution_id=execution_id,
             task=task,
             repository_path=self.repo_path,
             worktree_path=worktree,
             context_packet=packet,
             permitted_tools=("filesystem.write", "process.run") if role != "review" else (),
-            timeout_seconds=self.provider_timeout_seconds,
+            timeout_seconds=timeout_seconds,
             maximum_attempts=1,
             role=role,
             attempt=attempt,
@@ -887,12 +1075,524 @@ class TruthSliceSupervisor:
             deadline_at=deadline.isoformat().replace("+00:00", "Z"),
             branch=branch,
         )
-        return ProviderRequest(
-            f"invoke-{execution_id}",
-            worker,
-            provider,
-            output_path=worktree / task["required_report"]["relative_path"],
+
+    def _invoke_configured_or_recover(
+        self,
+        task: Mapping[str, Any],
+        *,
+        attempt_id: str,
+        execution_id: str,
+        role: str,
+        attempt: int,
+        branch: str,
+        worktree: Path,
+        input_sha: str,
+        candidate_sha: str | None,
+        context_path: Path,
+        packet: Mapping[str, Any],
+        contributors: tuple[ContributorIdentity, ...],
+    ) -> _ConfiguredCallOutcome:
+        service = self.configured_execution
+        assert service is not None
+        task_id = str(task["task_id"])
+        output_path = worktree / task["required_report"]["relative_path"]
+        artifacts = self.store.list_artifacts(task_id)
+        result_artifacts = [
+            artifact
+            for artifact in artifacts
+            if artifact["kind"] == "execution_result"
+            and artifact["payload"].get("execution_id") == execution_id
+        ]
+        if result_artifacts:
+            recovered_result = self._recover_configured_result(
+                task,
+                attempt_id=attempt_id,
+                execution_id=execution_id,
+                role=role,
+                attempt=attempt,
+                branch=branch,
+                worktree=worktree,
+                input_sha=input_sha,
+                candidate_sha=candidate_sha,
+                packet=packet,
+                output_path=output_path,
+                artifact=result_artifacts[-1],
+            )
+            assert recovered_result.normalized is not None
+            if (
+                recovered_result.normalized["status"] == "succeeded"
+                or recovered_result.normalized["status"] == "cancelled"
+                or recovered_result.normalized["failure_kind"]
+                in {"worker_blocked", "worker_failed"}
+            ):
+                return recovered_result
+
+        invocation_artifacts = [
+            artifact
+            for artifact in artifacts
+            if artifact["kind"] == "provider_invocation"
+            and artifact["payload"].get("execution_id") == execution_id
+        ]
+        snapshot_artifacts = [
+            artifact
+            for artifact in artifacts
+            if artifact["kind"] == "configuration_snapshot"
+            and artifact["payload"].get("execution_id") == execution_id
+        ]
+        if not result_artifacts and (invocation_artifacts or snapshot_artifacts):
+            preparation_artifact = (
+                self.store.get_artifact(invocation_artifacts[-1]["payload"]["snapshot_id"])
+                if invocation_artifacts
+                else snapshot_artifacts[-1]
+            )
+            if preparation_artifact is None:
+                raise RuntimeError("persisted configured invocation snapshot is missing")
+            snapshot = service.load_verified_snapshot(preparation_artifact["id"])
+            worker = self._worker_input(
+                task,
+                execution_id=execution_id,
+                timeout_seconds=float(snapshot.selection["timeout_seconds"]),
+                role=role,
+                attempt=attempt,
+                branch=branch,
+                worktree=worktree,
+                input_sha=input_sha,
+                candidate_sha=candidate_sha,
+                packet=packet,
+            )
+            request = service.provider_request_from_snapshot(
+                snapshot, worker, output_path=output_path
+            )
+            target = selected_target_from_snapshot(snapshot)
+            raw = ProviderExecutionResult(
+                NormalizedOutcome.FAILED,
+                AuditMetadata(
+                    invocation_id=snapshot.invocation_id,
+                    execution_id=execution_id,
+                    provider=target.provider_alias,
+                    provider_org=target.independence_group,
+                    model=target.native_model_id,
+                    model_class=request.model_class,
+                    adapter_version="configured-recovery/v1",
+                ),
+                failure_reason=(
+                    "invocation_outcome_missing_after_restart"
+                    if invocation_artifacts
+                    else "prepared_invocation_interrupted_before_dispatch"
+                ),
+            )
+            normalized, result_artifact = self._persist_configured_result(
+                task,
+                attempt_id=attempt_id,
+                request=request,
+                result=raw,
+                output=None,
+                snapshot=snapshot,
+                snapshot_artifact=preparation_artifact,
+                target=target,
+            )
+            return _ConfiguredCallOutcome(
+                normalized, None, result_artifact, uncertain=True
+            )
+
+        prior_failures, retry_context = self._configured_retry_history(
+            task_id, execution_id
         )
+        while True:
+            routing_request = service.routing_request(
+                execution_id=execution_id,
+                project_id=str(task["project_id"]),
+                lifecycle_role=LifecycleRole(role),
+                risk=str(task["risk"]),
+                contributors=contributors,
+                prior_failures=prior_failures,
+                retry_context=retry_context,
+            )
+            prepared = service.prepare_invocation(
+                task_id=task_id,
+                routing_request=routing_request,
+                execution_local_environment={
+                    "ORCHID_EXECUTION_ID": execution_id,
+                    "ORCHID_INVOCATION_ROLE": role,
+                },
+            )
+            if isinstance(prepared, RouteExhaustedDecision):
+                return _ConfiguredCallOutcome(None, None, None, exhausted=prepared)
+            worker = self._worker_input(
+                task,
+                execution_id=execution_id,
+                timeout_seconds=prepared.effective_timeout,
+                role=role,
+                attempt=attempt,
+                branch=branch,
+                worktree=worktree,
+                input_sha=input_sha,
+                candidate_sha=candidate_sha,
+                packet=packet,
+            )
+            invocation_payload = {
+                "contract_version": "1",
+                "invocation_id": prepared.invocation_id,
+                "execution_id": execution_id,
+                "task_id": task_id,
+                "role": role,
+                "snapshot_id": prepared.snapshot.snapshot_id,
+                "provider": prepared.selected_target.provider_alias,
+                "model": prepared.selected_target.native_model_id,
+                "cwd": str(worktree),
+                "output_path": str(output_path),
+                "deadline_at": worker.deadline_at,
+                "context_path": str(context_path),
+            }
+            invocation_path, invocation_hash = self._write_json_immutable(
+                self._task_artifacts(task_id)
+                / execution_id
+                / f"{prepared.invocation_id}-invocation.json",
+                invocation_payload,
+            )
+            self.store.record_artifact(
+                artifact_id=f"invocation-{prepared.invocation_id}",
+                task_id=task_id,
+                kind="provider_invocation",
+                stage=role,
+                sha256=invocation_hash,
+                path=str(invocation_path),
+                payload={
+                    "invocation_id": prepared.invocation_id,
+                    "execution_id": execution_id,
+                    "snapshot_id": prepared.snapshot.snapshot_id,
+                },
+            )
+            token = CancellationToken()
+            self._register_token(execution_id, token)
+            try:
+                invoked = service.invoke_prepared(
+                    prepared,
+                    worker,
+                    output_path=output_path,
+                    cancellation=token,
+                )
+            finally:
+                self._unregister_token(execution_id)
+            raw = invoked.provider_result
+            normalized, result_artifact = self._persist_configured_result(
+                task,
+                attempt_id=attempt_id,
+                request=invoked.provider_request,
+                result=raw,
+                output=raw.worker_output,
+                snapshot=prepared.snapshot,
+                snapshot_artifact=prepared.snapshot_artifact,
+                target=prepared.selected_target,
+            )
+            if (
+                normalized["status"] == "succeeded"
+                or normalized["status"] == "cancelled"
+                or normalized["failure_kind"] in {"worker_blocked", "worker_failed"}
+            ):
+                return _ConfiguredCallOutcome(
+                    normalized, raw.worker_output, result_artifact
+                )
+            prior_failures, retry_context = self._configured_retry_history(
+                task_id, execution_id
+            )
+
+    def _recover_configured_result(
+        self,
+        task: Mapping[str, Any],
+        *,
+        attempt_id: str,
+        execution_id: str,
+        role: str,
+        attempt: int,
+        branch: str,
+        worktree: Path,
+        input_sha: str,
+        candidate_sha: str | None,
+        packet: Mapping[str, Any],
+        output_path: Path,
+        artifact: Mapping[str, Any],
+    ) -> _ConfiguredCallOutcome:
+        service = self.configured_execution
+        assert service is not None
+        snapshot_id = artifact["payload"].get("snapshot_id")
+        if not isinstance(snapshot_id, str):
+            raise RuntimeError("configured execution result has no snapshot reference")
+        snapshot = service.load_verified_snapshot(snapshot_id)
+        target = selected_target_from_snapshot(snapshot)
+        worker = self._worker_input(
+            task,
+            execution_id=execution_id,
+            timeout_seconds=target.timeout_seconds,
+            role=role,
+            attempt=attempt,
+            branch=branch,
+            worktree=worktree,
+            input_sha=input_sha,
+            candidate_sha=candidate_sha,
+            packet=packet,
+        )
+        request = service.provider_request_from_snapshot(
+            snapshot, worker, output_path=output_path
+        )
+        payload = self._read_json_hashed(Path(artifact["path"]), artifact["sha256"])
+        if any(
+            (
+                payload.get("invocation_id") != snapshot.invocation_id,
+                payload.get("execution_id") != execution_id,
+                payload.get("task_id") != task["task_id"],
+                payload.get("role") != role,
+                payload.get("provider") != target.provider_alias,
+                payload.get("provider_org") != target.independence_group,
+                payload.get("model") != target.native_model_id,
+            )
+        ):
+            raise RuntimeError("persisted configured execution result identity mismatch")
+        output = None
+        report = payload["worker_report"]
+        if Path(report["path"]).resolve() != output_path.resolve():
+            raise RuntimeError("persisted configured worker report path mismatch")
+        if report["schema_valid"]:
+            output = validate_worker_output(
+                self._read_json_hashed(Path(report["path"]), report["sha256"]),
+                request,
+            )
+        execution = self._execution_by_external_id(
+            str(task["task_id"]), snapshot.invocation_id, required=False
+        )
+        if execution is None:
+            execution = self.store.record_execution(
+                str(task["task_id"]),
+                attempt_id,
+                role=role,
+                status=payload["status"],
+                provider=target.provider_alias,
+                provider_org=target.independence_group,
+                model=target.native_model_id,
+                external_id=snapshot.invocation_id,
+                input_sha=input_sha,
+                output_sha=payload["observed_head_sha"],
+                metadata={
+                    "execution_result_id": payload["execution_result_id"],
+                    "execution_result_path": str(artifact["path"]),
+                    "execution_result_sha256": artifact["sha256"],
+                    "worker_report_path": report["path"],
+                    "failure_kind": payload["failure_kind"],
+                },
+                started_at=payload["started_at"],
+                finished_at=payload["finished_at"],
+            )
+        snapshot_artifact = self.store.get_artifact(snapshot.snapshot_id)
+        if snapshot_artifact is None:
+            raise RuntimeError("configured recovery snapshot artifact is missing")
+        service.attach_verified_snapshot(execution["id"], snapshot, snapshot_artifact)
+        return _ConfiguredCallOutcome(dict(payload), output, dict(artifact))
+
+    def _persist_configured_result(
+        self,
+        task: Mapping[str, Any],
+        *,
+        attempt_id: str,
+        request: ProviderRequest,
+        result: ProviderExecutionResult,
+        output: WorkerOutput | None,
+        snapshot: Any,
+        snapshot_artifact: Mapping[str, Any],
+        target: Any,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        service = self.configured_execution
+        assert service is not None
+        task_id = str(task["task_id"])
+        normalized = self._normalized_payload(
+            task,
+            request,
+            result,
+            output,
+            provider=target.provider_alias,
+            provider_org=target.independence_group,
+            model=target.native_model_id,
+            adapter_version=f"configured:{target.adapter_alias}",
+        )
+        result_path, result_hash = self._write_json_immutable(
+            self._task_artifacts(task_id)
+            / request.worker.execution_id
+            / f"{request.invocation_id}-execution-result.json",
+            normalized,
+        )
+        artifact = self.store.record_artifact(
+            artifact_id=f"execution-result-{request.invocation_id}",
+            task_id=task_id,
+            kind="execution_result",
+            stage=request.worker.role,
+            git_sha=normalized["observed_head_sha"],
+            sha256=result_hash,
+            path=str(result_path),
+            payload={
+                "status": normalized["status"],
+                "failure_kind": normalized["failure_kind"],
+                "execution_id": request.worker.execution_id,
+                "invocation_id": request.invocation_id,
+                "snapshot_id": snapshot.snapshot_id,
+            },
+        )
+        execution = self._execution_by_external_id(
+            task_id, request.invocation_id, required=False
+        )
+        if execution is None:
+            execution = self.store.record_execution(
+                task_id,
+                attempt_id,
+                role=request.worker.role,
+                status=normalized["status"],
+                provider=target.provider_alias,
+                provider_org=target.independence_group,
+                model=target.native_model_id,
+                external_id=request.invocation_id,
+                input_sha=request.worker.input_sha,
+                output_sha=normalized["observed_head_sha"],
+                metadata={
+                    "execution_result_id": normalized["execution_result_id"],
+                    "execution_result_path": str(result_path),
+                    "execution_result_sha256": result_hash,
+                    "worker_report_path": normalized["worker_report"]["path"],
+                    "failure_kind": normalized["failure_kind"],
+                },
+                started_at=normalized["started_at"],
+                finished_at=normalized["finished_at"],
+            )
+        service.attach_verified_snapshot(execution["id"], snapshot, snapshot_artifact)
+        return normalized, artifact
+
+    def _configured_retry_history(
+        self, task_id: str, execution_id: str
+    ) -> tuple[tuple[PriorFailure, ...], RetryContext]:
+        records = []
+        for execution in self.store.list_executions(task_id):
+            metadata = execution["metadata"]
+            snapshot = metadata.get("configuration_snapshot")
+            if not isinstance(snapshot, Mapping) or snapshot.get("execution_id") != execution_id:
+                continue
+            records.append((execution, snapshot))
+        counts: dict[str, int] = {}
+        failures: list[PriorFailure] = []
+        selected_aliases: list[str] = []
+        for execution, snapshot in records:
+            selection = snapshot["selection"]
+            alias = str(selection["candidate_alias"])
+            counts[alias] = counts.get(alias, 0) + 1
+            selected_aliases.append(alias)
+            if execution["status"] == "succeeded":
+                continue
+            failures.append(
+                PriorFailure(
+                    candidate_alias=alias,
+                    failure_kind=self._routing_failure_kind(
+                        execution["metadata"].get("failure_kind")
+                    ),
+                    candidate_invocation_number=int(
+                        snapshot["retry_context"]["selected_candidate_invocation_number"]
+                    ),
+                    candidate_index=int(selection["candidate_index"]),
+                    known_terminal=True,
+                )
+            )
+        switches = sum(
+            1
+            for previous, current in zip(selected_aliases, selected_aliases[1:])
+            if previous != current
+        )
+        return tuple(failures), RetryContext(counts, switches, len(records))
+
+    @staticmethod
+    def _routing_failure_kind(failure_kind: Any) -> RoutingReasonCode:
+        return {
+            "timeout": RoutingReasonCode.TIMEOUT,
+            "provider_quota": RoutingReasonCode.CAPACITY_EXHAUSTED,
+            "provider_unavailable": RoutingReasonCode.UNAVAILABLE,
+            "cancelled": RoutingReasonCode.TRANSIENT_FAILURE,
+            "invalid_output": RoutingReasonCode.TRANSIENT_FAILURE,
+        }.get(str(failure_kind), RoutingReasonCode.TRANSIENT_FAILURE)
+
+    def _handle_route_exhaustion(
+        self, task: Mapping[str, Any], decision: RouteExhaustedDecision
+    ) -> str:
+        task_id = str(task["task_id"])
+        action_name = decision.on_exhausted_action.value
+        payload = {
+            "contract_version": "1",
+            "logical_role": decision.logical_role.value,
+            "exhausted_action": action_name,
+            "candidate_trace": to_primitive(decision.candidate_evaluation),
+            "reason_codes": sorted(
+                {
+                    reason.value
+                    for evaluation in decision.candidate_evaluation
+                    for reason in evaluation.reason_codes
+                }
+            ),
+            "recovery_required": decision.recovery_required,
+        }
+        content = canonical_json_bytes(payload)
+        artifact = self.store.record_artifact(
+            artifact_id=f"routing-exhausted-{sha256_hex(content)}",
+            task_id=task_id,
+            kind="routing_decision",
+            stage=str(self.store.get_task(task_id)["state"]).lower(),
+            sha256=sha256_hex(content),
+            payload=payload,
+        )
+        current = self.store.get_task(task_id)["state"]
+        target = {
+            "provider_wait": TaskState.PROVIDER_WAIT,
+            "block": TaskState.BLOCKED,
+            "escalate": TaskState.ESCALATED,
+        }[action_name]
+        action_kind = "BLOCK_TASK" if target is TaskState.BLOCKED else "FAIL_TASK"
+        reason = f"route_exhausted:{decision.logical_role.value}:{action_name}"
+        action = self._plan_action(
+            task_id,
+            kind=action_kind,
+            from_state=current,
+            to_state=target.value,
+            input_key=artifact["id"],
+            reason_code=reason,
+            evidence=[self._artifact_evidence(artifact, "execution_result")],
+            details=payload,
+        )
+        self.store.transition_task(
+            task_id,
+            target,
+            evidence=[self._artifact_evidence(artifact, "execution_result")],
+            reason=reason,
+        )
+        self.store.finish_action(action["idempotency_key"])
+        self._after_transition(target)
+        return reason
+
+    def _handle_uncertain_invocation(
+        self, task: Mapping[str, Any], artifact: Mapping[str, Any]
+    ) -> str:
+        task_id = str(task["task_id"])
+        current = self.store.get_task(task_id)["state"]
+        reason = "uncertain_provider_invocation"
+        action = self._plan_action(
+            task_id,
+            kind="FAIL_TASK",
+            from_state=current,
+            to_state=TaskState.ESCALATED.value,
+            input_key=str(artifact["id"]),
+            reason_code=reason,
+            evidence=[self._artifact_evidence(artifact, "execution_result")],
+        )
+        self.store.transition_task(
+            task_id,
+            TaskState.ESCALATED,
+            evidence=[self._artifact_evidence(artifact, "execution_result")],
+            reason=reason,
+        )
+        self.store.finish_action(action["idempotency_key"])
+        self._after_transition(TaskState.ESCALATED)
+        return reason
 
     def _invoke_or_recover(
         self,

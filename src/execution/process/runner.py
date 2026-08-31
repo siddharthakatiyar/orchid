@@ -102,6 +102,7 @@ class LocalProcessRunner:
         cwd: str | Path | None = None,
         timeout_seconds: float | None = None,
         environment: Mapping[str, str] | None = None,
+        inherit_ambient_environment: bool = True,
         run_id: str | None = None,
     ) -> ProcessHandle:
         """Start a command and immediately return its PID, handles, and log paths."""
@@ -130,10 +131,15 @@ class LocalProcessRunner:
         started_at = datetime.now(UTC).isoformat()
         started_monotonic = time.monotonic()
         try:
+            child_environment = (
+                ({**os.environ, **environment} if environment is not None else None)
+                if inherit_ambient_environment
+                else dict(environment or {})
+            )
             process = subprocess.Popen(
                 argv,
                 cwd=str(resolved_cwd) if resolved_cwd is not None else None,
-                env={**os.environ, **environment} if environment is not None else None,
+                env=child_environment,
                 stdin=subprocess.DEVNULL,
                 stdout=stdout_stream,
                 stderr=stderr_stream,

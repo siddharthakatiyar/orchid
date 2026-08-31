@@ -7,6 +7,13 @@ from .runner import (
     ProcessResult,
     ProcessState,
 )
+from execution.environment import (
+    CredentialSource,
+    EnvironmentBuildError,
+    ExplicitEnvironmentCredentialSource,
+    build_child_environment,
+    get_selected_credentials,
+)
 
 __all__ = [
     "LocalProcessRunner",
@@ -14,4 +21,9 @@ __all__ = [
     "ProcessHandle",
     "ProcessResult",
     "ProcessState",
+    "CredentialSource",
+    "EnvironmentBuildError",
+    "ExplicitEnvironmentCredentialSource",
+    "build_child_environment",
+    "get_selected_credentials",
 ]

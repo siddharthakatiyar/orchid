@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
@@ -336,15 +337,15 @@ def _selected_target_matches(
     )
 
 
-def invoke_selected_target(
+def provider_request_for_selected_target(
     composition: ConfiguredMockComposition,
     selected_target: SelectedExecutionTarget,
     worker_input: WorkerInput,
-    cancellation: CancellationToken | None = None,
     *,
     invocation_id: str,
-) -> ProviderExecutionResult:
-    """Adapt a resolver target to the frozen gateway request without changing worker contracts."""
+    output_path: str | Path | None = None,
+) -> ProviderRequest:
+    """Contain the temporary ``cheap`` compatibility token at the configured bridge."""
 
     route_key = f"{selected_target.logical_role.value}:{selected_target.candidate_alias}"
     route = composition.active_routes.get(route_key)
@@ -360,13 +361,37 @@ def invoke_selected_target(
     configured_worker = replace(
         worker_input, timeout_seconds=selected_target.timeout_seconds
     )
-    request = ProviderRequest(
+    return ProviderRequest(
         invocation_id=invocation_id,
         worker=configured_worker,
         provider_name=selected_target.provider_alias,
         model_class="cheap",
+        output_path=output_path,
     )
-    result = composition.gateway.invoke(request, cancellation)
+
+
+def invoke_selected_target(
+    composition: ConfiguredMockComposition,
+    selected_target: SelectedExecutionTarget,
+    worker_input: WorkerInput,
+    cancellation: CancellationToken | None = None,
+    *,
+    invocation_id: str,
+    output_path: str | Path | None = None,
+    child_environment: Mapping[str, str] | None = None,
+) -> ProviderExecutionResult:
+    """Adapt a resolver target to the frozen gateway request without changing worker contracts."""
+
+    request = provider_request_for_selected_target(
+        composition,
+        selected_target,
+        worker_input,
+        invocation_id=invocation_id,
+        output_path=output_path,
+    )
+    result = composition.gateway.invoke(
+        request, cancellation, child_environment=child_environment
+    )
     if (
         result.audit.provider != selected_target.provider_alias
         or result.audit.provider_org != selected_target.independence_group
@@ -399,4 +424,5 @@ __all__ = [
     "build_mock_composition",
     "deterministic_mock_factory",
     "invoke_selected_target",
+    "provider_request_for_selected_target",
 ]

@@ -847,6 +847,26 @@ class StateStore:
             expected = {
                 "configuration_snapshot": snapshot_payload,
                 "configuration_snapshot_artifact": artifact_reference,
+                "configuration_snapshot_id": artifact_id,
+                "configuration_snapshot_artifact_id": artifact_id,
+                "configuration_snapshot_artifact_hash": artifact_sha256,
+                "resolved_config_hash": snapshot_payload.get("resolved_config_hash"),
+                "selected_profile": snapshot_payload.get("selected_profile"),
+                "logical_role": snapshot_payload.get("logical_role"),
+                "engine_alias": snapshot_payload.get("selection", {}).get("engine_alias"),
+                "provider_alias": snapshot_payload.get("selection", {}).get("provider_alias"),
+                "configured_independence_group": snapshot_payload.get("selection", {}).get(
+                    "independence_group"
+                ),
+                "model_alias": snapshot_payload.get("selection", {}).get("model_alias"),
+                "native_model_id": snapshot_payload.get("selection", {}).get(
+                    "native_model_id"
+                ),
+                "billing_mode": snapshot_payload.get("selection", {}).get("billing_mode"),
+                "candidate_alias": snapshot_payload.get("selection", {}).get(
+                    "candidate_alias"
+                ),
+                "candidate_trace": snapshot_payload.get("candidate_evaluation"),
             }
             for key, value in expected.items():
                 if key in metadata and metadata[key] != value:
