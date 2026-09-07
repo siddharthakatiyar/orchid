@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from hashlib import sha256
 import sys
 from pathlib import Path
 
@@ -45,6 +47,15 @@ for _ in range(5):
 payload = {key: [] for key in schema['required']}
 payload.update(status='completed', summary='\n'.join(summaries), escalation=None,
                input_sha=inputs['base_sha'], head_sha=inputs['candidate_sha'])
+if mode == 'wrong_sha': payload['head_sha'] = 'f' * 40
+if mode == 'short_sha': payload['head_sha'] = inputs['candidate_sha'][:12]
+if mode == 'null_sha': payload['head_sha'] = None
+if mode == 'missing_summary': payload['summary'] = summaries[0]
+if mode == 'incorrect_summary': payload['summary'] = payload['summary'].replace('cedar', 'oak')
+if mode == 'finding': payload['findings'] = [{'entries': [{'key': 'issue', 'value_json': '"A genuine issue must be preserved"'}, {'key': 'severity', 'value_json': '"high"'}]}]
+if mode == 'tests_claim': payload['tests_run'] = [{'entries': [{'key': 'command', 'value_json': '"pytest"'}]}]
+if mode == 'escalation': payload['escalation'] = {'entries': [{'key': 'reason', 'value_json': '"Need more access"'}]}
+if mode == 'historical': payload = json.loads(Path(os.environ['SMOKE_REPLAY_PATH']).read_text())
 if mode == 'invalid': del payload['summary']
 if mode == 'unexpected': (worktree/'unexpected.txt').write_text('unexpected')
 if mode == 'replaced':
@@ -190,3 +201,71 @@ def test_qualification_changed_after_manifest_prevents_spawn(tmp_path, monkeypat
     assert smoke.runner.handle is None
     assert retained is None and not smoke.output_path.exists()
     assert 'codex_launch_binding_changed' in failures
+
+
+@pytest.mark.parametrize('mode,reason', [
+    ('wrong_sha', 'native inspected revision mismatch'),
+    ('short_sha', 'native inspected revision mismatch'),
+    ('null_sha', 'native inspected revision mismatch'),
+    ('missing_summary', 'fixture summary mismatch'),
+    ('incorrect_summary', 'fixture summary mismatch'),
+    ('finding', 'unexpected findings in clean inspection fixture'),
+    ('tests_claim', 'inspection claimed unrelated work'),
+    ('escalation', 'inspection not completed without escalation'),
+])
+def test_native_semantics_are_independent_of_structural_success(tmp_path, mode, reason):
+    smoke = _prepared(tmp_path)
+    result, failures, retained = run_readonly_smoke(smoke, child_environment={'SMOKE_FAKE_MODE': mode})
+    assert result.outcome is NormalizedOutcome.SUCCESS
+    assert failures == (reason,)
+    assert retained is not None
+    native = json.loads((smoke.manifest_path.parent/'final-output.json').read_text())
+    if mode == 'finding':
+        assert dict(result.worker_output.findings[0]) == {'issue': 'A genuine issue must be preserved', 'severity': 'high'}
+        assert json.loads(smoke.output_path.read_text())['findings'] == [dict(result.worker_output.findings[0])]
+    if mode in {'wrong_sha', 'short_sha', 'null_sha'}:
+        assert native['head_sha'] != smoke.request.worker.candidate_sha
+        assert result.worker_output.head_sha == smoke.request.worker.candidate_sha
+
+
+def test_exact_historical_native_failure_replayed_through_complete_harness(tmp_path):
+    fixture = Path('tests/fixtures/codex/phase2a3d-native-failure.json').resolve()
+    data = fixture.read_bytes()
+    assert sha256(data).hexdigest() == 'ea7af59032c6fac562f7b4b776021d52ffb5a0f62ad124b209a342de3e94afdd'
+    historical = json.loads(data)
+    smoke = _prepared(tmp_path)
+    # Preserve every original response field. Bind its original input identity to
+    # the replay request, while the inspected candidate remains the fresh repo HEAD.
+    smoke.request = replace(smoke.request, worker=replace(smoke.request.worker, input_sha=historical['input_sha']))
+    result, failures, retained = run_readonly_smoke(smoke, child_environment={
+        'SMOKE_FAKE_MODE': 'historical', 'SMOKE_REPLAY_PATH': str(fixture),
+    })
+    assert result.outcome is NormalizedOutcome.SUCCESS
+    assert failures == ('native inspected revision mismatch', 'unexpected findings in clean inspection fixture')
+    assert (smoke.manifest_path.parent/'final-output.json').read_text() == json.dumps(historical)
+    assert len(result.worker_output.findings) == 2
+    assert historical['head_sha'] is None
+    assert retained is not None
+
+
+def test_prompt_and_schema_bound_before_spawn(tmp_path, monkeypatch):
+    from execution.process import LocalProcessRunner
+    smoke = _prepared(tmp_path)
+    start = LocalProcessRunner.start
+    def observe(self, argv, **kwargs):
+        intent = json.loads((smoke.authority/'invocation_intent.json').read_text())
+        verify_smoke_snapshot(store=smoke.store, snapshot=smoke.snapshot, snapshot_artifact=smoke.snapshot_artifact)
+        for ref in [intent['prompt'], intent['manifest']['schema']]:
+            data = Path(ref['path']).read_bytes()
+            assert len(data) == ref['byte_count'] and sha256(data).hexdigest() == ref['sha256']
+        prompt = Path(kwargs['stdin_path']).read_text()
+        for phrase in [smoke.request.worker.candidate_sha, 'full existing Git revision being inspected',
+                       'read-only git rev-parse HEAD', 'top-level summary string', 'alpha.txt:', 'beta.txt:',
+                       'genuine actionable review issues', 'empty findings list', 'Report genuine issues']:
+            assert phrase in prompt
+        for content in SMOKE_CONTENTS.values():
+            assert all(line not in prompt for line in content.splitlines())
+        assert not smoke.output_path.exists()
+        return start(self, argv, **kwargs)
+    monkeypatch.setattr(LocalProcessRunner, 'start', observe)
+    assert run_readonly_smoke(smoke)[1] == ()

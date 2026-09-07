@@ -257,7 +257,13 @@ class _SmokeProcessRunner(LocalProcessRunner):
                 or kwargs["environment"].get("PATH") != manifest["launch_policy"]["parent_path"]
                 or kwargs.get("inherit_ambient_environment") is not False):
             raise CodexSmokeEvidenceError("parent launch policy differs from evidence")
+        if _smoke_git(smoke.worktree, "rev-parse", "HEAD") != smoke.request.worker.candidate_sha:
+            raise CodexSmokeEvidenceError("repository inspected revision mismatch before spawn")
+        prompt_path = Path(kwargs["stdin_path"])
+        prompt_bytes = prompt_path.read_bytes()
         smoke.record("invocation_intent", {
+            "prompt": {"path": str(prompt_path), "byte_count": len(prompt_bytes),
+                       "sha256": sha256(prompt_bytes).hexdigest()},
             "snapshot_id": verified.snapshot_id, "snapshot_artifact_sha256": verified.artifact_sha256,
             "invocation_id": verified.invocation_id, "manifest": dict(manifest),
             "selected_model": smoke.target.native_model_id,
@@ -358,7 +364,9 @@ def prepare_readonly_smoke(*, root, resolved, availability, adapter_capabilities
     revision = _smoke_git(worktree, "rev-parse", "HEAD")
     ticket = {
         "task_id": "READONLY-SMOKE", "project_id": "readonly-smoke",
-        "objective": "Inspect only alpha.txt and beta.txt using read-only commands. In summary, use the labels alpha.txt: and beta.txt: and quote each file's actual two lines under its own label so the host can verify your inspection. Return the structured response through the CLI. Do not write a report file. The host adapter handles response persistence. Do not modify repository files. Do not use network, install dependencies, or inspect external files. This is inspection of the supplied fixture revision, not implementation or approval to integrate. Report only actual inspection completion; do not invent commits, tests, findings, or task lifecycle transitions.",
+        "objective": (f"The trusted inspected revision is {revision}. For this review, head_sha means the full existing Git revision being inspected, not a newly created commit or implementation. Report that exact full revision as head_sha on successful inspection; null, abbreviated, or different revisions do not pass. You may verify it with read-only git rev-parse HEAD where already permitted; do not request additional access. The supplied revision is not evidence of reading: read both authorized files. "
+            "Use the existing top-level summary string for file descriptions, with separate alpha.txt: and beta.txt: labels. findings is for genuine actionable review issues, not ordinary file descriptions. Do not invent an issue to populate findings; an empty findings list is appropriate when no genuine issue is found. Report genuine issues even if they prevent this smoke from passing. Record only commands actually executed in commands_run. No product tests or commit creation are authorized; tests_run, test_results, files_changed and commit_shas must truthfully reflect no such work. Use escalation only for an actual need, and status completed only for completed inspection, never integration approval. "
+            "Inspect only alpha.txt and beta.txt using read-only commands. In summary, use the labels alpha.txt: and beta.txt: and quote each file's actual two lines under its own label so the host can verify your inspection. Return the structured response through the CLI. Do not write a report file. The host adapter handles response persistence. Do not modify repository files. Do not use network, install dependencies, or inspect external files. This is inspection of the supplied fixture revision, not implementation or approval to integrate. Report only actual inspection completion; do not invent commits, tests, findings, or task lifecycle transitions."),
         "owned_files": [], "prohibited_files": ["**"], "frozen_interfaces": [],
         "acceptance_criteria": ["Inspect both files and give file-specific summaries"], "required_tests": [],
     }
@@ -522,6 +530,10 @@ def run_readonly_smoke(smoke: ReadOnlySmoke, *, child_environment=None):
                 invocation_id=smoke.request.invocation_id, snapshot_id=smoke.snapshot.snapshot_id)
             intent = json.loads((smoke.authority / "invocation_intent.json").read_text())
             journal = json.loads(handle.metadata_path.read_text())
+            prompt = intent["prompt"]
+            prompt_bytes = Path(prompt["path"]).read_bytes()
+            if len(prompt_bytes) != prompt["byte_count"] or sha256(prompt_bytes).hexdigest() != prompt["sha256"]:
+                failures.append("invocation prompt linkage changed")
             if manifest != intent["manifest"] or journal["command_sha256"] != intent["command_sha256"]:
                 failures.append("invocation intent linkage changed")
         parser = CodexJsonlParser(max_line_bytes=smoke.adapter.engine_config.max_event_line_bytes,
@@ -545,8 +557,12 @@ def run_readonly_smoke(smoke: ReadOnlySmoke, *, child_environment=None):
         native = json.loads((smoke.manifest_path.parent / "final-output.json").read_text())
         if native["head_sha"] != smoke.request.worker.candidate_sha:
             failures.append("native inspected revision mismatch")
-        if output.commit_shas or output.files_changed or output.test_results or output.findings:
+        if output.findings:
+            failures.append("unexpected findings in clean inspection fixture")
+        if output.commit_shas or output.files_changed or output.test_results or native["tests_run"]:
             failures.append("inspection claimed unrelated work")
+        if native["escalation"] is not None or output.status != "completed" or output.blockers:
+            failures.append("inspection not completed without escalation")
         path = smoke.authority / "worker-output.json"
         with path.open("xb") as stream:
             stream.write(data)
@@ -565,6 +581,9 @@ def run_readonly_smoke(smoke: ReadOnlySmoke, *, child_environment=None):
         expected[".orchid"] = {**expected[".orchid"], "mtime_ns": final_inventory[".orchid"]["mtime_ns"]}
     if smoke_inventory(smoke.worktree) != expected:
         failures.append("unexpected repository change")
+    inspected_revision_after = _smoke_git(smoke.worktree, "rev-parse", "HEAD")
+    if inspected_revision_after != smoke.request.worker.candidate_sha:
+        failures.append("repository inspected revision mismatch after execution")
     status = smoke.git_status()
     if status != (f"?? {SMOKE_OUTPUT}" if result.outcome is NormalizedOutcome.SUCCESS else ""):
         failures.append("unexpected Git status")
@@ -582,6 +601,8 @@ def run_readonly_smoke(smoke: ReadOnlySmoke, *, child_environment=None):
     if scan["findings"]:
         failures.append("artifact scan failed")
     smoke.record("smoke_verification", {
+        "expected_inspected_revision": smoke.request.worker.candidate_sha,
+        "repository_revision_after": inspected_revision_after,
         "passed": not failures, "failures": failures, "outcome": result.outcome.value,
         "snapshot_id": smoke.snapshot.snapshot_id, "invocation_id": smoke.request.invocation_id,
         "git_status": status, "output_sha256": retained["sha256"] if retained else None,
