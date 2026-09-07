@@ -31,7 +31,9 @@ from providers import (
     build_codex_prompt,
     build_permission_profile,
     codex_final_output_schema,
+    encode_dynamic_record,
     validate_codex_final_output,
+    validate_codex_transport_schema,
 )
 from providers.codex_permissions import permission_policy_sha256
 from providers.codex_qualification import (
@@ -40,6 +42,10 @@ from providers.codex_qualification import (
     WORKSPACE_REQUIRED_PROBES,
     permission_profile_bundle_sha256,
     sha256_file,
+)
+from providers.codex_smoke import (
+    verify_codex_invocation_manifest,
+    verify_codex_process_journal,
 )
 
 
@@ -65,6 +71,14 @@ def option(name):
 def event(payload):
     print(json.dumps(payload), flush=True)
 
+def record(payload):
+    return {
+        "entries": [
+            {"key": key, "value_json": json.dumps(payload[key], sort_keys=True, separators=(",", ":"))}
+            for key in sorted(payload)
+        ]
+    }
+
 if mode == "timeout" or mode == "cancel":
     event({"type": "thread.started", "thread_id": "thread-partial"})
     time.sleep(10)
@@ -85,13 +99,14 @@ if mode == "oversized_total":
     for index in range(50):
         event({"type": "future.event", "index": index, "payload": "x" * 128})
     raise SystemExit(0)
-if mode in {"capacity", "auth", "nonzero"}:
+if mode in {"capacity", "auth", "nonzero", "invalid_schema"}:
     code = {
         "capacity": "capacity_exhausted",
         "auth": "authentication_failed",
         "nonzero": "native_unclassified_text",
+        "invalid_schema": "invalid_json_schema",
     }[mode]
-    event({"type": "turn.failed", "error": {"code": code, "message": "unsafe native text"}})
+    event({"type": "turn.failed", "error": {"code": code, "param": "response_format.schema.commands_run.items", "message": "unsafe native text"}})
     raise SystemExit(9)
 
 event({"type": "thread.started", "thread_id": "thread-123"})
@@ -111,7 +126,7 @@ payload = {
     "status": "completed",
     "summary": "fake Codex completed",
     "files_changed": [],
-    "commands_run": [{"command": ["git", "status"]}],
+    "commands_run": [record({"command": ["git", "status"]})],
     "tests_run": [],
     "test_results": [],
     "assumptions": [],
@@ -257,6 +272,9 @@ def _engine(binary: Path, **changes) -> CodexEngineConfig:
         scratch_base_path=(
             binary.parent.parent / f"{binary.parent.name}-codex-scratch"
         ),
+        artifact_base_path=(
+            binary.parent.parent / f"{binary.parent.name}-codex-artifacts"
+        ),
         parent_home_path=binary.parent,
         trusted_runtime_paths=runtime_paths,
         qualification_path=qualification_path,
@@ -304,7 +322,10 @@ def _adapter(
     target = _target()
     configured_engine = engine or _engine(binary, **(engine_changes or {}))
     observed = capabilities or _capabilities(binary)
-    runner = LocalProcessRunner(tmp_path / "process-logs", cancellation_grace_seconds=0.05)
+    runner = LocalProcessRunner(
+        tmp_path.parent / f"{tmp_path.name}-process-logs",
+        cancellation_grace_seconds=0.05,
+    )
     adapter = CodexCliAdapter(
         selected_target=target,
         engine_config=configured_engine,
@@ -476,6 +497,7 @@ def test_prompt_contains_authoritative_scope_and_security_rules(tmp_path):
 
 def test_output_schema_is_exact_and_rejects_missing_or_extra_fields(tmp_path):
     schema = codex_final_output_schema()
+    validate_codex_transport_schema(schema)
     assert schema["additionalProperties"] is False
     required = set(schema["required"])
     assert {
@@ -504,6 +526,29 @@ def test_output_schema_is_exact_and_rejects_missing_or_extra_fields(tmp_path):
         validate_codex_final_output({key: value for key, value in payload.items() if key != "summary"}, _request(tmp_path))
     with pytest.raises(ValueError):
         validate_codex_final_output({**payload, "extra": True}, _request(tmp_path))
+
+
+def test_transport_to_worker_translation_preserves_dynamic_records(tmp_path):
+    schema = codex_final_output_schema()
+    payload = {name: [] for name in schema["required"]}
+    payload.update(
+        status="completed",
+        summary="mapped",
+        escalation=None,
+        input_sha="a" * 40,
+        head_sha="b" * 40,
+        commands_run=[encode_dynamic_record({"argv": ["git", "status"], "exit_code": 0})],
+        test_results=[encode_dynamic_record({"name": "unit", "details": {"passed": 2}})],
+    )
+    output = validate_codex_final_output(payload, _request(tmp_path), schema=schema)
+    assert dict(output.commands_executed[0]) == {
+        "argv": ["git", "status"],
+        "exit_code": 0,
+    }
+    assert dict(output.test_results[0]) == {
+        "details": {"passed": 2},
+        "name": "unit",
+    }
 
 
 def test_jsonl_parser_captures_session_turn_commands_usage_and_unknown_event():
@@ -589,6 +634,89 @@ def test_valid_fake_cli_success_through_gateway_and_no_shell(monkeypatch, tmp_pa
     ).exists()
 
 
+def test_schema_is_validated_before_process_spawn(monkeypatch, tmp_path):
+    adapter, request, environment, capture, _ = _adapter(tmp_path)
+    rejected = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["commands_run"],
+        "properties": {
+            "commands_run": {"type": "array", "items": {"type": "object"}}
+        },
+    }
+    monkeypatch.setattr(
+        "providers.codex_cli.codex_final_output_schema", lambda: rejected
+    )
+
+    outcome = adapter.invoke_raw_with_environment(
+        request, CancellationToken(), environment
+    )
+
+    assert outcome.adapter_status is AdapterStatus.MISCONFIGURED
+    assert outcome.safe_error_code == "codex_output_schema_incompatible"
+    assert not capture.exists()
+    assert not (adapter.process_runner.log_root / request.invocation_id).exists()
+
+
+def test_authoritative_schema_manifest_and_journal_are_outside_worker_roots(tmp_path):
+    adapter, request, environment, _, _ = _adapter(tmp_path)
+    outcome = adapter.invoke_raw_with_environment(
+        request, CancellationToken(), environment
+    )
+    assert outcome.adapter_status is AdapterStatus.COMPLETED
+    artifact_base = adapter.engine_config.artifact_base_path
+    scratch_base = adapter.engine_config.scratch_base_path
+    assert artifact_base is not None and scratch_base is not None
+    artifact_dir = artifact_base / request.invocation_id
+    manifest = verify_codex_invocation_manifest(
+        artifact_dir / "invocation-manifest.json",
+        invocation_id=request.invocation_id,
+        snapshot_id="cfgsnap-fake",
+    )
+    schema_path = Path(manifest["schema"]["path"])
+    argv = json.loads((tmp_path / "capture" / "argv.json").read_text())
+    assert Path(argv[argv.index("--output-schema") + 1]) == schema_path
+    assert request.worker.worktree_path not in artifact_dir.parents
+    assert scratch_base not in artifact_dir.parents
+    assert artifact_dir.stat().st_mode & 0o077 == 0
+    for path in artifact_dir.iterdir():
+        assert path.stat().st_mode & 0o077 == 0
+    verify_codex_process_journal(
+        adapter.process_runner.log_root / request.invocation_id / "process.json",
+        invocation_id=request.invocation_id,
+        snapshot_id="cfgsnap-fake",
+    )
+
+
+@pytest.mark.parametrize("exposed", ["artifact", "process"])
+def test_preflight_rejects_authoritative_artifacts_inside_worker_boundary(
+    tmp_path, exposed
+):
+    binary = _fake_binary(tmp_path)
+    engine_changes = (
+        {"artifact_base_path": tmp_path / "worker-artifacts"}
+        if exposed == "artifact"
+        else {}
+    )
+    runner_root = (
+        tmp_path / "worker-logs"
+        if exposed == "process"
+        else tmp_path.parent / f"{tmp_path.name}-safe-logs"
+    )
+    adapter = CodexCliAdapter(
+        selected_target=_target(),
+        engine_config=_engine(binary, **engine_changes),
+        capabilities=_capabilities(binary),
+        process_runner=LocalProcessRunner(runner_root),
+    )
+    result = adapter.preflight_for_request(_request(tmp_path))
+    assert result.reason_code == (
+        "codex_artifact_base_exposed"
+        if exposed == "artifact"
+        else "codex_process_artifact_exposed"
+    )
+
+
 def test_review_invocation_selects_native_read_only_profile(tmp_path):
     adapter, request, environment, capture, _ = _adapter(tmp_path, role="review")
     outcome = adapter.invoke_raw_with_environment(
@@ -628,6 +756,43 @@ def test_fake_cli_failure_modes(tmp_path, mode, expected_status, safe_code):
     assert outcome.adapter_status is expected_status
     assert outcome.safe_error_code == safe_code
     assert "unsafe native text" not in repr(outcome)
+
+
+def test_invalid_json_schema_is_deterministic_misconfiguration_with_safe_location(tmp_path):
+    adapter, request, environment, capture, target = _adapter(
+        tmp_path, mode="invalid_schema"
+    )
+    registry = ProviderRegistry()
+    registry.register("openai_primary", adapter)
+    result = ProviderGateway(registry).invoke(
+        request, selected_target=target, child_environment=environment
+    )
+
+    assert result.outcome is NormalizedOutcome.NEEDS_HUMAN
+    assert result.failure_reason == "codex_invalid_json_schema"
+    process_root = adapter.process_runner.log_root
+    assert [path.name for path in process_root.iterdir()] == [request.invocation_id]
+    diagnostic = (
+        adapter.engine_config.artifact_base_path
+        / request.invocation_id
+        / "safe-diagnostic.json"
+    )
+    assert json.loads(diagnostic.read_text(encoding="utf-8")) == {
+        "error_category": "invalid_json_schema",
+        "schema_location": "response_format.schema.commands_run.items",
+    }
+    assert capture.is_dir()
+
+
+def test_absent_native_usage_is_unreported_not_measured_zero(tmp_path):
+    adapter, request, environment, _, _ = _adapter(tmp_path, mode="nonzero")
+    outcome = adapter.invoke_raw_with_environment(
+        request, CancellationToken(), environment
+    )
+    assert outcome.native_usage.input_tokens == 0
+    assert outcome.native_usage.output_tokens == 0
+    assert outcome.native_usage.cost_usd is None
+    assert outcome.native_usage.provider_reported is False
 
 
 def test_failed_execution_retains_only_private_bounded_scratch(tmp_path):
@@ -916,7 +1081,8 @@ def test_process_journal_binds_snapshot_and_native_session_without_raw_command(t
     journal = json.loads(
         (
             tmp_path
-            / "process-logs"
+            .parent
+            / f"{tmp_path.name}-process-logs"
             / request.invocation_id
             / "process.json"
         ).read_text(encoding="utf-8")

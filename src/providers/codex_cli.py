@@ -50,11 +50,20 @@ from .codex_qualification import (
     current_qualification_facts,
     evaluate_qualification,
 )
+from .codex_schema import (
+    CodexSchemaCompatibilityError,
+    codex_transport_output_schema,
+    decode_dynamic_record,
+    decode_dynamic_record_array,
+    validate_codex_transport_response,
+    validate_codex_transport_schema,
+)
 from .outcome import AdapterArtifact, AdapterStatus, RawAdapterOutcome
 
 
 CODEX_CLI_ADAPTER_ALIAS = "codex_cli_v1"
 CODEX_CLI_ADAPTER_VERSION = "codex_cli_v1/1"
+CODEX_INVOCATION_MANIFEST_VERSION = 1
 CONTROL_PLANE_DISABLED_CODEX_FEATURES = (
     "apps",
     "auth_elicitation",
@@ -219,6 +228,7 @@ class CodexEngineConfig:
     max_total_output_bytes: int = 4 * 1024 * 1024
     max_final_output_bytes: int = 1024 * 1024
     scratch_base_path: Path | None = None
+    artifact_base_path: Path | None = None
     parent_home_path: Path | None = None
     parent_codex_home_path: Path | None = None
     trusted_runtime_paths: tuple[Path, ...] = ()
@@ -234,6 +244,13 @@ class CodexEngineConfig:
             "scratch_base_path",
             Path(self.scratch_base_path).resolve()
             if self.scratch_base_path is not None
+            else None,
+        )
+        object.__setattr__(
+            self,
+            "artifact_base_path",
+            Path(self.artifact_base_path).resolve()
+            if self.artifact_base_path is not None
             else None,
         )
         object.__setattr__(
@@ -293,6 +310,7 @@ class ParsedCodexEvents:
     native_turn_id: str | None
     usage: ProviderUsage
     error_category: str | None
+    error_location: str | None
     invalid_output_code: str | None
 
 
@@ -323,6 +341,7 @@ class CodexJsonlParser:
         self._turn_id: str | None = None
         self._usage = ProviderUsage()
         self._error_category: str | None = None
+        self._error_location: str | None = None
         self._invalid: str | None = None
 
     @property
@@ -355,6 +374,7 @@ class CodexJsonlParser:
             self._turn_id,
             self._usage,
             self._error_category,
+            self._error_location,
             self._invalid,
         )
 
@@ -407,9 +427,11 @@ class CodexJsonlParser:
             value = item.get("text", item.get("message"))
             if isinstance(value, str):
                 message = _redact_text(value[:4096], self.redaction_values)
-        category = self._extract_error_category(payload)
+        category, location = self._extract_structured_error(payload)
         if category is not None:
             self._error_category = category
+        if location is not None:
+            self._error_location = location
         usage = payload.get("usage")
         if not isinstance(usage, Mapping):
             turn_payload = payload.get("turn")
@@ -433,52 +455,53 @@ class CodexJsonlParser:
         )
 
     @staticmethod
-    def _extract_error_category(payload: Mapping[str, Any]) -> str | None:
+    def _extract_structured_error(
+        payload: Mapping[str, Any],
+    ) -> tuple[str | None, str | None]:
+        """Read only structured provider error fields, never model-authored message text."""
+
+        mappings: list[Mapping[str, Any]] = [payload]
         error = payload.get("error")
-        candidates: list[Any] = [payload.get("code"), payload.get("error_code")]
         if isinstance(error, Mapping):
-            candidates.extend((error.get("code"), error.get("type")))
+            mappings.append(error)
+            nested = error.get("error")
+            if isinstance(nested, Mapping):
+                mappings.append(nested)
+        response = payload.get("response")
+        if isinstance(response, Mapping) and isinstance(response.get("error"), Mapping):
+            mappings.append(response["error"])
+        category: str | None = None
+        candidates = [
+            item.get(key)
+            for key in ("code", "error_code")
+            for item in mappings
+        ] + [item.get("type") for item in mappings]
         for candidate in candidates:
             if isinstance(candidate, str):
                 normalized = re.sub(r"[^a-z0-9]+", "_", candidate.lower()).strip("_")
                 if normalized and _SAFE_CATEGORY.fullmatch(normalized):
-                    return normalized
-        return None
+                    if normalized == "invalid_json_schema":
+                        category = normalized
+                        break
+                    category = category or normalized
+        location: str | None = None
+        for candidate in (
+            item.get(key)
+            for item in mappings
+            for key in ("param", "path", "schema_path")
+        ):
+            if isinstance(candidate, str) and candidate and len(candidate) <= 512:
+                bounded = _redact_text(candidate, ())
+                if not any(ord(character) < 32 for character in bounded):
+                    location = bounded
+                    break
+        return category, location
 
 
 def codex_final_output_schema() -> Mapping[str, Any]:
-    """Return the exact provider-native schema later translated to worker-output v1."""
+    """Compatibility alias for the exact Codex transport schema."""
 
-    string_array = {"type": "array", "items": {"type": "string"}}
-    object_array = {"type": "array", "items": {"type": "object"}}
-    properties: dict[str, Any] = {
-        "status": {"type": "string", "enum": ["completed", "blocked", "failed"]},
-        "summary": {"type": "string", "minLength": 1},
-        "files_changed": string_array,
-        "commands_run": object_array,
-        "tests_run": object_array,
-        "test_results": object_array,
-        "assumptions": string_array,
-        "risks": string_array,
-        "acceptance_criteria": string_array,
-        "escalation": {"type": ["object", "null"]},
-        "input_sha": {"type": "string"},
-        "head_sha": {"type": ["string", "null"]},
-        "commit_shas": string_array,
-        "requirements_addressed": string_array,
-        "findings": object_array,
-        "blockers": string_array,
-        "open_questions": string_array,
-    }
-    return MappingProxyType(
-        {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "type": "object",
-            "additionalProperties": False,
-            "required": list(properties),
-            "properties": properties,
-        }
-    )
+    return codex_transport_output_schema()
 
 
 def _plain(value: Any) -> Any:
@@ -490,43 +513,25 @@ def _plain(value: Any) -> Any:
 
 
 def validate_codex_final_output(
-    payload: Any, request: ProviderRequest
+    payload: Any,
+    request: ProviderRequest,
+    *,
+    schema: Mapping[str, Any] | None = None,
 ) -> WorkerOutput:
-    schema = codex_final_output_schema()
-    properties = set(schema["properties"])
-    if not isinstance(payload, Mapping) or set(payload) != properties:
-        raise ValueError("Codex final output fields do not match the required schema")
-    if payload["status"] not in {"completed", "blocked", "failed"}:
-        raise ValueError("Codex final output status is invalid")
-    if not isinstance(payload["summary"], str) or not payload["summary"].strip():
+    transport_schema = schema or codex_final_output_schema()
+    validate_codex_transport_response(payload, transport_schema)
+    if not payload["summary"].strip():
         raise ValueError("Codex final output summary is required")
-    string_arrays = (
-        "files_changed",
-        "assumptions",
-        "risks",
-        "acceptance_criteria",
-        "commit_shas",
-        "requirements_addressed",
-        "blockers",
-        "open_questions",
-    )
-    object_arrays = ("commands_run", "tests_run", "test_results", "findings")
-    if any(
-        not isinstance(payload[name], list)
-        or not all(isinstance(item, str) for item in payload[name])
-        for name in string_arrays
-    ):
-        raise ValueError("Codex final output string-array field is invalid")
-    if any(
-        not isinstance(payload[name], list)
-        or not all(isinstance(item, Mapping) for item in payload[name])
-        for name in object_arrays
-    ):
-        raise ValueError("Codex final output object-array field is invalid")
-    if payload["escalation"] is not None and not isinstance(payload["escalation"], Mapping):
-        raise ValueError("Codex final output escalation is invalid")
     if payload["input_sha"] != request.worker.input_sha:
         raise ValueError("Codex final output input SHA does not match")
+    commands = decode_dynamic_record_array(payload["commands_run"], path="$.commands_run")
+    # These transport-only fields are decoded and checked even though worker-output v1 has no
+    # corresponding slots. This prevents malformed or duplicate-key data from being ignored.
+    decode_dynamic_record_array(payload["tests_run"], path="$.tests_run")
+    tests = decode_dynamic_record_array(payload["test_results"], path="$.test_results")
+    findings = decode_dynamic_record_array(payload["findings"], path="$.findings")
+    if payload["escalation"] is not None:
+        decode_dynamic_record(payload["escalation"], path="$.escalation")
     expected_head = (
         request.worker.candidate_sha
         if request.worker.role == "review"
@@ -539,15 +544,15 @@ def validate_codex_final_output(
         status=str(payload["status"]),
         summary=str(payload["summary"]),
         files_changed=tuple(payload["files_changed"]),
-        commands_executed=tuple(payload["commands_run"]),
-        test_results=tuple(payload["test_results"]),
+        commands_executed=commands,
+        test_results=tests,
         assumptions=tuple(payload["assumptions"]),
         unresolved_risks=tuple(payload["risks"]),
         input_sha=payload["input_sha"],
         head_sha=expected_head,
         commit_shas=tuple(payload["commit_shas"]),
         requirements_addressed=tuple(payload["requirements_addressed"]),
-        findings=tuple(payload["findings"]),
+        findings=findings,
         blockers=tuple(payload["blockers"]),
         open_questions=tuple(payload["open_questions"]),
     )
@@ -779,6 +784,56 @@ def _artifact(path: Path, *, redacted: bool = False) -> AdapterArtifact:
     )
 
 
+def _inside(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _private_artifact_directory(
+    *,
+    base_path: Path,
+    invocation_id: str,
+    worktree_path: Path,
+    scratch_base_path: Path,
+) -> Path:
+    """Create a fresh parent-owned artifact directory outside worker authority."""
+
+    base = Path(base_path)
+    worktree = Path(worktree_path).resolve(strict=True)
+    scratch_base = Path(scratch_base_path).resolve(strict=True)
+    if not base.is_absolute():
+        raise CodexPermissionError(
+            "codex_artifact_base_invalid", "artifact base must be absolute"
+        )
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    base = base.resolve(strict=True)
+    stat = base.stat()
+    if stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
+        raise CodexPermissionError(
+            "codex_artifact_base_unsafe",
+            "artifact base must be control-plane-owned and private",
+        )
+    if _inside(base, worktree) or _inside(base, scratch_base) or _inside(scratch_base, base):
+        raise CodexPermissionError(
+            "codex_artifact_base_exposed",
+            "authoritative artifacts must be outside worktree and scratch roots",
+        )
+    directory = base / invocation_id
+    try:
+        directory.mkdir(mode=0o700)
+    except OSError as error:
+        raise CodexPermissionError(
+            "codex_artifact_directory_unavailable",
+            "fresh authoritative artifact directory is unavailable",
+        ) from error
+    return directory
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    with path.open("xb") as stream:
+        stream.write(data)
+    path.chmod(0o600)
+
+
 class CodexCliAdapter:
     """Real argv-only Codex CLI adapter behind the raw provider protocol."""
 
@@ -865,6 +920,7 @@ class CodexCliAdapter:
             capability.supports_local_account_with_execution_scoped_permissions,
             config.network_isolated,
             config.scratch_base_path is not None,
+            config.artifact_base_path is not None,
             bool(config.trusted_runtime_paths),
         )
         if not all(required):
@@ -910,6 +966,33 @@ class CodexCliAdapter:
         if qualification_path == worktree or worktree in qualification_path.parents:
             return PreflightResult(
                 "misconfigured", "codex_qualification_inside_worktree"
+            )
+        artifact_base = self.engine_config.artifact_base_path
+        scratch_base = self.engine_config.scratch_base_path
+        assert artifact_base is not None and scratch_base is not None
+        if (
+            _inside(artifact_base, worktree)
+            or _inside(worktree, artifact_base)
+            or _inside(artifact_base, scratch_base)
+            or _inside(scratch_base, artifact_base)
+        ):
+            return PreflightResult(
+                "misconfigured", "codex_artifact_base_exposed"
+            )
+        process_log_root = self.process_runner.log_root.resolve()
+        if (
+            _inside(process_log_root, worktree)
+            or _inside(worktree, process_log_root)
+            or _inside(process_log_root, scratch_base)
+            or _inside(scratch_base, process_log_root)
+        ):
+            return PreflightResult(
+                "misconfigured", "codex_process_artifact_exposed"
+            )
+        process_log_stat = process_log_root.stat()
+        if process_log_stat.st_uid != os.geteuid() or process_log_stat.st_mode & 0o077:
+            return PreflightResult(
+                "misconfigured", "codex_process_artifact_unsafe"
             )
         loaded = self._qualification_evidence_and_facts()
         if isinstance(loaded, PreflightResult):
@@ -1041,6 +1124,14 @@ class CodexCliAdapter:
                 AdapterStatus.MISCONFIGURED,
                 safe_error_code="codex_selected_snapshot_missing",
             )
+        schema = _plain(codex_final_output_schema())
+        try:
+            validate_codex_transport_schema(schema)
+        except CodexSchemaCompatibilityError:
+            return self._simple_raw(
+                AdapterStatus.MISCONFIGURED,
+                safe_error_code="codex_output_schema_incompatible",
+            )
         for relative in (
             Path(".codex/config.toml"),
             Path(".codex/plugins"),
@@ -1070,44 +1161,6 @@ class CodexCliAdapter:
                 AdapterStatus.MISCONFIGURED,
                 safe_error_code=error.code,
             )
-        artifact_dir = (
-            request.worker.worktree_path
-            / ".orchid"
-            / "codex"
-            / request.invocation_id
-        )
-        try:
-            artifact_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
-        except OSError:
-            return self._simple_raw(
-                AdapterStatus.MISCONFIGURED,
-                safe_error_code="codex_artifact_directory_unavailable",
-            )
-        prompt_path = artifact_dir / "prompt.txt"
-        manifest_path = artifact_dir / "context-manifest.json"
-        schema_path = artifact_dir / "output-schema.json"
-        final_path = artifact_dir / "final-output.json"
-        manifest = _plain(
-            request.worker.context_packet.get(
-                "context_manifest", request.worker.context_packet
-            )
-        )
-        schema = _plain(codex_final_output_schema())
-        manifest_path.write_text(
-            json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
-        schema_path.write_text(
-            json.dumps(schema, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
-        prompt_path.write_text(
-            build_codex_prompt(
-                request,
-                context_manifest_path=manifest_path,
-                output_schema_path=schema_path,
-                final_output_path=final_path,
-            ),
-            encoding="utf-8",
-        )
         try:
             permission_profile = build_permission_profile(
                 lifecycle_role=request.worker.role,
@@ -1131,12 +1184,44 @@ class CodexCliAdapter:
                     "codex_qualification_profile_mismatch",
                     "generated profile differs from qualified policy",
                 )
+            assert self.engine_config.artifact_base_path is not None
+            artifact_dir = _private_artifact_directory(
+                base_path=self.engine_config.artifact_base_path,
+                invocation_id=request.invocation_id,
+                worktree_path=request.worker.worktree_path,
+                scratch_base_path=self.engine_config.scratch_base_path,
+            )
+            prompt_path = artifact_dir / "prompt.txt"
+            context_path = artifact_dir / "context-manifest.json"
+            schema_path = artifact_dir / "output-schema.json"
+            final_path = artifact_dir / "final-output.json"
+            invocation_manifest_path = artifact_dir / "invocation-manifest.json"
+            context_manifest = _plain(
+                request.worker.context_packet.get(
+                    "context_manifest", request.worker.context_packet
+                )
+            )
+            context_bytes = (
+                json.dumps(context_manifest, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
+            schema_bytes = (
+                json.dumps(schema, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
+            _write_private(context_path, context_bytes)
+            _write_private(schema_path, schema_bytes)
+            prompt_bytes = build_codex_prompt(
+                request,
+                context_manifest_path=context_path,
+                output_schema_path=schema_path,
+                final_output_path=final_path,
+            ).encode("utf-8")
+            _write_private(prompt_path, prompt_bytes)
             command = build_codex_command(
                 selected_target=self.selected_target,
                 lifecycle_role=request.worker.role,
                 worktree_path=request.worker.worktree_path,
                 prompt_path=prompt_path,
-                context_manifest_path=manifest_path,
+                context_manifest_path=context_path,
                 output_schema_path=schema_path,
                 final_output_path=final_path,
                 sandbox_policy=None,
@@ -1145,10 +1230,39 @@ class CodexCliAdapter:
                 permission_profile=permission_profile,
                 resume_session_id=resume_session_id,
             )
+            invocation_manifest = {
+                "invocation_manifest_version": CODEX_INVOCATION_MANIFEST_VERSION,
+                "invocation_id": request.invocation_id,
+                "selected_snapshot_id": snapshot_id,
+                "permission_profile": permission_profile.name,
+                "permission_policy_sha256": permission_profile.policy_sha256,
+                "schema": {
+                    "byte_count": len(schema_bytes),
+                    "path": str(schema_path),
+                    "sha256": sha256(schema_bytes).hexdigest(),
+                },
+                "context_manifest": {
+                    "byte_count": len(context_bytes),
+                    "path": str(context_path),
+                    "sha256": sha256(context_bytes).hexdigest(),
+                },
+                "final_output_path": str(final_path),
+            }
+            _write_private(
+                invocation_manifest_path,
+                (json.dumps(invocation_manifest, indent=2, sort_keys=True) + "\n").encode(
+                    "utf-8"
+                ),
+            )
         except CodexPermissionError as error:
             return self._simple_raw(
                 AdapterStatus.MISCONFIGURED,
                 safe_error_code=error.code,
+            )
+        except OSError:
+            return self._simple_raw(
+                AdapterStatus.MISCONFIGURED,
+                safe_error_code="codex_artifact_write_failed",
             )
         except ValueError:
             return self._simple_raw(
@@ -1239,9 +1353,28 @@ class CodexCliAdapter:
                 safe_error_code=parsed.invalid_output_code,
                 **common,
             )
+        if final_path.exists():
+            try:
+                final_path.chmod(0o600)
+            except OSError:
+                return RawAdapterOutcome(
+                    AdapterStatus.INVALID_OUTPUT,
+                    safe_error_code="codex_final_output_permissions_invalid",
+                    **common,
+                )
         if result.state is not ProcessState.SUCCEEDED:
             status, safe_code = self._failed_status(parsed.error_category)
-            return RawAdapterOutcome(status, safe_error_code=safe_code, **common)
+            diagnostic = self._structured_error_diagnostic(
+                artifact_dir,
+                category=parsed.error_category,
+                location=parsed.error_location,
+            )
+            return RawAdapterOutcome(
+                status,
+                safe_error_code=safe_code,
+                diagnostic_artifact=diagnostic,
+                **common,
+            )
         if not final_path.is_file():
             return RawAdapterOutcome(
                 AdapterStatus.INVALID_OUTPUT,
@@ -1255,8 +1388,16 @@ class CodexCliAdapter:
                 **common,
             )
         try:
+            if schema_path.read_bytes() != schema_bytes:
+                return RawAdapterOutcome(
+                    AdapterStatus.INVALID_OUTPUT,
+                    safe_error_code="codex_output_schema_changed",
+                    **common,
+                )
             final_payload = json.loads(final_path.read_text(encoding="utf-8"))
-            worker_output = validate_codex_final_output(final_payload, request)
+            worker_output = validate_codex_final_output(
+                final_payload, request, schema=schema
+            )
             request.output_path.parent.mkdir(parents=True, exist_ok=True)
             request.output_path.write_text(
                 json.dumps(worker_output.to_dict(), indent=2, sort_keys=True) + "\n",
@@ -1332,8 +1473,33 @@ class CodexCliAdapter:
         return offset + len(data)
 
     @staticmethod
+    def _structured_error_diagnostic(
+        artifact_dir: Path,
+        *,
+        category: str | None,
+        location: str | None,
+    ) -> AdapterArtifact | None:
+        if category != "invalid_json_schema":
+            return None
+        path = artifact_dir / "safe-diagnostic.json"
+        payload = {
+            "error_category": "invalid_json_schema",
+            "schema_location": location,
+        }
+        try:
+            _write_private(
+                path,
+                (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            )
+            return _artifact(path, redacted=True)
+        except OSError:
+            return None
+
+    @staticmethod
     def _failed_status(category: str | None) -> tuple[AdapterStatus, str]:
         value = category or ""
+        if value == "invalid_json_schema":
+            return AdapterStatus.MISCONFIGURED, "codex_invalid_json_schema"
         if any(marker in value for marker in ("rate_limit", "too_many_requests")):
             return AdapterStatus.RATE_LIMITED, "codex_rate_limited"
         if any(marker in value for marker in ("capacity", "usage_limit", "quota")):

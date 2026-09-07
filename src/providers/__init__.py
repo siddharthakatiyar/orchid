@@ -46,6 +46,18 @@ from .codex_qualification import (
     current_qualification_facts,
     evaluate_qualification,
 )
+from .codex_schema import (
+    CODEX_SCHEMA_DIALECT_VERSION,
+    CODEX_SCHEMA_MAX_BYTES,
+    CODEX_SCHEMA_MAX_DEPTH,
+    CodexSchemaCompatibilityError,
+    codex_transport_output_schema,
+    decode_dynamic_record,
+    decode_dynamic_record_array,
+    encode_dynamic_record,
+    validate_codex_transport_response,
+    validate_codex_transport_schema,
+)
 from .gateway import ProviderGateway
 from .mock import DeterministicMockProvider
 from .outcome import (
@@ -70,6 +82,9 @@ __all__ = [
     "CODEX_CLI_ADAPTER_VERSION",
     "CODEX_PROBE_SUITE_VERSION",
     "CODEX_QUALIFICATION_VERSION",
+    "CODEX_SCHEMA_DIALECT_VERSION",
+    "CODEX_SCHEMA_MAX_BYTES",
+    "CODEX_SCHEMA_MAX_DEPTH",
     "CONTROL_PLANE_DISABLED_CODEX_FEATURES",
     "CodexCliAdapter",
     "CodexCliCapabilities",
@@ -81,6 +96,7 @@ __all__ = [
     "CodexPermissionError",
     "CodexPermissionProfile",
     "CodexQualificationFacts",
+    "CodexSchemaCompatibilityError",
     "CompositionError",
     "ConfiguredMockAdapterIdentity",
     "ConfiguredMockComposition",
@@ -103,11 +119,17 @@ __all__ = [
     "build_permission_profile",
     "classify_adapter_outcome",
     "codex_final_output_schema",
+    "codex_transport_output_schema",
     "current_qualification_facts",
     "deterministic_mock_factory",
     "invoke_selected_target",
     "evaluate_qualification",
+    "decode_dynamic_record",
+    "decode_dynamic_record_array",
+    "encode_dynamic_record",
     "provider_request_for_selected_target",
     "validate_codex_final_output",
+    "validate_codex_transport_response",
+    "validate_codex_transport_schema",
     "validate_repository_boundary",
 ]

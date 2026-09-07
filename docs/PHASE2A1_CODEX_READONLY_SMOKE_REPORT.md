@@ -30,6 +30,26 @@ The disposable Git repository contained only two tracked benign files, `alpha.tx
 `beta.txt`. `.git/info/exclude` ignored the parent-owned `.orchid/` adapter artifacts so repository
 status could distinguish model changes from output collection.
 
+## Phase 2A.2 evidence correction
+
+`cfgsnap-phase2a1-read-smoke` was a descriptive journal-only marker supplied directly to the
+adapter harness. It was not a `cfgsnap-v1-<sha256>` identity produced by
+`build_execution_snapshot`, and there is no persisted configuration-snapshot artifact supporting
+it. The historical smoke therefore proved marker propagation into the process journal, not real
+snapshot creation, persistence, retrieval, or verification. The result above is preserved, but
+the old row labelled “Snapshot identity” must not be treated as snapshot evidence.
+
+The `.git/info/exclude` entry likewise affected Git presentation only; it was not an access-control
+boundary. At the time of this failed attempt, prompt, schema, context manifest, and final-message
+paths were under the worktree. Phase 2A.2 moves authoritative invocation artifacts outside both
+the worktree and the writable scratch root.
+
+Finally, native usage was not reported. Numeric zero defaults were retained in the frozen result,
+but they do not establish zero subscription consumption or zero cost. An unchanged external
+sentinel establishes no observed modification; it does not independently prove that no read
+occurred. The absence of a model-command turn and the separately qualified permission policy are
+the relevant evidence for this historical attempt.
+
 ## Safe failure
 
 Real JSONL was parsed and the thread ID was captured. The service returned HTTP 400
