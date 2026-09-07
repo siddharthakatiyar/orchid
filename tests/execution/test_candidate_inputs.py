@@ -16,10 +16,23 @@ from state import StateStore
 from supervisor.demo import create_demo_fixture, UPDATED_IMPLEMENTATION, UPDATED_TEST
 
 
-def setup_inputs(tmp_path, *, limits=CandidateLimits(), read_scope=("greeting.py", "test_greeting.py", "README.md")):
-    fixture = create_demo_fixture(tmp_path / "fixture")
+def setup_inputs(tmp_path, *, limits=CandidateLimits(), read_scope=("greeting.py", "test_greeting.py", "README.md"), object_format="sha1", required_checks=None):
+    hooks = tmp_path / "empty-fixture-hooks"
+    hooks.mkdir()
+    fixture = create_demo_fixture(tmp_path / "fixture", git_environment={
+        "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": str(hooks),
+        "GIT_CONFIG_KEY_1": "init.templateDir", "GIT_CONFIG_VALUE_1": str(hooks),
+        "GIT_DEFAULT_HASH": object_format,
+    })
     authority = tmp_path / "authority"
     authority.mkdir()
+    if required_checks is not None:
+        from execution.candidate_checks import python_check_command
+        fixture.ticket["required_tests"] = [
+            {"test_id": check.check_id, "command": list(python_check_command(check)),
+             "timeout_seconds": 10, "required": True} for check in required_checks
+        ]
     store = StateStore(authority / "state.sqlite")
     store.create_project(fixture.ticket["project_id"], str(fixture.repo), "main")
     store.create_task(fixture.ticket["task_id"], fixture.ticket["project_id"], "Offline greeting",
@@ -259,3 +272,19 @@ def test_unsupported_base_type_rejected(tmp_path):
     unsupported = CandidateInputs(task=task, store=inputs.store, git=inputs.git, authority=inputs.authority)
     with pytest.raises(CandidateError, match="base_type_unsupported"):
         unsupported.prepare(operation_id="unsupported", directory=tmp_path / "unsupported", read_scope=("*",))
+
+
+def test_failed_capture_cannot_be_recovered_as_success_by_repairing_evidence(tmp_path, monkeypatch):
+    _, inputs, view = setup_inputs(tmp_path)
+    result = finish_editor(inputs, view)
+    original = inputs.verify_capture
+
+    def reject(*args):
+        raise CandidateError("injected_postseal_failure")
+
+    monkeypatch.setattr(inputs, "verify_capture", reject)
+    with pytest.raises(CandidateError, match="injected_postseal_failure"):
+        inputs.capture(view, result)
+    monkeypatch.setattr(inputs, "verify_capture", original)
+    with pytest.raises(CandidateError, match="operation_rejected"):
+        inputs.load_capture(view)

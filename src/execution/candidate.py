@@ -198,7 +198,7 @@ def read_trusted_file(path: Path, limit: int) -> bytes:
         os.close(descriptor)
 
 
-def _inventory(directory: Path, limits: CandidateLimits, object_format: str):
+def _inventory(directory: Path, limits: CandidateLimits, object_format: str, *, trusted_checkout: bool = False):
     files: list[CandidateFile] = []
     directories: list[str] = []
     contents: dict[str, bytes] = {}
@@ -213,6 +213,8 @@ def _inventory(directory: Path, limits: CandidateLimits, object_format: str):
         names = []
         with os.scandir(descriptor) as entries:
             for entry in entries:
+                if trusted_checkout and not prefix and entry.name == ".git":
+                    continue
                 count += 1
                 if count > limits.max_entries:
                     raise CandidateError("candidate_count_exceeded")
@@ -221,7 +223,7 @@ def _inventory(directory: Path, limits: CandidateLimits, object_format: str):
             relative = source_path(f"{prefix}/{name}" if prefix else name, limits)
             info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):
-                if stat.S_IMODE(info.st_mode) not in {0o700, 0o755}:
+                if not trusted_checkout and stat.S_IMODE(info.st_mode) not in {0o700, 0o755}:
                     raise CandidateError("candidate_mode_unsupported")
                 directories.append(relative)
                 child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
@@ -235,7 +237,7 @@ def _inventory(directory: Path, limits: CandidateLimits, object_format: str):
                     os.close(child)
             else:
                 data, info = _read_file(descriptor, name, min(limits.max_file_bytes, limits.max_total_bytes - total))
-                if stat.S_IMODE(info.st_mode) not in {0o644, 0o755}:
+                if not trusted_checkout and stat.S_IMODE(info.st_mode) not in {0o644, 0o755}:
                     raise CandidateError("candidate_mode_unsupported")
                 total += len(data)
                 digest = sha256_hex(data)
@@ -328,7 +330,10 @@ class CandidateInputs:
             raise CandidateError("candidate_manifest_mismatch")
 
     def base_files(self) -> tuple[CandidateFile, ...]:
-        base = self.task["base_sha"]
+        return self.revision_files(self.task["base_sha"])
+
+    def revision_files(self, base: str) -> tuple[CandidateFile, ...]:
+        """Read a full pinned revision for independent post-finalization inspection."""
         commit = self.git.read_object(base, "commit", limit=self.limits.manifest_bytes)
         first = commit.split(b"\n", 1)[0]
         if not first.startswith(b"tree "):
@@ -441,6 +446,8 @@ class CandidateInputs:
                 or journal["control_plane_invocation_id"] != view.operation_id
                 or journal["selected_snapshot_id"] != view.sha256
                 or journal["cwd"] != view.directory
+                or journal["state"] != result.state.value
+                or recovered.pid != result.pid or recovered.pgid != result.pid
                 or journal["result"] != LocalProcessRunner._result_json(result)
                 or result.run_id != view.operation_id):
             raise CandidateError("candidate_editor_evidence_uncertain")
@@ -456,6 +463,10 @@ class CandidateInputs:
         if self.store.get_artifact(self._artifact_id(view.operation_id, "rejection")):
             raise CandidateError("candidate_operation_rejected")
         terminal = self._terminal(view, result)
+        self.persist(view.operation_id, "editor-terminal", {
+            "journal_path": str(result.metadata_path), "journal_sha256": terminal,
+            "process_result": LocalProcessRunner._result_json(result),
+        })
         staging = self.authority / "captures" / view.operation_id
         staging.mkdir(mode=0o700)
         try:
@@ -495,9 +506,28 @@ class CandidateInputs:
                          "source_sha256": view.sha256, "stage": "capture", "reason": code})
             raise
 
+    def verify_editor(self, view: SourceView, capture: CapturedCandidate) -> None:
+        artifact = self.store.get_artifact(self._artifact_id(view.operation_id, "editor-terminal"))
+        if artifact is None:
+            raise CandidateError("candidate_editor_evidence_missing")
+        evidence = artifact["payload"]
+        self.verify_record(view.operation_id, "editor-terminal", evidence)
+        payload = dict(evidence["process_result"])
+        for name in ("stdout_path", "stderr_path", "metadata_path"):
+            payload[name] = Path(payload[name])
+        payload["state"] = ProcessState(payload["state"])
+        result = ProcessResult(**payload)
+        if (str(result.metadata_path) != evidence["journal_path"]
+                or evidence["journal_sha256"] != capture.terminal_journal_sha256
+                or self._terminal(view, result) != capture.terminal_journal_sha256):
+            raise CandidateError("candidate_editor_evidence_changed")
+
     def verify_capture(self, view: SourceView, capture: CapturedCandidate) -> dict[str, bytes]:
+        if self.store.get_artifact(self._artifact_id(view.operation_id, "rejection")) is not None:
+            raise CandidateError("candidate_operation_rejected")
         self.verify_source(view)
         self.verify_record(view.operation_id, "capture", capture)
+        self.verify_editor(view, capture)
         if (capture.operation_id != view.operation_id or capture.task_id != view.task_id
                 or capture.source_sha256 != view.sha256
                 or capture.staging != str(self.authority / "captures" / view.operation_id)):

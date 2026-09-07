@@ -12,7 +12,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from state import StateStore
 from config import (
@@ -205,7 +205,8 @@ class DemoFixture:
         )
 
 
-def create_demo_fixture(root: str | Path, *, task_id: str = "TS-0001") -> DemoFixture:
+def create_demo_fixture(root: str | Path, *, task_id: str = "TS-0001",
+                        git_environment: Mapping[str, str] | None = None) -> DemoFixture:
     """Create a clean disposable Git repository and its complete frozen ticket."""
 
     fixture_root = Path(root).resolve()
@@ -221,7 +222,7 @@ def create_demo_fixture(root: str | Path, *, task_id: str = "TS-0001") -> DemoFi
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env={
-                **os.environ,
+                **(os.environ if git_environment is None else git_environment),
                 "GIT_AUTHOR_DATE": "2026-08-31T00:00:00Z",
                 "GIT_COMMITTER_DATE": "2026-08-31T00:00:00Z",
             },

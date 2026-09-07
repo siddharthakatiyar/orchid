@@ -51,12 +51,15 @@ class CandidateGit:
         info = self.binary.stat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o6022:
             raise CandidateGitError("candidate_git_executable_untrusted")
+        self.binary_sha256 = hashlib.sha256(self.binary.read_bytes()).hexdigest()
         self.hooks = self.control / "empty-hooks"
         self.hooks.mkdir(mode=0o700, exist_ok=True)
         real_directory(self.hooks)
         self.home = self.control / "git-home"
         self.home.mkdir(mode=0o700, exist_ok=True)
         real_directory(self.home)
+        if self.text("rev-parse", "--show-ref-format") != "files":
+            raise CandidateGitError("candidate_ref_storage_unsupported")
         self.object_format = self.text("rev-parse", "--show-object-format")
         if self.object_format not in {"sha1", "sha256"}:
             raise CandidateGitError("candidate_object_format_unsupported")
@@ -74,6 +77,7 @@ class CandidateGit:
             "PATH": "/usr/bin:/bin", "HOME": str(self.home), "LC_ALL": "C",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_SYSTEM": "/dev/null",
             "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_ATTR_NOSYSTEM": "1",
             "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
         }
 
@@ -83,7 +87,7 @@ class CandidateGit:
         if not args or args[0] not in {
             "rev-parse", "cat-file", "hash-object", "read-tree", "update-index",
             "write-tree", "commit-tree", "update-ref", "show-ref", "symbolic-ref",
-            "check-ref-format",
+            "check-ref-format", "for-each-ref",
         }:
             raise CandidateGitError("candidate_git_command_not_allowed")
         environment = self.environment()
@@ -98,7 +102,7 @@ class CandidateGit:
         for setting in (f"core.hooksPath={self.hooks}", "commit.gpgSign=false",
                         "tag.gpgSign=false", "core.fsmonitor=false", "gc.auto=0",
                         "maintenance.auto=false", "credential.helper=", "diff.external=",
-                        "core.attributesFile=/dev/null"):
+                        "core.attributesFile=/dev/null", "i18n.commitEncoding=UTF-8"):
             command.extend(("-c", setting))
         result = subprocess.run(command + list(args), input=data, capture_output=True,
                                 env=environment, cwd=self.control, timeout=15, check=False)
