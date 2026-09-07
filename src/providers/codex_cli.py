@@ -512,6 +512,10 @@ def _plain(value: Any) -> Any:
     return value
 
 
+class CodexReviewRevisionError(ValueError):
+    """Terminal review evidence does not identify the assigned full revision."""
+
+
 def validate_codex_final_output(
     payload: Any,
     request: ProviderRequest,
@@ -524,6 +528,14 @@ def validate_codex_final_output(
         raise ValueError("Codex final output summary is required")
     if payload["input_sha"] != request.worker.input_sha:
         raise ValueError("Codex final output input SHA does not match")
+    if request.worker.role == "review" and payload["status"] == "completed":
+        native_head = payload["head_sha"]
+        if (
+            not isinstance(native_head, str)
+            or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", native_head) is None
+            or native_head != request.worker.candidate_sha
+        ):
+            raise CodexReviewRevisionError("codex_review_revision_invalid")
     commands = decode_dynamic_record_array(payload["commands_run"], path="$.commands_run")
     # These transport-only fields are decoded and checked even though worker-output v1 has no
     # corresponding slots. This prevents malformed or duplicate-key data from being ignored.
@@ -1422,6 +1434,12 @@ class CodexCliAdapter:
             request.output_path.write_text(
                 json.dumps(worker_output.to_dict(), indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
+            )
+        except CodexReviewRevisionError:
+            return RawAdapterOutcome(
+                AdapterStatus.INVALID_OUTPUT,
+                safe_error_code="codex_review_revision_invalid",
+                **common,
             )
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
             return RawAdapterOutcome(

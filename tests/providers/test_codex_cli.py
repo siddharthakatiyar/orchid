@@ -141,6 +141,8 @@ payload = {
     "blockers": [],
     "open_questions": [],
 }
+if mode == "replay_final":
+    payload = json.loads(Path(os.environ["FAKE_REPLAY_PATH"]).read_text())
 if mode == "extra_final_field":
     payload["unexpected"] = True
 if mode == "missing_final_field":
@@ -1419,3 +1421,23 @@ def test_genuine_codex_snapshot_and_manifest_verify_before_fake_cli_start(tmp_pa
         outcome.stdout_artifact.path.parent / "process.json",
         invocation_id=request.invocation_id, snapshot_id=snapshot.snapshot_id,
     )
+
+
+def test_preserved_passing_native_response_remains_adapter_valid(tmp_path):
+    from hashlib import sha256
+
+    fixture = Path('tests/fixtures/codex/phase2a3e-native-success.json').resolve()
+    data = fixture.read_bytes()
+    assert sha256(data).hexdigest() == '843cd31d932a3a8ffc77e8db8580a0bfdc87298a51b18cdf2bf5bae53d9c7a6c'
+    native = json.loads(data)
+    adapter, request, environment, _, _ = _adapter(tmp_path, role='review', mode='replay_final')
+    request = replace(request, worker=replace(
+        request.worker, input_sha=native['input_sha'], candidate_sha=native['head_sha']))
+    environment['FAKE_REPLAY_PATH'] = str(fixture)
+    outcome = adapter.invoke_raw_with_environment(request, CancellationToken(), environment)
+    assert outcome.adapter_status is AdapterStatus.COMPLETED
+    output = json.loads(request.output_path.read_text())
+    assert output['head_sha'] == native['head_sha']
+    assert output['findings'] == []
+    retained = adapter.engine_config.artifact_base_path / request.invocation_id / 'final-output.json'
+    assert json.loads(retained.read_text()) == native

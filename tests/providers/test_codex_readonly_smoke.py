@@ -47,6 +47,10 @@ for _ in range(5):
 payload = {key: [] for key in schema['required']}
 payload.update(status='completed', summary='\n'.join(summaries), escalation=None,
                input_sha=inputs['base_sha'], head_sha=inputs['candidate_sha'])
+if mode == 'progress': event({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': json.dumps(dict(payload, status='failed', head_sha=None))}})
+if mode in {'failed', 'blocked'}:
+    payload.update(status=mode, head_sha=None)
+    if mode == 'blocked': payload['blockers'] = ['Cannot inspect']
 if mode == 'wrong_sha': payload['head_sha'] = 'f' * 40
 if mode == 'short_sha': payload['head_sha'] = inputs['candidate_sha'][:12]
 if mode == 'null_sha': payload['head_sha'] = None
@@ -204,9 +208,6 @@ def test_qualification_changed_after_manifest_prevents_spawn(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize('mode,reason', [
-    ('wrong_sha', 'native inspected revision mismatch'),
-    ('short_sha', 'native inspected revision mismatch'),
-    ('null_sha', 'native inspected revision mismatch'),
     ('missing_summary', 'fixture summary mismatch'),
     ('incorrect_summary', 'fixture summary mismatch'),
     ('finding', 'unexpected findings in clean inspection fixture'),
@@ -223,9 +224,6 @@ def test_native_semantics_are_independent_of_structural_success(tmp_path, mode, 
     if mode == 'finding':
         assert dict(result.worker_output.findings[0]) == {'issue': 'A genuine issue must be preserved', 'severity': 'high'}
         assert json.loads(smoke.output_path.read_text())['findings'] == [dict(result.worker_output.findings[0])]
-    if mode in {'wrong_sha', 'short_sha', 'null_sha'}:
-        assert native['head_sha'] != smoke.request.worker.candidate_sha
-        assert result.worker_output.head_sha == smoke.request.worker.candidate_sha
 
 
 def test_exact_historical_native_failure_replayed_through_complete_harness(tmp_path):
@@ -240,12 +238,14 @@ def test_exact_historical_native_failure_replayed_through_complete_harness(tmp_p
     result, failures, retained = run_readonly_smoke(smoke, child_environment={
         'SMOKE_FAKE_MODE': 'historical', 'SMOKE_REPLAY_PATH': str(fixture),
     })
-    assert result.outcome is NormalizedOutcome.SUCCESS
-    assert failures == ('native inspected revision mismatch', 'unexpected findings in clean inspection fixture')
+    assert result.outcome is NormalizedOutcome.INVALID_OUTPUT
+    assert 'codex_review_revision_invalid' in failures
     assert (smoke.manifest_path.parent/'final-output.json').read_text() == json.dumps(historical)
-    assert len(result.worker_output.findings) == 2
+    assert result.worker_output is None
+    assert len(historical["findings"]) == 2
     assert historical['head_sha'] is None
-    assert retained is not None
+    assert retained is None
+    assert not smoke.output_path.exists()
 
 
 def test_prompt_and_schema_bound_before_spawn(tmp_path, monkeypatch):
@@ -269,3 +269,34 @@ def test_prompt_and_schema_bound_before_spawn(tmp_path, monkeypatch):
         return start(self, argv, **kwargs)
     monkeypatch.setattr(LocalProcessRunner, 'start', observe)
     assert run_readonly_smoke(smoke)[1] == ()
+
+
+@pytest.mark.parametrize('mode', ['wrong_sha', 'short_sha', 'null_sha'])
+def test_gateway_rejects_terminal_review_revision_before_publication(tmp_path, mode):
+    smoke = _prepared(tmp_path)
+    result, failures, retained = run_readonly_smoke(smoke, child_environment={'SMOKE_FAKE_MODE': mode})
+    assert result.outcome is NormalizedOutcome.INVALID_OUTPUT
+    assert 'codex_review_revision_invalid' in failures
+    assert result.worker_output is None and retained is None
+    assert not smoke.output_path.exists()
+    native = json.loads((smoke.manifest_path.parent/'final-output.json').read_text())
+    assert native['head_sha'] != smoke.request.worker.candidate_sha
+
+
+def test_progress_message_does_not_override_terminal_review(tmp_path):
+    smoke = _prepared(tmp_path)
+    result, failures, retained = run_readonly_smoke(smoke, child_environment={'SMOKE_FAKE_MODE': 'progress'})
+    assert result.outcome is NormalizedOutcome.SUCCESS
+    assert failures == () and retained is not None
+    assert result.worker_output.head_sha == smoke.request.worker.candidate_sha
+
+
+@pytest.mark.parametrize('mode', ['failed', 'blocked'])
+def test_unsuccessful_review_can_lack_native_revision(tmp_path, mode):
+    smoke = _prepared(tmp_path)
+    result, failures, retained = run_readonly_smoke(smoke, child_environment={'SMOKE_FAKE_MODE': mode})
+    assert result.outcome in {NormalizedOutcome.FAILED, NormalizedOutcome.NEEDS_HUMAN}
+    assert 'codex_review_revision_invalid' not in failures
+    assert result.worker_output.status == mode
+    native = json.loads((smoke.manifest_path.parent/'final-output.json').read_text())
+    assert native['head_sha'] is None
