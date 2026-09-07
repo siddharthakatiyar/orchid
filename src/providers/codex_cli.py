@@ -121,6 +121,7 @@ class CodexCliCapabilities:
     supports_login_status: bool
     observed_auth_mode: str
     available_model_ids: tuple[str, ...] = ()
+    supports_skip_git_repo_check: bool = False
     supports_ignore_rules: bool = False
     supports_approval_policy: bool = False
     supports_feature_overrides: bool = False
@@ -176,6 +177,7 @@ class CodexCliCapabilities:
             "supports_login_status": self.supports_login_status,
             "observed_auth_mode": self.observed_auth_mode,
             "available_model_ids": list(self.available_model_ids),
+            "supports_skip_git_repo_check": self.supports_skip_git_repo_check,
             "supports_ignore_rules": self.supports_ignore_rules,
             "supports_approval_policy": self.supports_approval_policy,
             "supports_feature_overrides": self.supports_feature_overrides,
@@ -633,6 +635,7 @@ def build_codex_command(
     capabilities: CodexCliCapabilities,
     permission_profile: CodexPermissionProfile | None = None,
     resume_session_id: str | None = None,
+    proposal_mode: bool = False,
 ) -> tuple[str, ...]:
     """Pure argv builder for a new or explicitly authorized resumed Codex invocation."""
 
@@ -659,10 +662,13 @@ def build_codex_command(
         )
     ):
         raise ValueError("installed Codex CLI lacks a required safe execution capability")
+    if proposal_mode and (lifecycle_role != "implement" or resume_session_id is not None
+                          or not capabilities.supports_skip_git_repo_check or permission_profile is None):
+        raise ValueError("candidate proposal requires explicit no-Git capability and permission profile")
     profile_mode = permission_profile is not None
     if profile_mode:
         assert permission_profile is not None
-        expected_profile = (
+        expected_profile = "orchid_candidate_edits_v1" if proposal_mode else (
             ORCHID_READ_ONLY_PROFILE
             if lifecycle_role == "review"
             else ORCHID_WORKSPACE_PROFILE
@@ -725,6 +731,8 @@ def build_codex_command(
     if resume_session_id is not None:
         argv.extend(("resume", resume_session_id))
     trailing: list[str] = ["--ignore-user-config", "--ignore-rules", "--strict-config"]
+    if proposal_mode:
+        trailing.append("--skip-git-repo-check")
     if profile_mode:
         assert permission_profile is not None
         for override in permission_profile.config_overrides:
@@ -1071,6 +1079,18 @@ class CodexCliAdapter:
             )
         return evidence, facts
 
+    def qualify_proposal(self, request, profile):
+        """Checkpoint B must supply operation/topology/lifetime qualification.
+
+        Historical read-only or workspace evidence never authorizes this operation.
+        There is intentionally no live-ready result at Checkpoint A.
+        """
+        return PreflightResult("misconfigured", "codex_candidate_proposal_unqualified")
+
+    def invoke_proposal(self, request, cancellation, child_environment):
+        from .codex_proposal import invoke_codex_proposal
+        return invoke_codex_proposal(self, request, cancellation, child_environment)
+
     def invoke_raw(
         self, request: ProviderRequest, cancellation: CancellationToken
     ) -> RawAdapterOutcome:
@@ -1301,70 +1321,17 @@ class CodexCliAdapter:
         if final_preflight.status != "ready" or not qualification_unchanged:
             return self._simple_raw(AdapterStatus.MISCONFIGURED,
                                     safe_error_code="codex_launch_binding_changed")
-        environment = self._isolated_environment(child_environment)
-        redaction_values = tuple(
-            child_environment.get(name, "")
-            for name in self.engine_config.credential_env_refs
-        )
-        parser = CodexJsonlParser(
-            max_line_bytes=self.engine_config.max_event_line_bytes,
-            max_total_bytes=self.engine_config.max_total_output_bytes,
-            redaction_values=redaction_values,
-        )
         try:
-            handle = self.process_runner.start(
-                command,
-                cwd=request.worker.worktree_path,
+            result, parsed, common = self._execute_cli(
+                command=command, cwd=request.worker.worktree_path,
                 timeout_seconds=request.worker.timeout_seconds,
-                environment=environment,
-                inherit_ambient_environment=False,
-                run_id=request.invocation_id,
-                stdin_path=prompt_path,
-                journal_context=ProcessJournalContext(
-                    request.invocation_id, snapshot_id
-                ),
+                invocation_id=request.invocation_id, snapshot_id=snapshot_id,
+                prompt_path=prompt_path, child_environment=child_environment,
+                cancellation=cancellation,
             )
         except ProcessExecutionError:
-            return self._simple_raw(
-                AdapterStatus.MISCONFIGURED,
-                safe_error_code="codex_process_start_failed",
-            )
-        offset = 0
-        while True:
-            offset = self._read_jsonl(handle.stdout_path, offset, parser)
-            if parser.native_session_id is not None and handle.native_session_id is None:
-                self.process_runner.record_native_session(
-                    handle, parser.native_session_id
-                )
-            result = self.process_runner.poll(handle)
-            if result is not None:
-                break
-            if cancellation.cancelled:
-                result = self.process_runner.cancel(handle)
-                break
-            time.sleep(0.01)
-        self._read_jsonl(handle.stdout_path, offset, parser)
-        parsed = parser.finalize()
-        if parsed.native_session_id is not None and handle.native_session_id is None:
-            self.process_runner.record_native_session(handle, parsed.native_session_id)
-        stdout_artifact = _artifact(result.stdout_path)
-        stderr_artifact = _artifact(result.stderr_path)
-        common = {
-            "started_at": result.started_at,
-            "completed_at": result.finished_at,
-            "exit_code": result.exit_code,
-            "termination_signal": (
-                -result.exit_code
-                if result.exit_code is not None and result.exit_code < 0
-                else None
-            ),
-            "stdout_artifact": stdout_artifact,
-            "stderr_artifact": stderr_artifact,
-            "native_session_id": parsed.native_session_id,
-            "native_turn_id": parsed.native_turn_id,
-            "native_usage": parsed.usage,
-            "native_error_category": parsed.error_category,
-        }
+            return self._simple_raw(AdapterStatus.MISCONFIGURED,
+                                    safe_error_code="codex_process_start_failed")
         if result.state is ProcessState.TIMED_OUT:
             return RawAdapterOutcome(
                 AdapterStatus.TIMED_OUT,
@@ -1461,6 +1428,69 @@ class CodexCliAdapter:
             structured_output_artifact=structured_output_artifact,
             **common,
         )
+
+    def _execute_cli(self, *, command, cwd, timeout_seconds, invocation_id,
+                     snapshot_id, prompt_path, child_environment, cancellation):
+        """Shared native CLI transport; callers own operation-specific validation."""
+        environment = self._isolated_environment(child_environment)
+        redaction_values = tuple(
+            child_environment.get(name, "")
+            for name in self.engine_config.credential_env_refs
+        )
+        parser = CodexJsonlParser(
+            max_line_bytes=self.engine_config.max_event_line_bytes,
+            max_total_bytes=self.engine_config.max_total_output_bytes,
+            redaction_values=redaction_values,
+        )
+        handle = self.process_runner.start(
+            command,
+            cwd=cwd,
+            timeout_seconds=timeout_seconds,
+            environment=environment,
+            inherit_ambient_environment=False,
+            run_id=invocation_id,
+            stdin_path=prompt_path,
+            journal_context=ProcessJournalContext(
+                invocation_id, snapshot_id
+            ),
+        )
+        offset = 0
+        while True:
+            offset = self._read_jsonl(handle.stdout_path, offset, parser)
+            if parser.native_session_id is not None and handle.native_session_id is None:
+                self.process_runner.record_native_session(
+                    handle, parser.native_session_id
+                )
+            result = self.process_runner.poll(handle)
+            if result is not None:
+                break
+            if cancellation.cancelled:
+                result = self.process_runner.cancel(handle)
+                break
+            time.sleep(0.01)
+        self._read_jsonl(handle.stdout_path, offset, parser)
+        parsed = parser.finalize()
+        if parsed.native_session_id is not None and handle.native_session_id is None:
+            self.process_runner.record_native_session(handle, parsed.native_session_id)
+        stdout_artifact = _artifact(result.stdout_path)
+        stderr_artifact = _artifact(result.stderr_path)
+        common = {
+            "started_at": result.started_at,
+            "completed_at": result.finished_at,
+            "exit_code": result.exit_code,
+            "termination_signal": (
+                -result.exit_code
+                if result.exit_code is not None and result.exit_code < 0
+                else None
+            ),
+            "stdout_artifact": stdout_artifact,
+            "stderr_artifact": stderr_artifact,
+            "native_session_id": parsed.native_session_id,
+            "native_turn_id": parsed.native_turn_id,
+            "native_usage": parsed.usage,
+            "native_error_category": parsed.error_category,
+        }
+        return result, parsed, common
 
     def _isolated_environment(
         self, child_environment: Mapping[str, str]

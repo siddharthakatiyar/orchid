@@ -1,0 +1,101 @@
+"""Configured proposal → admission → trusted candidate, outside lifecycle dispatch."""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
+
+from config import AdapterCapabilityView, RouteExhaustedDecision, build_ready_availability_view
+from config.schema import LogicalRole
+from execution.environment import ExplicitEnvironmentCredentialSource
+from execution.process import LocalProcessRunner
+from execution.candidate import CandidateError
+from execution.candidate_checks import run_candidate_checks
+from execution.candidate_finalize import CandidateFinalizer, CommitIdentity
+from providers import ProviderGateway, build_mock_composition
+from providers.codex_cli import CodexCliAdapter
+from providers.outcome import AdapterStatus
+from providers.proposal import ProposalRequest
+from supervisor.configured_execution import ConfiguredExecutionService, PreparedInvocation
+
+
+@dataclass(frozen=True)
+class PreparedCandidateProposal:
+    request: ProposalRequest
+    prepared: PreparedInvocation
+    gateway: ProviderGateway
+    adapter: CodexCliAdapter
+
+
+def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capabilities,
+                               context=b'{}', process_environment=None):
+    """Use the genuine loader result, resolver, environment builder and persisted snapshot.
+
+    Only an explicit smoke-only config with one implementation target is accepted.
+    Production routing and the ordinary completed-worker invocation remain untouched.
+    """
+    active = [(key, role) for key, role in resolved.config.roles.items() if role.enabled]
+    if len(active) != 1 or active[0][0] is not LogicalRole.IMPLEMENTATION_WORKER:
+        raise CandidateError("proposal_smoke_config_required")
+    role = active[0][1]
+    if (len(role.selection.candidate_order) != 1 or role.selection.fallback_on
+            or role.retries.max_invocations_per_candidate != 1
+            or role.retries.max_total_invocations != 1 or role.retries.max_candidate_switches != 0
+            or role.retries.retryable_failure_kinds):
+        raise CandidateError("proposal_single_invocation_required")
+    adapters = AdapterCapabilityView(frozenset({"codex_cli_v1"}))
+    availability = build_ready_availability_view(resolved.config, adapters)
+    composition = build_mock_composition(resolved, adapter_factories={}, mock_plans={})
+    service = ConfiguredExecutionService(resolved=resolved, availability=availability,
+        adapter_capabilities=adapters, composition=composition, store=inputs.store,
+        clock=lambda: datetime.now(UTC), invocation_id_generator=lambda _: source.operation_id,
+        credential_source=ExplicitEnvironmentCredentialSource(), process_environment=process_environment or {})
+    routing = service.routing_request(execution_id=f"exec-{source.operation_id}", project_id=source.project_id,
+                                     lifecycle_role="implement", risk=inputs.task["risk"])
+    prepared = service.prepare_invocation(task_id=source.task_id, routing_request=routing)
+    if (isinstance(prepared, RouteExhaustedDecision)
+            or prepared.selected_target.adapter_alias != "codex_cli_v1"
+            or prepared.selected_target.billing_mode.value != "subscription"
+            or prepared.selected_target.credential_env_refs):
+        raise CandidateError("proposal_local_codex_route_unavailable")
+    engine = replace(engine_config, artifact_base_path=inputs.authority / "native",
+                     scratch_base_path=Path(source.directory).parent / "scratch")
+    runner = LocalProcessRunner(inputs.authority / "proposal-process", cancellation_grace_seconds=.2)
+    adapter = CodexCliAdapter(selected_target=prepared.selected_target, engine_config=engine,
+                             capabilities=capabilities, process_runner=runner)
+    composition.registry.register(prepared.selected_target.provider_alias, adapter)
+    request = ProposalRequest(inputs, source, prepared.snapshot, context)
+    request.verify()
+    return PreparedCandidateProposal(request, prepared, composition.gateway, adapter)
+
+
+def run_candidate_proposal(operation, *, checks, check_runner=None, cancellation=None):
+    """At most one generation; a failed or uncertain proposal never reaches capture."""
+    request, prepared = operation.request, operation.prepared
+    inputs, source = request.inputs, request.source
+    if inputs.store.get_artifact(inputs._artifact_id(source.operation_id, "proposal-intent")) is not None:
+        return {"status": "invocation_already_attempted"}
+    outcome = operation.gateway.invoke_proposal(request, cancellation, selected_target=prepared.selected_target,
+                                                child_environment=prepared.child_environment)
+    if (outcome.raw.adapter_status is not AdapterStatus.COMPLETED or outcome.proposal is None
+            or outcome.proposal.status != "proposed" or outcome.process is None):
+        if inputs.store.get_artifact(inputs._artifact_id(source.operation_id, "proposal-rejection")) is None:
+            inputs.persist(source.operation_id, "proposal-rejection", {
+                "status": outcome.raw.adapter_status.value,
+                "reason": outcome.raw.safe_error_code or "proposal_not_proposed",
+                "snapshot_id": request.snapshot.snapshot_id, "source_sha256": source.sha256})
+        return {"status": "proposal_rejected", "outcome": outcome}
+    capture = inputs.capture(source, outcome.process, claimed_changes=outcome.proposal.files_changed)
+    admission = inputs.admit(source, capture)
+    if not admission.accepted:
+        return {"status": "admission_rejected", "outcome": outcome, "capture": capture, "admission": admission}
+    finalizer = CandidateFinalizer(inputs)
+    receipt = finalizer.finalize(source, capture, admission, candidate_ref=finalizer.candidate_ref(source.operation_id),
+        expected_old_sha=None,
+        author=CommitIdentity("Orchid Candidate", "orchid-candidate@example.invalid", 1788134400),
+        committer=CommitIdentity("Orchid Finalizer", "orchid-finalizer@example.invalid", 1788134401))
+    verification = finalizer.verify(source, capture, admission, receipt)
+    tests = run_candidate_checks(finalizer, source, capture, admission, receipt,
+                                  directory=Path(source.directory).parent / "tested", checks=checks, runner=check_runner)
+    return {"status": "candidate_produced", "outcome": outcome, "capture": capture, "admission": admission,
+            "receipt": receipt, "verification": verification, "tests": tests}

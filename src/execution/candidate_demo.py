@@ -40,10 +40,10 @@ print("independent greeting cases passed:", len(names))
 ''', True)
 
 
-def run_candidate_demo(root: Path, *, variant: str = "good", qualification_path: Path | None = None,
-                       binary: Path | None = None, launcher: Path | None = None) -> dict:
-    if not root.is_absolute() or root.exists() or variant not in {"good", "weakened"}:
-        raise ValueError("candidate demo requires a fresh absolute disposable root and known variant")
+def prepare_candidate_fixture(root: Path, *, operation_id: str):
+    """Shared pinned greeting task/source preparation for deterministic and native proposals."""
+    if not root.is_absolute() or root.exists():
+        raise ValueError("candidate fixture requires a fresh absolute disposable root")
     root.mkdir(mode=0o700, parents=True)
     authority = root / "authority"
     authority.mkdir(mode=0o700)
@@ -71,9 +71,18 @@ def run_candidate_demo(root: Path, *, variant: str = "good", qualification_path:
     store.create_project(task["project_id"], str(fixture.repo), "main")
     store.create_task(task["task_id"], task["project_id"], "Offline candidate greeting", fixture.base_sha, contract=task)
     inputs = CandidateInputs(task=task, store=store, git=CandidateGit(fixture.repo, authority), authority=authority)
-    operation = f"phase2b1-{variant}"
-    source = inputs.prepare(operation_id=operation, directory=root / "editable",
+    source = inputs.prepare(operation_id=operation_id, directory=root / "editable",
                             read_scope=("greeting.py", "test_greeting.py", "README.md"))
+    return inputs, source
+
+
+def run_candidate_demo(root: Path, *, variant: str = "good", qualification_path: Path | None = None,
+                       binary: Path | None = None, launcher: Path | None = None) -> dict:
+    if variant not in {"good", "weakened"}:
+        raise ValueError("unknown candidate variant")
+    operation = f"phase2b1-{variant}"
+    inputs, source = prepare_candidate_fixture(root, operation_id=operation)
+    authority, store = inputs.authority, inputs.store
     implementation, tests = UPDATED_IMPLEMENTATION, UPDATED_TEST
     if variant == "weakened":
         implementation = 'def greet(name: str) -> str:\n    return "Hello, " + name.strip() + "!"\n'

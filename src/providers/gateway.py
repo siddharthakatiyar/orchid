@@ -74,6 +74,47 @@ class ProviderGateway:
         adapter = self._registry.get(provider_name)
         return adapter.identity() if adapter is not None else None
 
+    def invoke_proposal(self, request, cancellation=None, *, selected_target, child_environment):
+        """Internal proposal result only; never normalize into completed WorkerOutput."""
+        from supervisor.configured_execution import selected_target_from_snapshot
+        from .proposal import ProposalExecutionResult
+        def failure(status, code):
+            return ProposalExecutionResult(RawAdapterOutcome(
+                status, _now(), _now(), safe_error_code=code,
+                timed_out=status is AdapterStatus.TIMED_OUT,
+                cancelled=status is AdapterStatus.CANCELLED))
+        try:
+            request.verify()
+            expected = selected_target_from_snapshot(request.snapshot)
+            adapter = self._registry.get(expected.provider_alias)
+            if (selected_target != expected or adapter is None
+                    or getattr(adapter, "selected_target", None) != expected
+                    or not _selected_matches_identity(expected, adapter.identity())):
+                return failure(AdapterStatus.MISCONFIGURED, "proposal_selected_identity_mismatch")
+            invoke = getattr(adapter, "invoke_proposal", None)
+            if invoke is None:
+                return failure(AdapterStatus.MISCONFIGURED, "proposal_operation_unsupported")
+        except Exception:
+            return failure(AdapterStatus.MISCONFIGURED, "proposal_request_invalid")
+        token = cancellation or CancellationToken()
+        if token.cancelled:
+            return failure(AdapterStatus.CANCELLED, "proposal_cancelled")
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="orchid-proposal")
+        future = executor.submit(invoke, request, token, dict(child_environment))
+        try:
+            result = future.result(timeout=expected.timeout_seconds)
+        except FutureTimeout:
+            token.cancel()
+            executor.shutdown(wait=False, cancel_futures=True)
+            return failure(AdapterStatus.TIMED_OUT, "proposal_gateway_timeout")
+        except Exception:
+            executor.shutdown(wait=True, cancel_futures=True)
+            return failure(AdapterStatus.UNCERTAIN, "proposal_adapter_error")
+        executor.shutdown(wait=True, cancel_futures=True)
+        if not isinstance(result, ProposalExecutionResult):
+            return failure(AdapterStatus.INVALID_OUTPUT, "proposal_adapter_result_invalid")
+        return result
+
     def invoke(
         self,
         request: ProviderRequest,

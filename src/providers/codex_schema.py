@@ -25,6 +25,8 @@ _SUPPORTED_KEYWORDS = frozenset(
         "enum",
         "items",
         "minLength",
+        "maxLength",
+        "maxItems",
         "properties",
         "required",
         "type",
@@ -224,6 +226,10 @@ def _validate_schema_node(
     ):
         _fail("codex_schema_min_length_invalid", path, "minLength requires a non-negative integer string constraint")
 
+    for keyword, expected_type in (("maxLength", "string"), ("maxItems", "array")):
+        if keyword in node and (expected_type not in types or type(node[keyword]) is not int or node[keyword] < 0):
+            _fail("codex_schema_bound_invalid", path, "bounds require non-negative integer constraints")
+
 
 def validate_codex_transport_schema(schema: Mapping[str, Any]) -> None:
     """Fail locally when Orchid's emitted schema leaves the supported Codex dialect."""
@@ -312,9 +318,13 @@ def _validate_instance(
         for name, child in properties.items():
             _validate_instance(value[name], child, root=root, path=f"{path}.{name}", depth=depth + 1)
     if isinstance(value, list) and "array" in types:
+        if len(value) > node.get("maxItems", len(value)):
+            _fail("codex_response_array_long", path, "array exceeds maxItems")
         for index, item in enumerate(value):
             _validate_instance(item, node["items"], root=root, path=f"{path}[{index}]", depth=depth + 1)
     if isinstance(value, str):
+        if len(value) > node.get("maxLength", len(value)):
+            _fail("codex_response_string_long", path, "string exceeds maxLength")
         if value not in node.get("enum", [value]):
             _fail("codex_response_enum_invalid", path, "value is outside the closed enum")
         if len(value) < node.get("minLength", 0):

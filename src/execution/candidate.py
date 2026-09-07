@@ -442,9 +442,19 @@ class CandidateInputs:
         raw = read_trusted_file(path, 65536)
         journal = json.loads(raw)
         recovered = reconcile_process_journal(path)
+        snapshot_id = view.sha256  # Historical deterministic editor evidence only.
+        proposal_intent = self.store.get_artifact(self._artifact_id(view.operation_id, "proposal-intent"))
+        if proposal_intent is not None:
+            from providers.proposal import verify_proposal_link
+            snapshot_id = verify_proposal_link(self, view)
+            intent = proposal_intent["payload"]
+            proposal_result = self.store.get_artifact(self._artifact_id(view.operation_id, "proposal-result"))["payload"]
+            if (proposal_result["process_result"] != LocalProcessRunner._result_json(result)
+                    or journal.get("command_sha256") != intent["command_sha256"]):
+                raise CandidateError("candidate_proposal_process_mismatch")
         if (recovered.state is not ProcessRecoveryState.TERMINAL_RECORDED
                 or journal["control_plane_invocation_id"] != view.operation_id
-                or journal["selected_snapshot_id"] != view.sha256
+                or journal["selected_snapshot_id"] != snapshot_id
                 or journal["cwd"] != view.directory
                 or journal["state"] != result.state.value
                 or recovered.pid != result.pid or recovered.pgid != result.pid
