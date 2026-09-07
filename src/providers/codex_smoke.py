@@ -208,19 +208,11 @@ def smoke_inventory(worktree: Path) -> Mapping[str, Any]:
 
 def live_process_group_members(pgid: int | None) -> tuple[int, ...]:
     """Inspect Linux process identities only, excluding already-dead zombie processes."""
-    if pgid is None:
-        raise CodexSmokeEvidenceError("process group identity unavailable")
-    members = []
-    for path in Path("/proc").iterdir():
-        if not path.name.isdigit():
-            continue
-        try:
-            fields = (path / "stat").read_text().rsplit(")", 1)[1].split()
-            if int(fields[2]) == pgid and fields[0] not in {"Z", "X"}:
-                members.append(int(path.name))
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-    return tuple(sorted(members))
+    from execution.process import ProcessExecutionError, live_process_group_members as inspect_group
+    try:
+        return inspect_group(pgid)
+    except ProcessExecutionError as error:
+        raise CodexSmokeEvidenceError(str(error)) from error
 
 
 class _SmokeProcessRunner(LocalProcessRunner):

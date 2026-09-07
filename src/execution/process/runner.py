@@ -554,6 +554,23 @@ class LocalProcessRunner:
             time.sleep(0.001)
 
 
+def live_process_group_members(pgid: int | None) -> tuple[int, ...]:
+    """Inspect Linux group identities, excluding dead zombies; missing facts fail closed."""
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0:
+        raise ProcessExecutionError("process group identity unavailable")
+    members = []
+    for path in Path("/proc").iterdir():
+        if not path.name.isdigit():
+            continue
+        try:
+            fields = (path / "stat").read_text().rsplit(")", 1)[1].split()
+            if int(fields[2]) == pgid and fields[0] not in {"Z", "X"}:
+                members.append(int(path.name))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return tuple(sorted(members))
+
+
 def reconcile_process_journal(
     metadata_path: str | Path,
     *,

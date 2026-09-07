@@ -10,6 +10,7 @@ from .runner import (
     ProcessResult,
     ProcessState,
     reconcile_process_journal,
+    live_process_group_members,
 )
 from execution.environment import (
     CredentialSource,
@@ -29,6 +30,7 @@ __all__ = [
     "ProcessResult",
     "ProcessState",
     "reconcile_process_journal",
+    "live_process_group_members",
     "CredentialSource",
     "EnvironmentBuildError",
     "ExplicitEnvironmentCredentialSource",
