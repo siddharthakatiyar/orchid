@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 from dataclasses import dataclass
+from glob import has_magic
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
@@ -39,6 +40,9 @@ ORCHID_WORKSPACE_PROFILE = "orchid_workspace_only_v1"
 ORCHID_READ_ONLY_PROFILE = "orchid_read_only_v1"
 MODEL_SHELL_PATH = "/usr/bin:/bin"
 MODEL_SHELL_LOCALE = "C.UTF-8"
+PERMISSION_GLOB_SCAN_MAX_DEPTH = 64
+MAX_REPOSITORY_ENTRIES = 100_000
+MAX_AUTHORIZED_WRITE_FILES = 4_096
 
 
 class CodexPermissionError(ValueError):
@@ -145,6 +149,8 @@ def _toml_value(value: Any) -> str:
         return _toml_string(value)
     if isinstance(value, bool):
         return "true" if value else "false"
+    if type(value) is int and value >= 0:
+        return str(value)
     if isinstance(value, Mapping):
         return "{" + ",".join(
             f"{_toml_string(str(key))}={_toml_value(value[key])}"
@@ -167,7 +173,7 @@ def _path_rule(path: Path) -> str:
 def _workspace_rules(lifecycle_role: str) -> dict[str, str]:
     writable = lifecycle_role in {"implement", "revise"}
     rules = {
-        ".": "write" if writable else "read",
+        ".": "read",
         ".codex/**": "deny",
         ".env": "deny",
         ".env.*": "deny",
@@ -209,12 +215,16 @@ def permission_policy_sha256(
         )
     writable = lifecycle_role in {"implement", "revise"}
     name = ORCHID_WORKSPACE_PROFILE if writable else ORCHID_READ_ONLY_PROFILE
+    workspace_rules = _workspace_rules(lifecycle_role)
+    if writable:
+        workspace_rules["<authorized_existing_regular_files>"] = "write"
     filesystem: dict[str, Any] = {
         ":root": "deny",
         ":minimal": "read",
         ":tmpdir": "deny",
         ":slash_tmp": "deny",
-        ":workspace_roots": _workspace_rules(lifecycle_role),
+        ":workspace_roots": workspace_rules,
+        "glob_scan_max_depth": PERMISSION_GLOB_SCAN_MAX_DEPTH,
         "<scratch_root>": "write",
     }
     runtime_paths = tuple(trusted_runtime_paths)
@@ -247,6 +257,7 @@ def permission_policy_sha256(
             f"permissions.{name}={_toml_value(profile_table)}",
             'shell_environment_policy.inherit="none"',
             f"shell_environment_policy.set={_toml_value(shell)}",
+            'web_search="disabled"',
         )
     ) + "\n"
     return sha256(canonical.encode("utf-8")).hexdigest()
@@ -259,6 +270,7 @@ def build_permission_profile(
     scratch: CodexInvocationScratch,
     trusted_runtime_paths: Sequence[Path],
     git_read_paths: Sequence[Path] = (),
+    authorized_write_paths: Sequence[Path] = (),
 ) -> CodexPermissionProfile:
     """Render the exact deterministic installed-Codex permission config for one run."""
 
@@ -271,12 +283,30 @@ def build_permission_profile(
     name = ORCHID_WORKSPACE_PROFILE if writable else ORCHID_READ_ONLY_PROFILE
     extends = ":workspace" if writable else None
     workspace_rules = _workspace_rules(lifecycle_role)
+    if not writable and authorized_write_paths:
+        raise CodexPermissionError(
+            "codex_review_write_paths_forbidden",
+            "review profiles cannot receive repository write paths",
+        )
+    for path in sorted(set(Path(item) for item in authorized_write_paths)):
+        resolved = Path(path).resolve(strict=True)
+        if (
+            not resolved.is_file()
+            or resolved.is_symlink()
+            or not _inside(resolved, worktree)
+        ):
+            raise CodexPermissionError(
+                "codex_authorized_write_path_invalid",
+                "authorized writes require existing regular worktree files",
+            )
+        workspace_rules[resolved.relative_to(worktree).as_posix()] = "write"
     filesystem: dict[str, Any] = {
         ":root": "deny",
         ":minimal": "read",
         ":tmpdir": "deny",
         ":slash_tmp": "deny",
         ":workspace_roots": workspace_rules,
+        "glob_scan_max_depth": PERMISSION_GLOB_SCAN_MAX_DEPTH,
         _path_rule(scratch.root): "write",
     }
     runtime_paths = tuple(trusted_runtime_paths)
@@ -307,6 +337,7 @@ def build_permission_profile(
         f"permissions.{name}={_toml_value(profile_table)}",
         'shell_environment_policy.inherit="none"',
         f"shell_environment_policy.set={_toml_value(shell_environment)}",
+        'web_search="disabled"',
     )
     canonical = "\n".join(overrides) + "\n"
     return CodexPermissionProfile(
@@ -426,9 +457,21 @@ def validate_repository_boundary(request: Any) -> tuple[Path, ...]:
                     "codex_repository_path_invalid", f"{field} contains a non-text path"
                 )
             _validate_relative_policy_path(value, field=field)
+    entry_count = 0
     for root, directories, files in os.walk(worktree, followlinks=False):
         for name in (*directories, *files):
             candidate = Path(root) / name
+            entry_count += 1
+            if entry_count > MAX_REPOSITORY_ENTRIES:
+                raise CodexPermissionError(
+                    "codex_repository_entry_limit_exceeded",
+                    "repository exceeds the bounded permission scan entry limit",
+                )
+            if len(candidate.relative_to(worktree).parts) > PERMISSION_GLOB_SCAN_MAX_DEPTH:
+                raise CodexPermissionError(
+                    "codex_repository_depth_exceeded",
+                    "repository exceeds the qualified permission glob depth",
+                )
             if not candidate.is_symlink():
                 continue
             try:
@@ -462,6 +505,43 @@ def validate_repository_boundary(request: Any) -> tuple[Path, ...]:
             "codex_output_path_escape", "provider output escapes the assigned worktree"
         )
     return _git_read_paths(worktree, repository)
+
+
+def authorized_worktree_write_paths(request: Any) -> tuple[Path, ...]:
+    """Resolve owned-file patterns to existing regular files without granting creation rights."""
+
+    if request.worker.role not in {"implement", "revise"}:
+        return ()
+    worktree = Path(request.worker.worktree_path).resolve(strict=True)
+    selected: set[Path] = set()
+    for raw in request.worker.task.get("owned_files", ()):
+        candidates = worktree.glob(raw) if has_magic(raw) else (worktree / raw,)
+        for candidate in candidates:
+            if (
+                not candidate.exists()
+                or candidate.is_symlink()
+                or not candidate.is_file()
+            ):
+                continue
+            relative = candidate.relative_to(worktree)
+            if any(
+                part == ".git"
+                or part == ".codex"
+                or part == ".env"
+                or part.startswith(".env.")
+                for part in relative.parts
+            ):
+                raise CodexPermissionError(
+                    "codex_owned_protected_path",
+                    "owned files cannot include Git, Codex, or environment controls",
+                )
+            selected.add(candidate.resolve(strict=True))
+            if len(selected) > MAX_AUTHORIZED_WRITE_FILES:
+                raise CodexPermissionError(
+                    "codex_authorized_write_limit_exceeded",
+                    "owned files exceed the bounded exact-write limit",
+                )
+    return tuple(sorted(selected))
 
 
 @dataclass(frozen=True)
@@ -669,9 +749,13 @@ __all__ = [
     "CodexPermissionProfile",
     "MODEL_SHELL_LOCALE",
     "MODEL_SHELL_PATH",
+    "MAX_AUTHORIZED_WRITE_FILES",
+    "MAX_REPOSITORY_ENTRIES",
     "ORCHID_READ_ONLY_PROFILE",
     "ORCHID_WORKSPACE_PROFILE",
     "PERMISSION_CAPABILITY_FIELDS",
+    "PERMISSION_GLOB_SCAN_MAX_DEPTH",
+    "authorized_worktree_write_paths",
     "build_permission_profile",
     "detect_permission_capabilities",
     "permission_policy_sha256",

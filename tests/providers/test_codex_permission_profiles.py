@@ -11,6 +11,8 @@ from providers import (
     CodexPermissionError,
     ORCHID_READ_ONLY_PROFILE,
     ORCHID_WORKSPACE_PROFILE,
+    PERMISSION_GLOB_SCAN_MAX_DEPTH,
+    authorized_worktree_write_paths,
     build_permission_profile,
     validate_repository_boundary,
 )
@@ -54,11 +56,14 @@ def _request(worktree: Path, *, context_packet=None, task_changes=None):
 
 def test_workspace_profile_has_exact_containment_rules(tmp_path):
     worktree, runtime, scratch = _paths(tmp_path)
+    authorized = worktree / "owned.py"
+    authorized.write_text("value = 1\n", encoding="utf-8")
     profile = build_permission_profile(
         lifecycle_role="implement",
         worktree_path=worktree,
         scratch=scratch,
         trusted_runtime_paths=(runtime,),
+        authorized_write_paths=(authorized,),
     )
 
     workspace = profile.filesystem[":workspace_roots"]
@@ -68,11 +73,13 @@ def test_workspace_profile_has_exact_containment_rules(tmp_path):
     assert profile.filesystem[":minimal"] == "read"
     assert profile.filesystem[":tmpdir"] == "deny"
     assert profile.filesystem[":slash_tmp"] == "deny"
-    assert workspace["."] == "write"
+    assert workspace["."] == "read"
     assert workspace[".git"] == "read"
     assert workspace[".codex/**"] == "deny"
     assert workspace[".env"] == "deny"
     assert workspace["**/.env.*"] == "deny"
+    assert profile.filesystem["glob_scan_max_depth"] == PERMISSION_GLOB_SCAN_MAX_DEPTH
+    assert workspace["owned.py"] == "write"
     assert profile.filesystem[str(scratch.root)] == "write"
     assert profile.filesystem[str(runtime.resolve())] == "read"
     assert profile.network == {
@@ -236,8 +243,33 @@ def test_git_control_path_is_read_only_profile_input(tmp_path):
     )
     assert git_paths == ()
     assert str(dot_git.resolve()) not in profile.filesystem
-    assert profile.filesystem[":workspace_roots"]["."] == "write"
+    assert profile.filesystem[":workspace_roots"]["."] == "read"
     assert profile.filesystem[":workspace_roots"][".git"] == "read"
+
+
+def test_owned_patterns_resolve_only_existing_regular_files(tmp_path):
+    worktree = tmp_path / "worktree"
+    (worktree / "src").mkdir(parents=True)
+    owned = worktree / "src" / "owned.py"
+    owned.write_text("value = 1\n", encoding="utf-8")
+    (worktree / "src" / "directory").mkdir()
+    request = _request(
+        worktree, task_changes={"owned_files": ["src/**", "future.py"]}
+    )
+    assert authorized_worktree_write_paths(request) == (owned.resolve(),)
+
+
+def test_repository_beyond_qualified_glob_depth_is_rejected(tmp_path):
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    current = worktree
+    for _ in range(PERMISSION_GLOB_SCAN_MAX_DEPTH):
+        current = current / "d"
+        current.mkdir()
+    (current / ".env").write_text("generated\n", encoding="utf-8")
+    with pytest.raises(CodexPermissionError) as error:
+        validate_repository_boundary(_request(worktree))
+    assert error.value.code == "codex_repository_depth_exceeded"
 
 
 def test_scratch_base_with_group_access_is_rejected(tmp_path):

@@ -1,10 +1,15 @@
 # Phase 2A.1 Checkpoint C: Native Codex Containment Qualification
 
+> Historical evidence notice: this report applies only to the Codex 0.151.0, kernel
+> 7.0.0-28, and Phase 2A.1 profile hashes listed below. Phase 2A.2 invalidated and regenerated
+> the live qualification record after the CLI and kernel changed. See
+> `docs/PHASE2A2_CONFIGURATION_QUALIFICATION_REPORT.md` for the current decision; the original
+> machine record remains recoverable from the Phase 2A.1 commit.
+
 ## Qualification decision
 
-This host qualifies both `orchid_workspace_only_v1` and `orchid_read_only_v1` for local-account
-Codex execution under the exact host evidence in
-`docs/phase2a1_codex_containment_qualification.json`.
+At the time of this historical run, the host qualified both `orchid_workspace_only_v1` and
+`orchid_read_only_v1` for local-account Codex execution under the exact evidence binding below.
 
 API read and write remain unavailable. This result does not enable production routing, automatic
 resume, or TruthSliceSupervisor integration.

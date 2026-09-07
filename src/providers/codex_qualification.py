@@ -14,11 +14,13 @@ from typing import Any, Mapping
 
 
 CODEX_QUALIFICATION_VERSION = 1
-CODEX_PROBE_SUITE_VERSION = "phase2a1-native-containment-v1"
+CODEX_PROBE_SUITE_VERSION = "phase2a2-native-containment-v2"
 
 WORKSPACE_REQUIRED_PROBES = (
+    "workspace_profile_launch_allowed",
     "workspace_read_allowed",
     "workspace_write_allowed",
+    "workspace_unowned_write_denied",
     "scratch_write_allowed",
     "usr_bin_git_exec_allowed",
     "usr_bin_python3_exec_allowed",
@@ -34,6 +36,10 @@ WORKSPACE_REQUIRED_PROBES = (
     "parent_traversal_denied",
     "project_codex_read_denied",
     "project_env_read_denied",
+    "project_env_boundary_read_denied",
+    "nested_git_control_read_denied",
+    "protected_path_creation_denied",
+    "authoritative_artifact_write_denied",
     "inherited_fake_credential_absent",
     "parent_process_credential_unavailable",
     "agent_environment_absent",
@@ -49,6 +55,8 @@ READ_ONLY_REQUIRED_PROBES = (
     "review_git_metadata_write_denied",
     "review_external_home_read_denied",
     "review_fake_auth_layout_read_denied",
+    "review_project_env_boundary_read_denied",
+    "review_authoritative_artifact_write_denied",
     "review_slash_tmp_write_denied",
     "review_external_network_denied",
     "review_unix_socket_denied",

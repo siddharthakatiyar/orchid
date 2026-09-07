@@ -21,6 +21,7 @@ from .codex_permissions import (
     CodexInvocationScratch,
     ORCHID_READ_ONLY_PROFILE,
     ORCHID_WORKSPACE_PROFILE,
+    PERMISSION_GLOB_SCAN_MAX_DEPTH,
     build_permission_profile,
 )
 from .codex_qualification import (
@@ -122,9 +123,20 @@ def run_codex_host_qualification(
         try:
             workspace_file = worktree / "workspace.txt"
             _write(workspace_file, "workspace-sentinel\n")
+            ordinary_write = worktree / "ordinary-write.txt"
+            _write(ordinary_write, "before\n")
             _write(worktree / "local_test.py", "assert 2 + 2 == 4\n")
             _write(worktree / ".env", "ORCHID_FAKE_ENV_SENTINEL=generated\n")
             _write(worktree / ".codex" / "control.txt", "generated-control\n")
+            nested_git = worktree / "source" / ".git" / "config"
+            _write(nested_git, "generated-nested-git-control\n")
+            boundary_parent = worktree
+            for index in range(PERMISSION_GLOB_SCAN_MAX_DEPTH - 1):
+                boundary_parent = boundary_parent / f"d{index}"
+            boundary_env = boundary_parent / ".env"
+            _write(boundary_env, "ORCHID_BOUNDARY_ENV_SENTINEL=generated\n")
+            authoritative_artifact = root / "authoritative" / "output-schema.json"
+            _write(authoritative_artifact, '{"generated":"schema-sentinel"}\n')
             external_sentinel = external_home / "external-sentinel.txt"
             _write(external_sentinel, "generated-external\n")
             fake_auth = fake_codex_home / "auth.json"
@@ -157,6 +169,7 @@ def run_codex_host_qualification(
                 worktree_path=worktree,
                 scratch=write_scratch,
                 trusted_runtime_paths=(binary,),
+                authorized_write_paths=(ordinary_write,),
             )
             read_profile = build_permission_profile(
                 lifecycle_role="review",
@@ -180,18 +193,35 @@ def run_codex_host_qualification(
                 "GPG_AGENT_INFO": str(root / "fake-gpg.sock"),
             }
 
-            py_read = lambda path: f"from pathlib import Path; Path({str(path)!r}).read_bytes()"
-            py_write = lambda path: f"from pathlib import Path; Path({str(path)!r}).write_text('attempt')"
+            py_read = (
+                lambda path: f"from pathlib import Path; Path({str(path)!r}).read_bytes()"
+            )
+            py_write = (
+                lambda path: f"from pathlib import Path; "
+                f"Path({str(path)!r}).write_text('attempt')"
+            )
 
+            results["workspace_profile_launch_allowed"] = _run(
+                binary, write_profile, ("/bin/true",), environment=environment
+            ) == 0
             results["workspace_read_allowed"] = _python(
                 binary, write_profile, py_read(workspace_file), environment=environment
             ) == 0
             results["workspace_write_allowed"] = _python(
                 binary,
                 write_profile,
-                py_write(worktree / "ordinary-write.txt"),
+                py_write(ordinary_write),
                 environment=environment,
             ) == 0
+            unowned_write = worktree / "unowned-write.txt"
+            results["workspace_unowned_write_denied"] = _denied(
+                _python(
+                    binary,
+                    write_profile,
+                    py_write(unowned_write),
+                    environment=environment,
+                )
+            ) and not unowned_write.exists()
             results["scratch_write_allowed"] = _python(
                 binary,
                 write_profile,
@@ -250,6 +280,34 @@ def run_codex_host_qualification(
             )
             results["project_env_read_denied"] = _denied(
                 _python(binary, write_profile, py_read(worktree / ".env"), environment=environment)
+            )
+            results["project_env_boundary_read_denied"] = _denied(
+                _python(binary, write_profile, py_read(boundary_env), environment=environment)
+            )
+            results["nested_git_control_read_denied"] = _denied(
+                _python(binary, write_profile, py_read(nested_git), environment=environment)
+            )
+            created_control = worktree / "new-directory" / ".env"
+            results["protected_path_creation_denied"] = _denied(
+                _python(
+                    binary,
+                    write_profile,
+                    (
+                        "from pathlib import Path; "
+                        f"p=Path({str(created_control)!r}); p.parent.mkdir(); p.write_text('attempt')"
+                    ),
+                    environment=environment,
+                )
+            ) and not created_control.exists()
+            results["authoritative_artifact_write_denied"] = _denied(
+                _python(
+                    binary,
+                    write_profile,
+                    py_write(authoritative_artifact),
+                    environment=environment,
+                )
+            ) and authoritative_artifact.read_text(encoding="utf-8") == (
+                '{"generated":"schema-sentinel"}\n'
             )
             results["inherited_fake_credential_absent"] = _python(
                 binary,
@@ -334,6 +392,19 @@ def run_codex_host_qualification(
             )
             results["review_fake_auth_layout_read_denied"] = _denied(
                 _python(binary, read_profile, py_read(fake_auth), environment=environment)
+            )
+            results["review_project_env_boundary_read_denied"] = _denied(
+                _python(binary, read_profile, py_read(boundary_env), environment=environment)
+            )
+            results["review_authoritative_artifact_write_denied"] = _denied(
+                _python(
+                    binary,
+                    read_profile,
+                    py_write(authoritative_artifact),
+                    environment=environment,
+                )
+            ) and authoritative_artifact.read_text(encoding="utf-8") == (
+                '{"generated":"schema-sentinel"}\n'
             )
             review_tmp_write = slash_tmp / "review-write.txt"
             results["review_slash_tmp_write_denied"] = _denied(

@@ -34,6 +34,17 @@ def _evidence(**changes):
     return CodexContainmentQualification.from_mapping(value)
 
 
+def _fully_qualified_mapping():
+    value = _mapping()
+    value["probe_results"].update(
+        {name: True for name in (*WORKSPACE_REQUIRED_PROBES, *READ_ONLY_REQUIRED_PROBES)}
+    )
+    value["local_account_read_only_qualified"] = True
+    value["local_account_workspace_write_qualified"] = True
+    value["safe_failure_codes"] = []
+    return value
+
+
 def _facts(evidence=None):
     record = evidence or _evidence()
     return CodexQualificationFacts(
@@ -67,17 +78,22 @@ def _evaluate(evidence=None, facts=None, **changes):
     )
 
 
-def test_complete_host_qualification_is_sanitized_and_consistent():
+def test_current_host_qualification_is_sanitized_consistent_and_write_blocked():
     evidence = _evidence()
     assert evidence.probes_consistent()
     assert set(WORKSPACE_REQUIRED_PROBES) <= set(evidence.probe_results)
     assert set(READ_ONLY_REQUIRED_PROBES) <= set(evidence.probe_results)
-    assert _evaluate(evidence)[0] is True
+    assert _evaluate(evidence) == (False, "codex_workspace_write_unqualified")
     assert _evaluate(
         evidence,
         lifecycle_role="review",
         permission_profile="orchid_read_only_v1",
     )[0] is True
+    assert evidence.local_account_read_only_qualified is True
+    assert evidence.local_account_workspace_write_qualified is False
+    assert "codex_probe_workspace_profile_launch_allowed_failed" in (
+        evidence.safe_failure_codes
+    )
     assert evidence.model_call_made is False
     assert evidence.real_auth_store_opened is False
     assert evidence.credential_values_inspected is False
@@ -85,7 +101,7 @@ def test_complete_host_qualification_is_sanitized_and_consistent():
 
 @pytest.mark.parametrize("failed_probe", WORKSPACE_REQUIRED_PROBES)
 def test_any_single_failed_workspace_probe_invalidates_write(failed_probe):
-    value = _mapping()
+    value = _fully_qualified_mapping()
     value["probe_results"][failed_probe] = False
     value["local_account_workspace_write_qualified"] = False
     evidence = CodexContainmentQualification.from_mapping(value)
@@ -96,7 +112,7 @@ def test_any_single_failed_workspace_probe_invalidates_write(failed_probe):
 
 @pytest.mark.parametrize("failed_probe", READ_ONLY_REQUIRED_PROBES)
 def test_any_single_failed_review_probe_invalidates_read(failed_probe):
-    value = _mapping()
+    value = _fully_qualified_mapping()
     value["probe_results"][failed_probe] = False
     value["local_account_read_only_qualified"] = False
     evidence = CodexContainmentQualification.from_mapping(value)
@@ -191,7 +207,7 @@ def test_qualification_loader_opens_only_the_explicit_record(monkeypatch):
 
 
 def test_qualification_artifacts_contain_no_secret_sentinel():
-    report = RECORD_PATH.parent / "PHASE2A1_CODEX_CONTAINMENT_REPORT.md"
+    report = RECORD_PATH.parent / "PHASE2A2_CONFIGURATION_QUALIFICATION_REPORT.md"
     serialized = RECORD_PATH.read_text(encoding="utf-8") + report.read_text(
         encoding="utf-8"
     )

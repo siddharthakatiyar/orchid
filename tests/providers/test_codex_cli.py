@@ -624,6 +624,9 @@ def test_valid_fake_cli_success_through_gateway_and_no_shell(monkeypatch, tmp_pa
     assert "--sandbox" not in argv
     assert any(value.startswith("default_permissions=") for value in argv)
     assert any(value.startswith("permissions.orchid_workspace_only_v1=") for value in argv)
+    assert 'web_search="disabled"' in argv
+    assert "web_search_cached" not in argv
+    assert "web_search_request" not in argv
     assert "sandbox_workspace_write.network_access=false" not in argv
     assert "danger-full-access" not in argv
     assert (capture / "prompt.txt").read_text().startswith("You are one execution worker")

@@ -40,6 +40,7 @@ from .codex_permissions import (
     ORCHID_READ_ONLY_PROFILE,
     ORCHID_WORKSPACE_PROFILE,
     PERMISSION_CAPABILITY_FIELDS,
+    authorized_worktree_write_paths,
     build_permission_profile,
     permission_policy_sha256,
     validate_permission_mechanism,
@@ -89,8 +90,6 @@ CONTROL_PLANE_DISABLED_CODEX_FEATURES = (
     "standalone_web_search",
     "tool_call_mcp_elicitation",
     "tool_suggest",
-    "web_search_cached",
-    "web_search_request",
     "workspace_dependencies",
 )
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -1144,6 +1143,7 @@ class CodexCliAdapter:
                 )
         try:
             git_read_paths = validate_repository_boundary(request)
+            authorized_write_paths = authorized_worktree_write_paths(request)
         except CodexPermissionError as error:
             return self._simple_raw(
                 AdapterStatus.MISCONFIGURED,
@@ -1168,6 +1168,7 @@ class CodexCliAdapter:
                 scratch=scratch,
                 trusted_runtime_paths=self.engine_config.trusted_runtime_paths,
                 git_read_paths=git_read_paths,
+                authorized_write_paths=authorized_write_paths,
             )
             loaded = self._qualification_evidence_and_facts()
             if isinstance(loaded, PreflightResult):

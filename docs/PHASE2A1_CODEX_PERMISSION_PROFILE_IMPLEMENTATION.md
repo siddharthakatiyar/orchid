@@ -1,5 +1,10 @@
 # Phase 2A.1 Checkpoint B: Execution-Scoped Permission Profiles
 
+> Historical implementation notice: Phase 2A.2 adds bounded glob scanning and narrows the
+> implementation workspace root to read-only plus exact existing owned-file grants. On installed
+> Codex 0.153.4, that safer write shape fails closed in bubblewrap and is not write-qualified.
+> See `docs/PHASE2A2_CONFIGURATION_QUALIFICATION_REPORT.md`.
+
 ## Result
 
 The Codex adapter now prepares one deterministic native permission profile and one fresh private
