@@ -22,6 +22,7 @@ from tests.providers.test_codex_cli import _capabilities, _engine
 FAKE_INSPECTOR = r'''
 import json, os, subprocess, sys, time
 from pathlib import Path
+assert os.environ['PATH'] == '/usr/bin:/bin'
 args = sys.argv[1:]
 def option(key): return args[args.index(key)+1]
 def event(value): print(json.dumps(value), flush=True)
@@ -171,3 +172,21 @@ def test_valid_translation_with_swapped_file_summaries_is_not_smoke_success(tmp_
     assert result.outcome is NormalizedOutcome.SUCCESS
     assert failures == ('fixture summary mismatch',)
     assert retained is not None
+
+
+def test_qualification_changed_after_manifest_prevents_spawn(tmp_path, monkeypatch):
+    from providers import codex_cli
+    smoke = _prepared(tmp_path)
+    original = codex_cli._write_private
+    def changing_write(path, data):
+        original(path, data)
+        if path.name == 'invocation-manifest.json':
+            qualification = smoke.adapter.engine_config.qualification_path
+            value = json.loads(qualification.read_text())
+            value['qualified_at'] = '2021-01-01T00:00:00Z'
+            qualification.write_text(json.dumps(value))
+    monkeypatch.setattr(codex_cli, '_write_private', changing_write)
+    result, failures, retained = run_readonly_smoke(smoke)
+    assert smoke.runner.handle is None
+    assert retained is None and not smoke.output_path.exists()
+    assert 'codex_launch_binding_changed' in failures

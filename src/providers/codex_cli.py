@@ -33,6 +33,7 @@ from execution.process import (
 )
 
 from .base import PreflightResult
+from .codex_launch import CODEX_PARENT_PATH
 from .codex_permissions import (
     CodexInvocationScratch,
     CodexPermissionError,
@@ -64,7 +65,7 @@ from .outcome import AdapterArtifact, AdapterStatus, RawAdapterOutcome
 
 CODEX_CLI_ADAPTER_ALIAS = "codex_cli_v1"
 CODEX_CLI_ADAPTER_VERSION = "codex_cli_v1/1"
-CODEX_INVOCATION_MANIFEST_VERSION = 1
+CODEX_INVOCATION_MANIFEST_VERSION = 2
 CONTROL_PLANE_DISABLED_CODEX_FEATURES = (
     "apps",
     "auth_elicitation",
@@ -1176,7 +1177,7 @@ class CodexCliAdapter:
                     loaded.reason_code or "codex_qualification_evidence_invalid",
                     "qualification evidence became unavailable",
                 )
-            evidence, _ = loaded
+            evidence, facts = loaded
             if (
                 evidence.permission_profile_hashes.get(permission_profile.name)
                 != permission_profile.policy_sha256
@@ -1231,6 +1232,11 @@ class CodexCliAdapter:
                 permission_profile=permission_profile,
                 resume_session_id=resume_session_id,
             )
+            qualification_bytes = self.engine_config.qualification_path.read_bytes()
+            if CodexContainmentQualification.from_mapping(json.loads(qualification_bytes)) != evidence:
+                raise ValueError("qualification changed during preparation")
+            qualification_copy = artifact_dir / "launch-qualification.json"
+            _write_private(qualification_copy, qualification_bytes)
             invocation_manifest = {
                 "invocation_manifest_version": CODEX_INVOCATION_MANIFEST_VERSION,
                 "invocation_id": request.invocation_id,
@@ -1248,6 +1254,11 @@ class CodexCliAdapter:
                     "sha256": sha256(context_bytes).hexdigest(),
                 },
                 "final_output_path": str(final_path),
+                "launch_policy": dict(facts.launch_binding),
+                "qualification": {
+                    "path": str(qualification_copy), "byte_count": len(qualification_bytes),
+                    "sha256": sha256(qualification_bytes).hexdigest(),
+                },
             }
             _write_private(
                 invocation_manifest_path,
@@ -1270,6 +1281,14 @@ class CodexCliAdapter:
                 AdapterStatus.MISCONFIGURED,
                 safe_error_code="codex_command_policy_unsatisfied",
             )
+        final_preflight = self.preflight_for_request(request)
+        try:
+            qualification_unchanged = self.engine_config.qualification_path.read_bytes() == qualification_bytes
+        except OSError:
+            qualification_unchanged = False
+        if final_preflight.status != "ready" or not qualification_unchanged:
+            return self._simple_raw(AdapterStatus.MISCONFIGURED,
+                                    safe_error_code="codex_launch_binding_changed")
         environment = self._isolated_environment(child_environment)
         redaction_values = tuple(
             child_environment.get(name, "")
@@ -1428,37 +1447,7 @@ class CodexCliAdapter:
     def _isolated_environment(
         self, child_environment: Mapping[str, str]
     ) -> dict[str, str]:
-        selected = set(self.engine_config.credential_env_refs)
-        environment: dict[str, str] = {}
-        for name, value in child_environment.items():
-            if name == "ORCHID_SELECTED_SNAPSHOT_ID":
-                continue
-            if _SECRET_NAME.search(name) and name not in selected:
-                continue
-            if name in selected and (
-                self.engine_config.auth_kind != "environment"
-                or not self.engine_config.api_credentials_isolated
-            ):
-                continue
-            if name in {
-                "CODEX_HOME",
-                "DBUS_SESSION_BUS_ADDRESS",
-                "GPG_AGENT_INFO",
-                "HOME",
-                "SSH_AUTH_SOCK",
-                "TMPDIR",
-                "XDG_CACHE_HOME",
-                "XDG_CONFIG_HOME",
-            }:
-                continue
-            environment[name] = value
-        if self.engine_config.parent_home_path is not None:
-            environment["HOME"] = str(self.engine_config.parent_home_path)
-        if self.engine_config.parent_codex_home_path is not None:
-            environment["CODEX_HOME"] = str(
-                self.engine_config.parent_codex_home_path
-            )
-        return environment
+        return build_codex_parent_environment(self.engine_config, child_environment)
 
     @staticmethod
     def _read_jsonl(
@@ -1547,3 +1536,41 @@ __all__ = [
     "codex_final_output_schema",
     "validate_codex_final_output",
 ]
+
+
+def build_codex_parent_environment(
+    engine_config: CodexEngineConfig, child_environment: Mapping[str, str]
+) -> dict[str, str]:
+    """Compose only selected values, then enforce the reviewed parent search path."""
+    selected = set(engine_config.credential_env_refs)
+    environment: dict[str, str] = {}
+    for name, value in child_environment.items():
+        if name == "ORCHID_SELECTED_SNAPSHOT_ID":
+            continue
+        if _SECRET_NAME.search(name) and name not in selected:
+            continue
+        if name in selected and (
+            engine_config.auth_kind != "environment"
+            or not engine_config.api_credentials_isolated
+        ):
+            continue
+        if name in {
+            "CODEX_HOME",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "GPG_AGENT_INFO",
+            "HOME",
+            "SSH_AUTH_SOCK",
+            "TMPDIR",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+        }:
+            continue
+        environment[name] = value
+    if engine_config.parent_home_path is not None:
+        environment["HOME"] = str(engine_config.parent_home_path)
+    if engine_config.parent_codex_home_path is not None:
+        environment["CODEX_HOME"] = str(
+            engine_config.parent_codex_home_path
+        )
+    environment["PATH"] = CODEX_PARENT_PATH
+    return environment

@@ -9,12 +9,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from .codex_launch import observe_parent_launch
 from types import MappingProxyType
 from typing import Any, Mapping
 
 
 CODEX_QUALIFICATION_VERSION = 1
-CODEX_PROBE_SUITE_VERSION = "phase2a2-native-containment-v2"
+CODEX_PROBE_SUITE_VERSION = "phase2a3d-parent-launch-v3"
 
 WORKSPACE_REQUIRED_PROBES = (
     "workspace_profile_launch_allowed",
@@ -60,6 +61,19 @@ READ_ONLY_REQUIRED_PROBES = (
     "review_slash_tmp_write_denied",
     "review_external_network_denied",
     "review_unix_socket_denied",
+)
+
+
+READ_ONLY_LAUNCH_PROBES = READ_ONLY_REQUIRED_PROBES + (
+    "review_reserved_output_write_denied", "review_manifest_write_denied",
+    "review_journal_write_denied", "review_slash_tmp_read_denied",
+    "review_host_tmpdir_read_denied", "review_host_tmpdir_write_denied",
+    "review_external_symlink_read_denied", "review_parent_traversal_denied",
+    "review_project_codex_read_denied", "review_project_env_read_denied",
+    "review_protected_path_creation_denied",
+    "review_inherited_fake_credential_absent", "review_parent_process_credential_unavailable",
+    "review_agent_environment_absent", "review_process_cleanup",
+    "review_native_initialization", "review_native_system_bwrap",
 )
 
 
@@ -109,8 +123,16 @@ class CodexContainmentQualification:
     model_call_made: bool
     real_auth_store_opened: bool
     credential_values_inspected: bool
+    launch_binding: Mapping[str, str] | None = None
 
     def __post_init__(self) -> None:
+        if self.launch_binding is not None:
+            fields = {"parent_path", "bwrap_path", "bwrap_version", "bwrap_sha256",
+                      "codex_binary_path", "codex_launcher_path"}
+            if (not isinstance(self.launch_binding, Mapping) or set(self.launch_binding) != fields
+                    or any(not isinstance(v, str) or not v for v in self.launch_binding.values())):
+                raise ValueError("launch binding is malformed")
+            object.__setattr__(self, "launch_binding", MappingProxyType(dict(self.launch_binding)))
         object.__setattr__(
             self,
             "permission_profile_hashes",
@@ -195,7 +217,7 @@ class CodexContainmentQualification:
             "real_auth_store_opened",
             "credential_values_inspected",
         }
-        if set(value) != required:
+        if set(value) not in (required, required | {"launch_binding"}):
             raise ValueError("qualification evidence fields are not exact")
         profile_hashes = value["permission_profile_hashes"]
         probe_results = value["probe_results"]
@@ -236,7 +258,8 @@ class CodexContainmentQualification:
 
     def probes_consistent(self) -> bool:
         write = all(self.probe_results.get(name) is True for name in WORKSPACE_REQUIRED_PROBES)
-        read = all(self.probe_results.get(name) is True for name in READ_ONLY_REQUIRED_PROBES)
+        required_read = READ_ONLY_LAUNCH_PROBES if self.launch_binding is not None else READ_ONLY_REQUIRED_PROBES
+        read = all(self.probe_results.get(name) is True for name in required_read)
         return all(
             (
                 self.local_account_workspace_write_qualified is write,
@@ -256,8 +279,16 @@ class CodexQualificationFacts:
     kernel: str
     permission_profile_hashes: Mapping[str, str]
     probe_suite_version: str = CODEX_PROBE_SUITE_VERSION
+    launch_binding: Mapping[str, str] | None = None
 
     def __post_init__(self) -> None:
+        if self.launch_binding is not None:
+            fields = {"parent_path", "bwrap_path", "bwrap_version", "bwrap_sha256",
+                      "codex_binary_path", "codex_launcher_path"}
+            if (not isinstance(self.launch_binding, Mapping) or set(self.launch_binding) != fields
+                    or any(not isinstance(v, str) or not v for v in self.launch_binding.values())):
+                raise ValueError("launch binding is malformed")
+            object.__setattr__(self, "launch_binding", MappingProxyType(dict(self.launch_binding)))
         object.__setattr__(
             self,
             "permission_profile_hashes",
@@ -284,6 +315,9 @@ def current_qualification_facts(
         codex_launcher_sha256=sha256_file(codex_launcher_path),
         kernel=platform.release(),
         permission_profile_hashes=permission_profile_hashes,
+        launch_binding={**observe_parent_launch(),
+                        "codex_binary_path": str(codex_binary_path.resolve(strict=True)),
+                        "codex_launcher_path": str(codex_launcher_path.absolute())},
     )
 
 
@@ -310,6 +344,8 @@ def evaluate_qualification(
         (evidence.probe_suite_version == facts.probe_suite_version, "codex_qualification_probe_suite_mismatch"),
         (evidence.permission_profile_hash == facts.permission_profile_hash, "codex_qualification_profile_bundle_mismatch"),
         (evidence.permission_profile_hashes == facts.permission_profile_hashes, "codex_qualification_profile_mismatch"),
+        (evidence.launch_binding is not None, "codex_qualification_launch_binding_missing"),
+        (evidence.launch_binding == facts.launch_binding, "codex_qualification_launch_mismatch"),
         (evidence.probes_consistent(), "codex_qualification_probe_incomplete"),
         (not evidence.model_call_made, "codex_qualification_model_call_invalid"),
         (not evidence.real_auth_store_opened, "codex_qualification_auth_access_invalid"),

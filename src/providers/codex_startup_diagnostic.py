@@ -103,13 +103,15 @@ def safe_stderr(value: str) -> str:
     return '\n'.join(findings)
 
 
-def initialize_only(binary: Path, profile, environment: dict[str, str]) -> dict:
+def initialize_only(binary: Path, profile, environment: dict[str, str], *, trace_exec: bool = False) -> dict:
     command = [str(binary), 'app-server', '--stdio', '--strict-config']
     for override in profile.config_overrides:
         command.extend(('-c', override))
     for feature in CONTROL_PLANE_DISABLED_CODEX_FEATURES:
         command.extend(('--disable', feature))
     command.extend(('--enable', 'skip_host_skill_discovery', '-c', 'approval_policy="never"'))
+    if trace_exec:
+        command = ["/usr/bin/strace", "-f", "-qq", "-e", "trace=execve,execveat", *command]
     messages = initialization_messages(profile.worktree_path)
     process = subprocess.Popen(command, cwd=profile.worktree_path, env=environment,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -200,6 +202,13 @@ def initialize_only(binary: Path, profile, environment: dict[str, str]) -> dict:
         process.stdin.close()
         process.stdout.close()
         process.stderr.close()
+    executable_paths = []
+    if trace_exec:
+        for line in errors.decode(errors="replace").splitlines():
+            match = re.search(r'execve(?:at)?\((?:[0-9]+, )?"([^"]*)".*\)\s+= 0$', line)
+            if match:
+                executable_paths.append(match[1])
+    result["executable_paths"] = sorted(set(executable_paths))
     result.update(sent_methods=sent, notification_methods=sorted(set(observed)),
                   stderr=safe_stderr(errors.decode(errors='replace')))
     return result

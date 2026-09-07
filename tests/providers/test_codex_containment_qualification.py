@@ -9,7 +9,7 @@ import pytest
 
 from providers.codex_qualification import (
     CODEX_PROBE_SUITE_VERSION,
-    READ_ONLY_REQUIRED_PROBES,
+    READ_ONLY_LAUNCH_PROBES as READ_ONLY_REQUIRED_PROBES,
     WORKSPACE_REQUIRED_PROBES,
     CodexContainmentQualification,
     CodexQualificationFacts,
@@ -25,7 +25,13 @@ RECORD_PATH = (
 
 
 def _mapping():
-    return json.loads(RECORD_PATH.read_text(encoding="utf-8"))
+    # Synthetic current evidence for matcher tests; never rewrite historical host evidence.
+    from tests.providers.conftest import FAKE_LAUNCH
+    value = json.loads(RECORD_PATH.read_text(encoding="utf-8"))
+    value['launch_binding'] = {**FAKE_LAUNCH,'codex_binary_path':'/fake/codex','codex_launcher_path':'/fake/codex'}
+    value['probe_suite_version'] = CODEX_PROBE_SUITE_VERSION
+    value['probe_results'].update({name:True for name in READ_ONLY_REQUIRED_PROBES})
+    return value
 
 
 def _evidence(**changes):
@@ -55,6 +61,7 @@ def _facts(evidence=None):
         kernel=record.kernel,
         permission_profile_hashes=record.permission_profile_hashes,
         probe_suite_version=record.probe_suite_version,
+        launch_binding=record.launch_binding,
     )
 
 
@@ -217,4 +224,4 @@ def test_qualification_artifacts_contain_no_secret_sentinel():
         "ORCHID_INHERITED_FAKE_CREDENTIAL=",
     ):
         assert forbidden not in serialized
-    assert CODEX_PROBE_SUITE_VERSION in serialized
+    assert "phase2a2-native-containment-v2" in serialized

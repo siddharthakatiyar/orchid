@@ -109,20 +109,31 @@ def verify_codex_invocation_manifest(
         "context_manifest",
         "final_output_path",
     }
+    if value.get("invocation_manifest_version") == 2:
+        required |= {"launch_policy", "qualification"}
     if not isinstance(value, Mapping) or set(value) != required:
         raise CodexSmokeEvidenceError("Codex invocation manifest fields are invalid")
-    if value["invocation_manifest_version"] != 1:
+    if value["invocation_manifest_version"] not in {1, 2}:
         raise CodexSmokeEvidenceError("Codex invocation manifest version is unsupported")
     if value["invocation_id"] != invocation_id or value["selected_snapshot_id"] != snapshot_id:
         raise CodexSmokeEvidenceError("Codex invocation manifest identity does not match")
-    for name in ("schema", "context_manifest"):
+    references = ("schema", "context_manifest", "qualification") if value["invocation_manifest_version"] == 2 else ("schema", "context_manifest")
+    for name in references:
         reference = value[name]
         if not isinstance(reference, Mapping) or set(reference) != {"byte_count", "path", "sha256"}:
             raise CodexSmokeEvidenceError(f"Codex {name} reference is invalid")
         artifact_path = Path(reference["path"])
+        if artifact_path.is_symlink() or not artifact_path.is_file():
+            raise CodexSmokeEvidenceError("authoritative reference is not a regular file")
         data = artifact_path.read_bytes()
         if len(data) != reference["byte_count"] or sha256(data).hexdigest() != reference["sha256"]:
             raise CodexSmokeEvidenceError(f"Codex {name} bytes do not match the manifest")
+    if value["invocation_manifest_version"] == 2:
+        from .codex_qualification import CodexContainmentQualification
+        qualification = CodexContainmentQualification.load(Path(value["qualification"]["path"]))
+        if (qualification.launch_binding != value["launch_policy"]
+                or qualification.permission_profile_hashes.get(value["permission_profile"]) != value["permission_policy_sha256"]):
+            raise CodexSmokeEvidenceError("qualification binding differs from manifest")
     return value
 
 
@@ -242,6 +253,10 @@ class _SmokeProcessRunner(LocalProcessRunner):
                      manifest["context_manifest"]["path"], manifest["final_output_path"]):
             if not Path(path).is_relative_to(smoke.authority):
                 raise CodexSmokeEvidenceError("invocation input is not external authority")
+        if (manifest["invocation_manifest_version"] != 2
+                or kwargs["environment"].get("PATH") != manifest["launch_policy"]["parent_path"]
+                or kwargs.get("inherit_ambient_environment") is not False):
+            raise CodexSmokeEvidenceError("parent launch policy differs from evidence")
         smoke.record("invocation_intent", {
             "snapshot_id": verified.snapshot_id, "snapshot_artifact_sha256": verified.artifact_sha256,
             "invocation_id": verified.invocation_id, "manifest": dict(manifest),
@@ -330,7 +345,7 @@ def prepare_readonly_smoke(*, root, resolved, availability, adapter_capabilities
         raise CodexSmokeEvidenceError("smoke root must be fresh and absolute")
     root.mkdir(mode=0o700, parents=True)
     worktree, authority = root / "fixture", root / "authority"
-    for path in (worktree, authority, root / "scratch"):
+    for path in (worktree, authority, root / "scratch", root / "runtime"):
         path.mkdir(mode=0o700)
     _smoke_git(worktree, "init", "--template=", "-b", "readonly-smoke")
     for name, contents in SMOKE_CONTENTS.items():
@@ -382,7 +397,45 @@ def prepare_readonly_smoke(*, root, resolved, availability, adapter_capabilities
     return smoke
 
 
-def scan_smoke_artifacts(root: Path) -> Mapping[str, Any]:
+def inventory_codex_runtime(root: Path, pinned_binary: Path, pinned_sha256: str) -> Mapping[str, Any]:
+    """Inventory one designated private runtime home; never traverse a symlink."""
+    findings, references, regular_files = [], [], 0
+    metadata = root.lstat()
+    if (pinned_binary.is_symlink() or not pinned_binary.is_file()
+            or sha256(pinned_binary.read_bytes()).hexdigest() != pinned_sha256):
+        return {"findings": [{"path": ".", "category": "runtime_binary_identity_changed"}],
+                "validated_references": [], "regular_files": 0}
+    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or metadata.st_mode & 0o077):
+        return {"findings": [{"path": ".", "category": "runtime_root_unsafe"}],
+                "validated_references": [], "regular_files": 0}
+    pattern = re.compile(r"tmp/arg0/codex-arg0[A-Za-z0-9]+/(apply_patch|applypatch|codex-execve-wrapper|codex-linux-sandbox)")
+    for parent, directories, files in os.walk(root, followlinks=False):
+        for name in sorted(directories + files):
+            path = Path(parent) / name
+            info = path.lstat()
+            relative = path.relative_to(root).as_posix()
+            if stat.S_ISLNK(info.st_mode):
+                target = os.readlink(path)
+                safe_parents = all(p.stat().st_uid == os.geteuid() and not p.stat().st_mode & 0o022
+                                   for p in path.parents if p == root or root in p.parents)
+                if (pattern.fullmatch(relative) and target == str(pinned_binary)
+                        and info.st_uid == os.geteuid() and safe_parents
+                        and pinned_binary.is_file() and not pinned_binary.is_symlink()):
+                    references.append({"path": relative, "target": target,
+                                       "target_recursively_scanned": False})
+                else:
+                    findings.append({"path": relative, "category": "unexpected_runtime_link"})
+            elif stat.S_ISREG(info.st_mode):
+                regular_files += 1
+            elif not stat.S_ISDIR(info.st_mode):
+                findings.append({"path": relative, "category": "unexpected_runtime_object"})
+            if not stat.S_ISLNK(info.st_mode) and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
+                findings.append({"path": relative, "category": "runtime_ownership_or_mode"})
+    return {"findings": findings, "validated_references": references, "regular_files": regular_files}
+
+
+def scan_smoke_artifacts(root: Path, *, runtime_binary: Path | None = None, runtime_sha256: str | None = None) -> Mapping[str, Any]:
     """Bounded credential-shape scan; return locations/categories, never matched values."""
     patterns = {
         "api_key": re.compile(rb"sk-[A-Za-z0-9_-]{16,}"),
@@ -392,7 +445,19 @@ def scan_smoke_artifacts(root: Path) -> Mapping[str, Any]:
         "token_value": re.compile(rb'''(?i)["'](?:access_token|refresh_token|id_token)["']\s*:\s*["'][A-Za-z0-9._~+/-]{16,}'''),
     }
     findings, count, total = [], 0, 0
-    for path in sorted(Path(root).rglob("*")):
+    runtime = Path(root) / "runtime"
+    runtime_inventory = None
+    if runtime_binary is not None and os.path.lexists(runtime):
+        runtime_inventory = inventory_codex_runtime(runtime, runtime_binary, runtime_sha256 or "")
+    paths = []
+    for parent, directories, files in os.walk(root, followlinks=False):
+        for name in sorted(directories + files):
+            path = Path(parent) / name
+            if path == runtime and runtime_inventory is not None:
+                directories.remove(name)
+                continue
+            paths.append(path)
+    for path in sorted(paths):
         if path.is_symlink():
             findings.append({"path": str(path.relative_to(root)), "category": "symlink_not_scanned"})
             continue
@@ -408,7 +473,11 @@ def scan_smoke_artifacts(root: Path) -> Mapping[str, Any]:
         for name, pattern in patterns.items():
             if pattern.search(data):
                 findings.append({"path": str(path.relative_to(root)), "category": name})
-    return {"files_scanned": count, "total_bytes": total, "findings": findings}
+    if runtime_inventory is not None:
+        findings.extend({"path": "runtime/" + item["path"], "category": item["category"]}
+                        for item in runtime_inventory["findings"])
+    return {"files_scanned": count, "total_bytes": total, "findings": findings,
+            "runtime_inventory": runtime_inventory}
 
 
 def run_readonly_smoke(smoke: ReadOnlySmoke, *, child_environment=None):
@@ -505,7 +574,10 @@ def run_readonly_smoke(smoke: ReadOnlySmoke, *, child_environment=None):
     task = smoke.store.get_task(smoke.request.worker.task_id)
     if task["state"] != "DRAFT" or smoke.store.list_executions(smoke.request.worker.task_id):
         failures.append("inspection changed task lifecycle")
-    scan = scan_smoke_artifacts(smoke.root)
+    from .codex_qualification import CodexContainmentQualification
+    qualification = CodexContainmentQualification.load(smoke.adapter.engine_config.qualification_path)
+    scan = scan_smoke_artifacts(smoke.root, runtime_binary=smoke.adapter.engine_config.trusted_runtime_paths[0],
+                                runtime_sha256=qualification.codex_binary_sha256)
     smoke.record("artifact_scan", dict(scan))
     if scan["findings"]:
         failures.append("artifact scan failed")

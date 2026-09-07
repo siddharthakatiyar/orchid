@@ -225,10 +225,13 @@ def _engine(binary: Path, **changes) -> CodexEngineConfig:
     qualification_path = (
         binary.parent.parent / f"{binary.parent.name}-codex-qualification.json"
     )
+    from tests.providers.conftest import FAKE_LAUNCH
+    from providers.codex_qualification import READ_ONLY_LAUNCH_PROBES
     qualification_path.write_text(
         json.dumps(
             {
                 "qualification_version": 1,
+                "launch_binding": {**FAKE_LAUNCH,"codex_binary_path":str(binary),"codex_launcher_path":str(binary)},
                 "adapter_alias": CODEX_CLI_ADAPTER_ALIAS,
                 "codex_version": "codex-cli 0.151.0",
                 "codex_binary_sha256": sha256_file(binary),
@@ -251,7 +254,7 @@ def _engine(binary: Path, **changes) -> CodexEngineConfig:
                     name: True
                     for name in (
                         *WORKSPACE_REQUIRED_PROBES,
-                        *READ_ONLY_REQUIRED_PROBES,
+                        *READ_ONLY_LAUNCH_PROBES,
                     )
                 },
                 "safe_failure_codes": [],
