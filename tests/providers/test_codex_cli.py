@@ -1241,3 +1241,178 @@ def test_task_and_worker_contracts_remain_provider_neutral(tmp_path):
     assert "model" not in names
     assert "openai_primary" not in repr(request.worker)
     assert "gpt-5.6-terra" not in repr(request.worker)
+
+
+def _disqualify_write(adapter):
+    path = adapter.engine_config.qualification_path
+    evidence = json.loads(path.read_text())
+    evidence["local_account_workspace_write_qualified"] = False
+    evidence["probe_results"]["workspace_write_allowed"] = False
+    path.write_text(json.dumps(evidence))
+
+
+def test_read_only_fake_smoke_runs_with_failed_write_qualification(tmp_path):
+    adapter, request, environment, capture, _ = _adapter(tmp_path, role="review")
+    _disqualify_write(adapter)
+    assert adapter.preflight_for_request(request).status == "ready"
+    outcome = adapter.invoke_raw_with_environment(request, CancellationToken(), environment)
+    assert outcome.adapter_status is AdapterStatus.COMPLETED
+    argv = json.loads((capture / "argv.json").read_text())
+    assert 'default_permissions="orchid_read_only_v1"' in argv
+    # Native read-only containment does not prevent this trusted-parent publication.
+    assert outcome.structured_output_artifact.path == request.output_path
+    assert request.output_path.is_relative_to(request.worker.worktree_path)
+    assert request.output_path.is_file()
+
+
+def test_frozen_request_cannot_place_read_smoke_translation_outside_repository(tmp_path):
+    from contracts import ContractValidationError
+
+    adapter, request, _, capture, _ = _adapter(tmp_path, role="review")
+    with pytest.raises(ContractValidationError, match="output_path must stay inside"):
+        replace(request, output_path=adapter.engine_config.artifact_base_path / "worker-output.json")
+    assert not capture.exists()
+
+
+@pytest.mark.parametrize("role", ["implement", "revise"])
+def test_read_qualification_does_not_authorize_write_operation(tmp_path, role):
+    adapter, request, environment, capture, _ = _adapter(tmp_path, role=role)
+    _disqualify_write(adapter)
+    # Removing the tool label cannot turn an implementation/revision into a review.
+    request = replace(request, worker=replace(request.worker, permitted_tools=()))
+    outcome = adapter.invoke_raw_with_environment(request, CancellationToken(), environment)
+    assert outcome.safe_error_code == "codex_workspace_write_unqualified"
+    assert not capture.exists()
+
+
+@pytest.mark.parametrize("change, reason", [
+    ("missing", "codex_qualification_evidence_missing"),
+    ("expired", "codex_qualification_expired"),
+    ("binary", "codex_qualification_binary_mismatch"),
+    ("read_probe", "codex_read_only_unqualified"),
+])
+def test_read_only_smoke_blocks_without_matching_read_evidence(tmp_path, change, reason):
+    adapter, request, environment, capture, _ = _adapter(tmp_path, role="review")
+    path = adapter.engine_config.qualification_path
+    evidence = json.loads(path.read_text())
+    if change == "missing":
+        path.unlink()
+    else:
+        if change == "expired":
+            evidence["expires_at"] = "2021-01-01T00:00:00Z"
+        elif change == "binary":
+            evidence["codex_binary_sha256"] = "0" * 64
+        else:
+            evidence["local_account_read_only_qualified"] = False
+            evidence["probe_results"]["review_workspace_read_allowed"] = False
+        path.write_text(json.dumps(evidence))
+    outcome = adapter.invoke_raw_with_environment(request, CancellationToken(), environment)
+    assert outcome.safe_error_code == reason
+    assert not capture.exists()
+
+
+@pytest.mark.parametrize("role", ["implement", "revise"])
+def test_native_read_profile_cannot_be_substituted_for_write_operation(tmp_path, role):
+    binary = _fake_binary(tmp_path)
+    engine = _engine(binary)
+    scratch = CodexInvocationScratch.create(
+        scratch_base=engine.scratch_base_path,
+        invocation_id="profile-substitution",
+        worktree_path=tmp_path,
+    )
+    profile = build_permission_profile(
+        lifecycle_role="review", worktree_path=tmp_path,
+        scratch=scratch, trusted_runtime_paths=(binary,),
+    )
+    with pytest.raises(ValueError, match="does not match invocation authority"):
+        build_codex_command(
+            selected_target=_target(), lifecycle_role=role, worktree_path=tmp_path,
+            prompt_path=tmp_path / "prompt", context_manifest_path=tmp_path / "context",
+            output_schema_path=tmp_path / "schema", final_output_path=tmp_path / "final",
+            sandbox_policy=None, engine_config=engine,
+            capabilities=_capabilities(binary), permission_profile=profile,
+        )
+
+
+def test_genuine_codex_snapshot_and_manifest_verify_before_fake_cli_start(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+    from ruamel.yaml import YAML
+    from config import (
+        AdapterCapabilityView, ExecutionRoutingRequest, LifecycleRole, RetryContext,
+        build_execution_snapshot, build_ready_availability_view,
+        build_resolved_control_plane_config, load_configuration,
+        persist_execution_snapshot, resolve_execution_target,
+    )
+    from config.schema import LogicalRole, TaskRisk
+    from providers.codex_smoke import verify_smoke_snapshot
+    from state import StateStore
+
+    adapter, request, environment, capture, _ = _adapter(tmp_path, role="review")
+    _disqualify_write(adapter)
+    # A restricted standalone configuration: only inspection is enabled.
+    yaml = YAML(typ="safe")
+    document = yaml.load(Path("config/control-plane.yaml"))
+    for role in document["roles"].values():
+        role["enabled"] = False
+        role["required_at_startup"] = False
+    document["engines"]["codex_cli"]["enabled"] = True
+    document["providers"]["openai_primary"]["enabled"] = True
+    document["models"]["openai_general"]["enabled"] = True
+    document["models"]["openai_general"]["native_model_id"] = adapter.selected_target.native_model_id
+    role = document["roles"]["standard_reviewer"]
+    role["enabled"] = True
+    candidate = role["candidates"]["mock_reviewer"]
+    candidate.update(engine="codex_cli", model="openai_general", timeout_seconds=1)
+    document["projects"]["entries"]["readonly-smoke"] = {
+        "provider_allowlist": ["openai_primary"],
+        "required_capabilities_by_role": {"standard_reviewer": ["debugging"]},
+    }
+    config_path = tmp_path.parent / f"{tmp_path.name}-smoke.yaml"
+    yaml.dump(document, config_path)
+    loaded = load_configuration(config_path, environment={}, runtime_override_path=None)
+    resolved = build_resolved_control_plane_config(loaded, reload_generation=0)
+    capabilities = AdapterCapabilityView(frozenset({"codex_cli_v1"}))
+    availability = build_ready_availability_view(loaded.config, capabilities)
+    routing = ExecutionRoutingRequest(
+        routing_request_version=1, execution_id=request.worker.execution_id,
+        project_id="readonly-smoke", logical_role=LogicalRole.STANDARD_REVIEWER,
+        lifecycle_role=LifecycleRole.REVIEW, risk=TaskRisk.ORDINARY,
+        required_capabilities=frozenset(), contributors=(), prior_failures=(),
+        escalation_authorized=False, retry_context=RetryContext({}, 0, 0),
+    )
+    selected = resolve_execution_target(loaded.config, routing, availability, capabilities)
+    adapter.selected_target = selected
+    snapshot = build_execution_snapshot(
+        resolved, routing, selected, availability, invocation_id=request.invocation_id,
+        created_at=datetime.now(UTC).isoformat(),
+    )
+    store = StateStore(tmp_path.parent / f"{tmp_path.name}-state.sqlite")
+    store.migrate()
+    store.create_project("readonly-smoke", str(tmp_path), "main")
+    store.create_task(request.worker.task_id, "readonly-smoke", "Inspect fixture", request.worker.input_sha)
+    artifact = persist_execution_snapshot(store, task_id=request.worker.task_id, snapshot=snapshot)
+    environment["ORCHID_SELECTED_SNAPSHOT_ID"] = snapshot.snapshot_id
+    original_start = adapter.process_runner.start
+    observations = []
+
+    def verified_start(*args, **kwargs):
+        verified = verify_smoke_snapshot(store=store, snapshot=snapshot, snapshot_artifact=artifact)
+        assert not capture.exists()
+        assert kwargs["journal_context"].selected_snapshot_id == verified.snapshot_id
+        manifest = verify_codex_invocation_manifest(
+            adapter.engine_config.artifact_base_path / request.invocation_id / "invocation-manifest.json",
+            invocation_id=request.invocation_id, snapshot_id=verified.snapshot_id,
+        )
+        assert manifest["permission_profile"] == "orchid_read_only_v1"
+        assert snapshot.selection["native_model_id"] == selected.native_model_id
+        observations.append(verified)
+        return original_start(*args, **kwargs)
+
+    monkeypatch.setattr(adapter.process_runner, "start", verified_start)
+    outcome = adapter.invoke_raw_with_environment(request, CancellationToken(), environment)
+    assert outcome.adapter_status is AdapterStatus.COMPLETED
+    assert len(observations) == 1
+    verify_codex_process_journal(
+        outcome.stdout_artifact.path.parent / "process.json",
+        invocation_id=request.invocation_id, snapshot_id=snapshot.snapshot_id,
+    )
