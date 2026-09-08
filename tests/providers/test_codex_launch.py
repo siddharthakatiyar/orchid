@@ -5,6 +5,7 @@ import json
 import stat
 from dataclasses import replace
 from hashlib import sha256
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -160,3 +161,92 @@ def test_unexpected_links_and_changed_target_fail(tmp_path,kind):
     if kind=='changed_binary':binary.write_text('changed')
     scan=scan_smoke_artifacts(tmp_path,runtime_binary=binary,runtime_sha256=digest)
     assert scan['findings']
+
+
+def test_private_runtime_preparation_does_not_change_controller_mask(tmp_path):
+    import subprocess, sys, json
+    from providers.codex_smoke import prepare_codex_runtime
+    binary=tmp_path/'codex';binary.write_bytes(b'fake')
+    digest=sha256(binary.read_bytes()).hexdigest()
+    environment_before=dict(os.environ)
+    before=Path('/proc/self/status').read_text().split('Umask:')[1].splitlines()[0]
+    script=f'''import os,json
+from pathlib import Path
+from providers.codex_smoke import prepare_codex_runtime
+os.umask(0o002)
+record=prepare_codex_runtime(Path({str(tmp_path/'runtime')!r}),Path({str(binary)!r}),{digest!r})
+assert os.umask(0o002)==0o002
+print(json.dumps(record))
+'''
+    result=subprocess.run([sys.executable,'-c',script],capture_output=True,text=True,check=True,timeout=5)
+    assert json.loads(result.stdout)['mode']==0o700
+    assert Path('/proc/self/status').read_text().split('Umask:')[1].splitlines()[0]==before
+    assert dict(os.environ)==environment_before
+    with pytest.raises(FileExistsError):prepare_codex_runtime(tmp_path/'runtime',binary,digest)
+
+
+@pytest.mark.parametrize('kind',['root_substituted','other_invocation','policy','binary','unsafe_directory','unsafe_file','chain','symlink_root'])
+def test_runtime_binding_and_reference_rejections(tmp_path,kind):
+    from providers.codex_smoke import prepare_codex_runtime
+    binary=tmp_path/'codex';binary.write_bytes(b'fake')
+    digest=sha256(binary.read_bytes()).hexdigest();root=tmp_path/'runtime'
+    binding=prepare_codex_runtime(root,binary,digest)
+    links=root/'tmp/arg0/codex-arg0TEST'
+    for p in (root/'tmp',root/'tmp/arg0',links):p.mkdir(mode=0o700)
+    (links/'apply_patch').symlink_to(binary)
+    if kind=='root_substituted':
+        root.rename(tmp_path/'old');root.mkdir(mode=0o700)
+    elif kind=='other_invocation':
+        other=tmp_path/'other';binding=prepare_codex_runtime(other,binary,digest)
+    elif kind=='policy':binding={**binding,'policy_sha256':'0'*64}
+    elif kind=='binary':binary.write_bytes(b'changed')
+    elif kind=='unsafe_directory':links.chmod(0o775)
+    elif kind=='unsafe_file':
+        p=links/'.lock';p.write_bytes(b'');p.chmod(0o664)
+    elif kind=='chain':
+        p=links/'apply_patch';p.unlink();other=tmp_path/'outside';other.mkdir(mode=0o700)
+        middle=other/'apply_patch';middle.symlink_to(binary);p.symlink_to(middle)
+    elif kind=='symlink_root':
+        root.rename(tmp_path/'old');root.symlink_to(tmp_path/'old')
+    assert inventory_codex_runtime(root,binary,digest,runtime_binding=binding)['findings']
+
+
+def test_exact_reference_is_validated_without_opening_link_or_arbitrary_target(tmp_path,monkeypatch):
+    from providers.codex_smoke import prepare_codex_runtime
+    binary=tmp_path/'codex';binary.write_bytes(b'fake');digest=sha256(binary.read_bytes()).hexdigest()
+    root=tmp_path/'runtime';binding=prepare_codex_runtime(root,binary,digest)
+    links=root/'tmp/arg0/codex-arg0TEST'
+    for p in (root/'tmp',root/'tmp/arg0',links):p.mkdir(mode=0o700)
+    (links/'apply_patch').symlink_to(binary)
+    original=Path.read_bytes;opened=[]
+    def read(path):
+        opened.append(path);assert path==binary
+        return original(path)
+    monkeypatch.setattr(Path,'read_bytes',read)
+    result=inventory_codex_runtime(root,binary,digest,runtime_binding=binding)
+    assert result['findings']==[] and len(result['validated_references'])==1
+    assert opened==[binary]
+
+
+@pytest.mark.parametrize('kind',['link_owner','parent_owner'])
+def test_runtime_reference_requires_expected_owners(tmp_path,monkeypatch,kind):
+    binary,root,links,digest=_runtime(tmp_path)
+    link=links/'apply_patch';link.symlink_to(binary)
+    original=Path.lstat
+    def lstat(path):
+        info=original(path)
+        if path==(link if kind=='link_owner' else links):
+            fields=list(info);fields[4]+=1
+            return os.stat_result(fields)
+        return info
+    monkeypatch.setattr(Path,'lstat',lstat)
+    assert inventory_codex_runtime(root,binary,digest)['findings']
+
+
+def test_private_runtime_rejects_symlink_preparation(tmp_path):
+    from providers.codex_smoke import prepare_codex_runtime
+    binary=tmp_path/'codex';binary.write_bytes(b'fake');digest=sha256(binary.read_bytes()).hexdigest()
+    actual=tmp_path/'actual';actual.mkdir(mode=0o700)
+    root=tmp_path/'runtime';root.symlink_to(actual)
+    with pytest.raises(FileExistsError):prepare_codex_runtime(root,binary,digest)
+    assert not list(actual.iterdir())

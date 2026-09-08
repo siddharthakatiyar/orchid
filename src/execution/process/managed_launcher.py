@@ -28,6 +28,7 @@ def main() -> None:
         if opened != fd:
             os.close(opened)
     ready = {'pid': os.getpid(), 'pgid': os.getpgrp(), 'cgroup': Path('/proc/self/cgroup').read_text(),
+             'creation_mask': next(line.split()[1] for line in Path('/proc/self/status').read_text().splitlines() if line.startswith('Umask:')),
              'environment_keys': sorted(os.environ), 'fds': [0, 1, 2]}
     fd = os.open(root / '.launcher-ready.tmp', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w') as stream:

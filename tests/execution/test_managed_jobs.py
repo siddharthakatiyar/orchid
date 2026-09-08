@@ -207,3 +207,44 @@ def test_retained_terminal_pairs_and_signalled_success_rejected(tmp_path):
     (root/'completion.json').write_text(json.dumps(receipt))
     with pytest.raises(ManagedJobError,match='not_successful'):
         validate_completion(root,operation_id='fake',receipt_sha256=digest(receipt))
+
+
+def test_private_creation_mask_requested_and_verified(tmp_path):
+    intent,_,observed,_=evidence(tmp_path/'job')
+    intent['launch']['creation_mask']='0077'
+    calls=[];manager=UserManager();manager.call=lambda argv:calls.append(argv) or ''
+    manager.create(intent,tmp_path/'job')
+    assert '--property=UMask=0077' in calls[0]
+    for actual in (None,'0002','0022'):
+        observed['UMask']=actual
+        with pytest.raises(ManagedJobError,match='creation_mask'):validate_effective(intent,observed)
+    observed['UMask']='0077';validate_effective(intent,observed)
+
+
+def test_changed_creation_mask_invalidates_receipt(tmp_path):
+    root=tmp_path/'job';intent,_,_,receipt=evidence(root)
+    intent['launch']['creation_mask']='0077'
+    (root/'intent.json').write_text(json.dumps(intent))
+    with pytest.raises(ManagedJobError):validate_completion(root,operation_id='fake',receipt_sha256=digest(receipt))
+    with pytest.raises(ManagedJobError,match='creation_mask'):
+        ManagedJob(tmp_path/'second').start(['/usr/bin/true'],operation_id='second',
+            environment={'PATH':'/usr/bin:/bin'},cwd=str(tmp_path),creation_mask='0002')
+
+
+def test_launcher_mask_must_match_private_service_request(tmp_path):
+    class Reference:
+        def close(self):pass
+    class Manager:
+        stopped=[]
+        def show(self):return {'Version':'fake'}
+        def create(self,intent,root):
+            write_record(root/'launcher-ready.json',{'creation_mask':'0002'})
+            return ''
+        def reference(self,unit):return Reference()
+        def stop(self,unit):self.stopped.append(unit)
+    manager=Manager();root=tmp_path/'job'
+    with pytest.raises(ManagedJobError,match='launcher_creation_mask_mismatch'):
+        ManagedJob(root,manager=manager).start(['/usr/bin/true'],operation_id='private',
+            environment={'PATH':'/usr/bin:/bin'},cwd=str(tmp_path),creation_mask='0077')
+    assert not (root/'release').exists() and not (root/'completion.json').exists()
+    assert manager.stopped==[read_record(root/'intent.json')['unit']]

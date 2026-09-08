@@ -30,7 +30,7 @@ FIXED = {'Type': 'exec', 'ExitType': 'cgroup', 'KillMode': 'control-group',
 PROPERTIES = tuple(FIXED) + ('Id', 'LoadState', 'InvocationID', 'ControlGroup',
     'ActiveState', 'SubState', 'Result', 'ExecMainPID', 'ExecMainCode',
     'ExecMainStatus', 'ExecMainStartTimestampMonotonic', 'ExecMainExitTimestampMonotonic',
-    'RuntimeMaxUSec', 'TimeoutStopUSec', 'NRestarts')
+    'RuntimeMaxUSec', 'TimeoutStopUSec', 'NRestarts', 'UMask')
 
 
 def digest(value):
@@ -122,6 +122,8 @@ class UserManager:
                 '--unit=' + intent['unit'], '--service-type=exec']
         props = {**FIXED, 'RuntimeMaxSec': f"{spec['runtime_seconds']}s",
                  'TimeoutStopSec': f"{spec['stop_seconds']}s"}
+        if spec.get('creation_mask') is not None:
+            props['UMask'] = spec['creation_mask']
         for key, value in props.items():
             argv += ['--property=' + ('RuntimeRandomizedExtraSec' if key == 'RuntimeRandomizedExtraUSec' else key) + '=' + value]
         # env -i clears the manager environment *before* Python starts.
@@ -138,6 +140,8 @@ class UserManager:
 
 def validate_intent(intent):
     operation = intent['operation_id']
+    if intent['launch'].get('creation_mask') not in (None, '0077'):
+        raise ManagedJobError('invalid_creation_mask')
     if (intent.get('version') != 1
             or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', operation)
             or not re.fullmatch('[a-f0-9]{32}', intent['nonce'])
@@ -149,6 +153,9 @@ def validate_intent(intent):
 
 
 def validate_effective(intent, observed):
+    mask = intent['launch'].get('creation_mask')
+    if mask is not None and (mask != '0077' or observed.get('UMask') != mask):
+        raise ManagedJobError('required_creation_mask_ineffective')
     if any(observed.get(k) != v for k, v in FIXED.items()):
         raise ManagedJobError('required_property_ineffective')
     for name, seconds in (('RuntimeMaxUSec', 'runtime_seconds'), ('TimeoutStopUSec', 'stop_seconds')):
@@ -191,9 +198,11 @@ class ManagedJob:
         self.reference = None
 
     def start(self, command, *, operation_id, environment, cwd, runtime_seconds=10,
-              stop_seconds=2, snapshot_id=None, source_manifest_sha256=None, on_intent=None):
+              stop_seconds=2, snapshot_id=None, source_manifest_sha256=None, on_intent=None, creation_mask=None):
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', operation_id):
             raise ManagedJobError('invalid_operation_identity')
+        if creation_mask not in (None, '0077'):
+            raise ManagedJobError('invalid_creation_mask')
         argv = LocalProcessRunner._validate_command(command)
         if not Path(argv[0]).is_absolute() or not Path(cwd).is_absolute():
             raise ManagedJobError('absolute_launch_paths_required')
@@ -209,6 +218,8 @@ class ManagedJob:
         nonce = uuid.uuid4().hex
         launch = {'command': list(argv), 'cwd': str(cwd), 'environment': dict(environment),
                   'runtime_seconds': runtime_seconds, 'stop_seconds': stop_seconds}
+        if creation_mask is not None:
+            launch['creation_mask'] = creation_mask
         self.intent = {'version': 1, 'operation_id': operation_id, 'nonce': nonce,
             'unit': 'orchid-job-' + operation_id.lower() + '-' + nonce + '.service',
             'launch': launch, 'launch_sha256': digest(launch), 'requested_properties': FIXED,
@@ -234,6 +245,8 @@ class ManagedJob:
                     raise ManagedJobError('partial_launch_unknown')
                 time.sleep(.01)
             ready = read_record(self.root / 'launcher-ready.json')
+            if creation_mask is not None and ready.get('creation_mask') != creation_mask:
+                raise ManagedJobError('launcher_creation_mask_mismatch')
             observed = self.manager.show(self.intent['unit'])
             validate_effective(self.intent, observed)
             cgroup = observed.get('ControlGroup', '')

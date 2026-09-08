@@ -397,10 +397,59 @@ def prepare_readonly_smoke(*, root, resolved, availability, adapter_capabilities
     return smoke
 
 
-def inventory_codex_runtime(root: Path, pinned_binary: Path, pinned_sha256: str) -> Mapping[str, Any]:
+# Versioned binding for the existing strict reference policy; no alias expansion.
+CODEX_RUNTIME_POLICY = {
+    "version": "codex-private-runtime-v1",
+    "root_mode": "0700", "owner": "effective_uid", "child_forbidden_bits": "0022",
+    "helper_layout": "tmp/arg0/codex-arg0[A-Za-z0-9]+/alias",
+    "aliases": ["apply_patch", "applypatch", "codex-execve-wrapper", "codex-linux-sandbox"],
+    "target": "exact_pinned_regular_executable_path_and_sha256", "follow_links": False,
+    "managed_creation_mask": "0077",
+}
+
+
+def codex_runtime_policy_sha256() -> str:
+    return sha256(canonical_json_bytes(CODEX_RUNTIME_POLICY)).hexdigest()
+
+
+def prepare_codex_runtime(root: Path, pinned_binary: Path, pinned_sha256: str) -> Mapping[str, Any]:
+    """Exclusively create and bind one private native home, without changing umask.
+
+    Caller supplies a dedicated runtime path outside authority/source/scratch/auth.
+    Postflight must reuse this binding after verified managed completion.
+    """
+    from execution.candidate import _directory_fd
+    root = Path(root)
+    if not root.is_absolute():
+        raise CodexSmokeEvidenceError("runtime_root_must_be_absolute")
+    parent = _directory_fd(root.parent)  # Reject symlink ancestors before creation.
+    try:
+        os.mkdir(root.name, mode=0o700, dir_fd=parent)
+    finally:
+        os.close(parent)
+    initial = inventory_codex_runtime(root, pinned_binary, pinned_sha256)
+    if initial['findings'] or stat.S_IMODE(root.lstat().st_mode) != 0o700 or any(root.iterdir()):
+        raise CodexSmokeEvidenceError("runtime_initial_inventory_failed")
+    info = root.lstat()
+    return {"root": str(root), "device": info.st_dev, "inode": info.st_ino,
+            "uid": info.st_uid, "gid": info.st_gid, "mode": stat.S_IMODE(info.st_mode),
+            "pinned_binary": str(pinned_binary), "pinned_sha256": pinned_sha256,
+            "policy_sha256": codex_runtime_policy_sha256()}
+
+
+def inventory_codex_runtime(root: Path, pinned_binary: Path, pinned_sha256: str, *,
+                            runtime_binding: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
     """Inventory one designated private runtime home; never traverse a symlink."""
     findings, references, regular_files = [], [], 0
     metadata = root.lstat()
+    if runtime_binding is not None:
+        expected = {"root": str(root), "device": metadata.st_dev, "inode": metadata.st_ino,
+                    "uid": metadata.st_uid, "gid": metadata.st_gid, "mode": stat.S_IMODE(metadata.st_mode),
+                    "pinned_binary": str(pinned_binary), "pinned_sha256": pinned_sha256,
+                    "policy_sha256": codex_runtime_policy_sha256()}
+        if dict(runtime_binding) != expected:
+            return {"findings": [{"path": ".", "category": "runtime_binding_changed"}],
+                    "validated_references": [], "regular_files": 0}
     if (pinned_binary.is_symlink() or not pinned_binary.is_file()
             or sha256(pinned_binary.read_bytes()).hexdigest() != pinned_sha256):
         return {"findings": [{"path": ".", "category": "runtime_binary_identity_changed"}],
@@ -417,7 +466,8 @@ def inventory_codex_runtime(root: Path, pinned_binary: Path, pinned_sha256: str)
             relative = path.relative_to(root).as_posix()
             if stat.S_ISLNK(info.st_mode):
                 target = os.readlink(path)
-                safe_parents = all(p.stat().st_uid == os.geteuid() and not p.stat().st_mode & 0o022
+                safe_parents = all(stat.S_ISDIR(p.lstat().st_mode) and p.lstat().st_uid == os.geteuid()
+                                   and not p.lstat().st_mode & 0o022
                                    for p in path.parents if p == root or root in p.parents)
                 if (pattern.fullmatch(relative) and target == str(pinned_binary)
                         and info.st_uid == os.geteuid() and safe_parents
