@@ -28,7 +28,7 @@ class PreparedCandidateProposal:
 
 
 def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capabilities,
-                               context=b'{}', process_environment=None):
+                               context=b'{}', process_environment=None, managed=False):
     """Use the genuine loader result, resolver, environment builder and persisted snapshot.
 
     Only an explicit smoke-only config with one implementation target is accepted.
@@ -60,7 +60,32 @@ def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capab
         raise CandidateError("proposal_local_codex_route_unavailable")
     engine = replace(engine_config, artifact_base_path=inputs.authority / "native",
                      scratch_base_path=Path(source.directory).parent / "scratch")
-    runner = LocalProcessRunner(inputs.authority / "proposal-process", cancellation_grace_seconds=.2)
+    if managed:
+        from execution.process.managed import digest
+        from execution.process.managed_transport import ManagedProcessRunner
+        from providers.codex_smoke import prepare_codex_runtime
+        from providers.codex_qualification import sha256_file
+        if engine.parent_codex_home_path is None:
+            raise CandidateError('proposal_private_runtime_missing')
+        runtime = engine.parent_codex_home_path
+        roots = (Path(source.directory), inputs.authority, engine.scratch_base_path)
+        if any(runtime == root or runtime in root.parents or root in runtime.parents for root in roots):
+            raise CandidateError('proposal_runtime_topology_overlap')
+        binding = prepare_codex_runtime(runtime, engine.trusted_runtime_paths[0],
+                                        sha256_file(engine.trusted_runtime_paths[0]))
+        inputs.persist(source.operation_id, 'native-runtime-binding', binding)
+        def bind(intent, root):
+            inputs.persist(source.operation_id, 'managed-job-intent',
+                           {'root': str(root), 'intent_sha256': digest(intent)})
+        def complete(receipt, root):
+            inputs.persist(source.operation_id, 'managed-job-completion',
+                           {'receipt_sha256': digest(receipt)})
+        runner = ManagedProcessRunner(inputs.authority / 'proposal-process',
+            source_manifest_sha256=source.sha256, on_intent=bind, on_completion=complete,
+            defer_reference_release=True)
+        runner.runtime_binding = binding
+    else:
+        runner = LocalProcessRunner(inputs.authority / "proposal-process", cancellation_grace_seconds=.2)
     adapter = CodexCliAdapter(selected_target=prepared.selected_target, engine_config=engine,
                              capabilities=capabilities, process_runner=runner)
     composition.registry.register(prepared.selected_target.provider_alias, adapter)

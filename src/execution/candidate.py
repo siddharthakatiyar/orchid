@@ -453,6 +453,9 @@ class CandidateInputs:
                     or journal.get("command_sha256") != intent["command_sha256"]):
                 raise CandidateError("candidate_proposal_process_mismatch")
         managed = self.store.get_artifact(self._artifact_id(view.operation_id, "managed-job-intent"))
+        if (proposal_intent is not None and proposal_intent['payload'].get('managed_required')
+                and managed is None):
+            raise CandidateError("candidate_managed_intent_missing")
         if managed is not None:
             from execution.process.managed import (validate_completion, read_record, digest,
                                                     ManagedJobError)

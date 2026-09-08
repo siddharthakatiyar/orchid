@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -349,6 +350,10 @@ class CodexJsonlParser:
     @property
     def native_session_id(self) -> str | None:
         return self._session_id
+
+    @property
+    def invalid_output_code(self) -> str | None:
+        return self._invalid
 
     def feed(self, chunk: bytes) -> None:
         if self._invalid is not None or not chunk:
@@ -955,6 +960,10 @@ class CodexCliAdapter:
             return PreflightResult("misconfigured", "codex_parent_home_unavailable")
         if capability.observed_auth_mode != "local_account":
             return PreflightResult("misconfigured", "codex_local_account_unavailable")
+        if getattr(self.process_runner, 'managed_required', False):
+            # Candidate dispatch has a separate request-specific evidence gate.
+            # Ordinary invocation must still use preflight_for_request below.
+            return PreflightResult('ready')
         loaded = self._qualification_evidence_and_facts()
         if isinstance(loaded, PreflightResult):
             return loaded
@@ -1080,12 +1089,9 @@ class CodexCliAdapter:
         return evidence, facts
 
     def qualify_proposal(self, request, profile):
-        """Checkpoint B must supply operation/topology/lifetime qualification.
-
-        Historical read-only or workspace evidence never authorizes this operation.
-        There is intentionally no live-ready result at Checkpoint A.
-        """
-        return PreflightResult("misconfigured", "codex_candidate_proposal_unqualified")
+        from .codex_qualification import evaluate_candidate_proposal
+        ready, reason = evaluate_candidate_proposal(self, request, profile)
+        return PreflightResult('ready' if ready else 'misconfigured', reason)
 
     def invoke_proposal(self, request, cancellation, child_environment):
         from .codex_proposal import invoke_codex_proposal
@@ -1429,7 +1435,19 @@ class CodexCliAdapter:
             **common,
         )
 
-    def _execute_cli(self, *, command, cwd, timeout_seconds, invocation_id,
+    def _execute_cli(self, **arguments):
+        managed = getattr(self.process_runner, 'managed_required', False)
+        try:
+            return self._execute_cli_transport(**arguments)
+        except BaseException:
+            if managed:
+                self.process_runner.abort_active()
+            raise
+        finally:
+            if managed and not getattr(self.process_runner, 'defer_reference_release', False):
+                self.process_runner.release_reference()
+
+    def _execute_cli_transport(self, *, command, cwd, timeout_seconds, invocation_id,
                      snapshot_id, prompt_path, child_environment, cancellation):
         """Shared native CLI transport; callers own operation-specific validation."""
         environment = self._isolated_environment(child_environment)
@@ -1455,25 +1473,88 @@ class CodexCliAdapter:
             ),
         )
         offset = 0
-        while True:
-            offset = self._read_jsonl(handle.stdout_path, offset, parser)
-            if parser.native_session_id is not None and handle.native_session_id is None:
-                self.process_runner.record_native_session(
-                    handle, parser.native_session_id
-                )
-            result = self.process_runner.poll(handle)
-            if result is not None:
-                break
-            if cancellation.cancelled:
-                result = self.process_runner.cancel(handle)
-                break
-            time.sleep(0.01)
-        self._read_jsonl(handle.stdout_path, offset, parser)
+        managed = getattr(self.process_runner, 'managed_required', False)
+        streams = ({path: (identity, 0, 0) for path, identity in handle.stream_identities.items()}
+                   if managed else {})
+        stream_hashes = {path: sha256() for path in streams}
+        def drain():
+            nonlocal offset
+            if not managed:
+                offset = self._read_jsonl(handle.stdout_path, offset, parser)
+                return
+            for path in (handle.stdout_path, handle.stderr_path):
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    info = os.fstat(fd)
+                    identity = (info.st_dev, info.st_ino)
+                    old_identity, position, previous_size = streams[path]
+                    if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
+                            or identity != old_identity or info.st_size < previous_size):
+                        raise ProcessExecutionError('codex_stream_identity_changed')
+                    if info.st_size > self.engine_config.max_total_output_bytes:
+                        raise ProcessExecutionError('codex_total_output_oversized')
+                    os.lseek(fd, position, os.SEEK_SET)
+                    data = os.read(fd, 65536)
+                    streams[path] = (identity, position + len(data), info.st_size)
+                    stream_hashes[path].update(data)
+                    if path == handle.stdout_path:
+                        parser.feed(data)
+                finally:
+                    os.close(fd)
+        try:
+            while True:
+                drain()
+                if parser.native_session_id is not None and handle.native_session_id is None:
+                    self.process_runner.record_native_session(handle, parser.native_session_id)
+                if managed and parser.invalid_output_code is not None:
+                    result = self.process_runner.cancel(handle)
+                    break
+                if cancellation.cancelled:
+                    result = self.process_runner.cancel(handle)
+                    break
+                result = self.process_runner.poll(handle)
+                if result is not None:
+                    break
+                time.sleep(0.01)
+            if managed:
+                # The job is terminal: drain bounded chunks without racing writers.
+                while True:
+                    before = dict(streams)
+                    drain()
+                    if streams == before:
+                        break
+                for path, (identity, _, _) in streams.items():
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                    try:
+                        info = os.fstat(fd)
+                        if (info.st_dev, info.st_ino) != identity:
+                            raise ProcessExecutionError('codex_stream_identity_changed')
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+            else:
+                drain()
+        except BaseException as error:
+            if managed:
+                try:
+                    self.process_runner.cancel(handle)
+                except Exception as cleanup_error:
+                    raise ProcessExecutionError('codex_managed_cleanup_uncertain') from cleanup_error
+            raise error
         parsed = parser.finalize()
         if parsed.native_session_id is not None and handle.native_session_id is None:
             self.process_runner.record_native_session(handle, parsed.native_session_id)
         stdout_artifact = _artifact(result.stdout_path)
         stderr_artifact = _artifact(result.stderr_path)
+        if managed:
+            for artifact in (stdout_artifact, stderr_artifact):
+                if artifact.sha256 != stream_hashes[artifact.path].hexdigest():
+                    raise ProcessExecutionError('codex_stream_content_changed')
+            self.process_runner.record_transport(handle, {
+                'stdout_sha256': stdout_artifact.sha256, 'stderr_sha256': stderr_artifact.sha256,
+                'native_session_id': parsed.native_session_id,
+                'invalid_output_code': parsed.invalid_output_code,
+                'state': result.state.value, 'pid': result.pid})
         common = {
             "started_at": result.started_at,
             "completed_at": result.finished_at,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import re
 from dataclasses import dataclass
@@ -16,6 +17,141 @@ from typing import Any, Mapping
 
 CODEX_QUALIFICATION_VERSION = 1
 CODEX_PROBE_SUITE_VERSION = "phase2a3d-parent-launch-v3"
+
+MANAGED_PROPOSAL_PROBE_SUITE = 'phase2b2-b3-managed-transport-v1'
+
+
+def managed_proposal_code_binding():
+    """Bind the exercised transport/launcher/parser/runtime implementations."""
+    root = Path(__file__).parents[1]
+    names = ('execution/process/managed.py', 'execution/process/managed_launcher.py',
+             'execution/process/managed_transport.py', 'providers/codex_cli.py',
+             'providers/codex_proposal.py', 'providers/codex_smoke.py',
+             'providers/codex_permissions.py', 'providers/codex_qualification.py',
+             'providers/proposal.py', 'providers/gateway.py', 'execution/candidate.py', 'execution/candidate_proposal.py')
+    return {name: sha256_file(root / name) for name in names}
+
+
+def evaluate_candidate_proposal(adapter, request, profile):
+    """Request-specific non-model eligibility; authenticated deployment stays blocked.
+
+    A fixture grant binds one deterministic executable and genuine managed/native
+    probe receipts. It cannot qualify the native executable for generation.
+    Historical read-only evidence is never interpreted as a candidate grant.
+    """
+    from execution.candidate import read_trusted_file
+    from execution.process.managed import FIXED, UserManager, read_record, validate_completion
+    from .codex_smoke import codex_runtime_policy_sha256, inventory_codex_runtime
+    from .proposal import PROPOSAL_OPERATION
+    runner, config = adapter.process_runner, adapter.engine_config
+    if not getattr(runner, 'managed_required', False):
+        return False, 'codex_candidate_proposal_unqualified'
+    try:
+        if config.qualification_path is None or not config.qualification_path.is_file():
+            return False, 'codex_candidate_evidence_missing'
+        if (request.inputs.authority not in config.qualification_path.parents
+                or request.inputs.authority not in runner.log_root.parents):
+            return False, 'codex_candidate_authority_topology_invalid'
+        evidence = json.loads(read_trusted_file(config.qualification_path, 65536))
+        if evidence.get('probe_suite') != MANAGED_PROPOSAL_PROBE_SUITE:
+            return False, 'codex_candidate_evidence_scope_mismatch'
+        if evidence.get('operation') != PROPOSAL_OPERATION:
+            return False, 'codex_candidate_operation_mismatch'
+        now = datetime.now(UTC)
+        if not _timestamp(evidence['qualified_at']) <= now < _timestamp(evidence['expires_at']):
+            return False, 'codex_candidate_evidence_expired'
+        if (evidence['kernel'] != platform.release() or evidence['os'] != platform.system()
+                or evidence['manager'] != UserManager().show()
+                or evidence['required_properties'] != FIXED
+                or evidence['creation_mask'] != '0077'
+                or evidence['code_binding'] != managed_proposal_code_binding()
+                or evidence['parent_launch'] != observe_parent_launch()):
+            return False, 'codex_candidate_host_or_transport_changed'
+        if (evidence['permission_policy_sha256'] != profile.policy_sha256
+                or evidence['runtime_policy_sha256'] != codex_runtime_policy_sha256()):
+            return False, 'codex_candidate_policy_changed'
+        if (config.auth_kind != 'local_account'
+                or getattr(adapter.selected_target.billing_mode, 'value', adapter.selected_target.billing_mode) != 'subscription'
+                or adapter.selected_target.credential_env_refs
+                or evidence['billing_auth_policy'] != 'subscription/local_account/no_api_credentials'):
+            return False, 'codex_candidate_billing_auth_mismatch'
+        native = Path(evidence['native_binary']['path'])
+        if (tuple(config.trusted_runtime_paths) != (native,)
+                or sha256_file(native) != evidence['native_binary']['sha256']
+                or evidence['codex_version'] != adapter.capabilities.version):
+            return False, 'codex_candidate_native_identity_changed'
+        # Every materialized invocation gets a fresh runtime and topology check.
+        binding = runner.runtime_binding
+        record = request.inputs.store.get_artifact(request.inputs._artifact_id(request.source.operation_id, 'native-runtime-binding'))
+        if record is None or record['payload'] != binding:
+            return False, 'codex_candidate_runtime_binding_missing'
+        request.inputs.verify_record(request.source.operation_id, 'native-runtime-binding', binding)
+        if str(config.parent_codex_home_path) != binding['root']:
+            return False, 'codex_candidate_runtime_mapping_changed'
+        inventory = inventory_codex_runtime(Path(binding['root']), native,
+            evidence['native_binary']['sha256'], runtime_binding=binding)
+        if inventory['findings']:
+            return False, 'codex_candidate_runtime_invalid'
+        roots = (Path(request.source.directory), request.inputs.authority,
+                 config.scratch_base_path, Path(binding['root']), config.parent_home_path)
+        if any(root is None or root != root.resolve(strict=True) or not root.is_dir()
+               or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077 for root in roots):
+            return False, 'codex_candidate_topology_invalid'
+        if any(a == b or a in b.parents or b in a.parents for i, a in enumerate(roots) for b in roots[i+1:]):
+            return False, 'codex_candidate_topology_overlap'
+        for kind, expected_level, case, outcome in (
+                ('transport', 'real manager, simulated CLI', 'good', 'succeeded'),
+                ('native', 'native sandbox helper, simulated JSONL', 'good', 'succeeded'),
+                ('child', 'real manager, simulated CLI', 'child', 'succeeded'),
+                ('cancel', 'real manager, simulated CLI', 'cancel', 'cancelled'),
+                ('timeout', 'real manager, simulated CLI', 'timeout', 'timed_out')):
+            probe = evidence['probes'][kind]
+            data = read_trusted_file(Path(probe['path']), 65536)
+            if sha256(data).hexdigest() != probe['sha256']:
+                return False, 'codex_candidate_probe_changed'
+            observed = json.loads(data)
+            if (observed['level'] != expected_level or observed['case'] != case
+                    or observed['code_binding'] != evidence['code_binding']
+                    or not observed['early_session_before_completion']
+                    or observed['outcome'] != outcome
+                    or observed['runtime']['findings'] or observed['authority_scan']['findings']
+                    or observed['model_calls'] != 0 or observed['api_calls'] != 0
+                    or observed['candidate_policy_sha256'] != profile.policy_sha256):
+                return False, 'codex_candidate_probe_incomplete'
+            jobroot = Path(probe['job_root'])
+            intent = read_record(jobroot / 'intent.json')
+            receipt = validate_completion(jobroot, operation_id=intent['operation_id'],
+                receipt_sha256=observed['receipt_sha256'], snapshot_id=intent['snapshot_id'],
+                source_manifest_sha256=intent['source_manifest_sha256'], require_success=outcome == 'succeeded')
+            if receipt['outcome'] != outcome:
+                return False, 'codex_candidate_probe_outcome_mismatch'
+            if (intent['launch'].get('creation_mask') != '0077'
+                    or intent['launcher_sha256'] != evidence['code_binding']['execution/process/managed_launcher.py']
+                    or not intent['launch'].get('stdin')):
+                return False, 'codex_candidate_probe_launch_mismatch'
+            if kind == 'native' and intent['launch']['command'][0] != str(native):
+                return False, 'codex_candidate_native_probe_command_mismatch'
+            if kind == 'child':
+                pending = read_record(jobroot / 'target-exited-job-running.json')
+                from execution.process.managed import digest, validate_identity
+                identity = read_record(jobroot / 'identity.json')
+                validate_identity(intent, identity, pending['observed'])
+                if (pending['populated'] != 1 or pending['identity_sha256'] != digest(identity)
+                        or pending['observed'].get('ExecMainCode') != '1'
+                        or int(pending['observed'].get('ExecMainExitTimestampMonotonic', '0')) <= 0):
+                    return False, 'codex_candidate_child_observation_invalid'
+        if evidence.get('scope') != 'deterministic_fixture_only':
+            return False, 'codex_candidate_authenticated_runtime_unproven'
+        fixture = evidence['fixture_executable']
+        if config.binary_path == native or config.binary_path.resolve() == native.resolve():
+            return False, 'codex_candidate_authenticated_runtime_unproven'
+        if (str(config.binary_path) != fixture['path']
+                or sha256_file(config.binary_path) != fixture['sha256']):
+            return False, 'codex_candidate_fixture_identity_changed'
+        request.verify()
+        return True, None
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return False, 'codex_candidate_combined_evidence_invalid'
 
 WORKSPACE_REQUIRED_PROBES = (
     "workspace_profile_launch_allowed",

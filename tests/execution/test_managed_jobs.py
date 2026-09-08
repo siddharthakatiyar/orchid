@@ -41,6 +41,17 @@ def test_valid_retained_manager_teardown(tmp_path):
     assert validate_completion(root,operation_id='fake',receipt_sha256=digest(receipt))==receipt
 
 
+@pytest.mark.parametrize('seconds,display', [(59,'59s'), (60,'1min'), (90,'1min 30s'), (300,'5min')])
+def test_exact_manager_duration_format(tmp_path, seconds, display):
+    intent, _, initial, _ = evidence(tmp_path / 'job')
+    intent['launch']['runtime_seconds'] = seconds
+    initial['RuntimeMaxUSec'] = display
+    validate_effective(intent, initial)
+    initial['RuntimeMaxUSec'] = 'infinity'
+    with pytest.raises(ManagedJobError, match='deadline'):
+        validate_effective(intent, initial)
+
+
 @pytest.mark.parametrize('property',list(FIXED)+['RuntimeMaxUSec','TimeoutStopUSec','Id','LoadState','NRestarts'])
 def test_unsupported_or_ineffective_properties(tmp_path,property):
     intent,_,observed,_=evidence(tmp_path/'job');observed[property]='wrong'

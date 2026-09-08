@@ -105,6 +105,19 @@ class ProviderGateway:
             result = future.result(timeout=expected.timeout_seconds)
         except FutureTimeout:
             token.cancel()
+            if getattr(getattr(adapter, 'process_runner', None), 'managed_required', False):
+                # Reject durably before allowing a late adapter return. Give the
+                # exact owned job its bounded teardown interval; no redispatch.
+                request.inputs.persist(request.source.operation_id, 'proposal-rejection', {
+                    'status': AdapterStatus.TIMED_OUT.value, 'reason': 'proposal_gateway_timeout',
+                    'snapshot_id': request.snapshot.snapshot_id, 'source_sha256': request.source.sha256})
+                try:
+                    future.result(timeout=35)
+                except FutureTimeout:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    return failure(AdapterStatus.UNCERTAIN, 'proposal_managed_cleanup_uncertain')
+                except Exception:
+                    pass
             executor.shutdown(wait=False, cancel_futures=True)
             return failure(AdapterStatus.TIMED_OUT, "proposal_gateway_timeout")
         except Exception:

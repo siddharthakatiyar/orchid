@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 from config import canonical_json_bytes, snapshot_to_primitive
 from config.snapshot import sha256_hex
 from execution.candidate import CandidateError, _inventory, read_trusted_file
-from execution.process import ProcessState, live_process_group_members
+from execution.process import ProcessState, ProcessExecutionError, live_process_group_members
 from .codex_cli import _private_artifact_directory, _write_private as _native_write_private, build_codex_command
 from .codex_permissions import CodexInvocationScratch, build_permission_profile, _toml_string, _toml_value
 from .outcome import AdapterStatus, RawAdapterOutcome
@@ -66,6 +67,7 @@ def build_proposal_prompt(request) -> bytes:
                       read_scope=list(request.source.read_scope), omissions=list(request.source.omissions))
     text = """Propose edits to the supplied source only. This is a disposable edits-only directory
 without Git metadata. Change only owned existing files; create/delete no files.
+Preserve each assigned file's existing mode, including when replacing it atomically.
 Do not initialize Git, run Git commands, inspect the authoritative repository, or create commits.
 Do not create a report/control file. Return the structured candidate-proposal/v1 response
 through the CLI. Orchid retains the response externally, admits actual changes, creates
@@ -82,6 +84,7 @@ Mandatory assignment:\n"""
 
 
 def invoke_codex_proposal(adapter, request, cancellation, child_environment):
+    deadline = time.monotonic() + adapter.selected_target.timeout_seconds
     inputs, source, snapshot = request.inputs, request.source, request.snapshot
     process = None
     common = None
@@ -160,6 +163,9 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
             "command_sha256": adapter.process_runner._command_sha256(command),
             "source_directory": source.directory, "scratch_directory": str(scratch.root),
             "parent_path": "/usr/bin:/bin"}
+        if getattr(adapter.process_runner, 'managed_required', False):
+            intent['managed_required'] = True
+            intent['runtime_binding'] = dict(adapter.process_runner.runtime_binding)
         inputs.persist(source.operation_id, "proposal-intent", intent)
         verify_proposal_link(inputs, source, terminal=False)
         # Revalidate selected launch evidence at the last pre-spawn boundary.
@@ -174,10 +180,27 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
         verify_proposal_link(inputs, source, terminal=False)
         # Durable exclusive claim: crashes and replay cannot dispatch a second turn.
         _write_private(artifact_dir / "spawn-claim", b"one invocation; recovery must not redispatch\n")
+        if intent.get('managed_required'):
+            def release():
+                request.verify()
+                verify_proposal_link(inputs, source, terminal=False)
+                if cancellation.cancelled:
+                    raise ProcessExecutionError('proposal_cancelled_before_release')
+                if _inventory(source_root, inputs.limits, inputs.git.object_format) != inventory:
+                    raise CandidateError('proposal_source_changed_before_release')
+                if adapter.qualify_proposal(request, profile).status != 'ready':
+                    raise CandidateError('proposal_qualification_changed_before_release')
+            adapter.process_runner.before_release = release
+        remaining = deadline - time.monotonic()
+        if intent.get('managed_required') and remaining < 1:
+            return failure(AdapterStatus.TIMED_OUT, 'proposal_deadline_before_launch')
         process, parsed, common = adapter._execute_cli(command=command, cwd=source_root,
-            timeout_seconds=adapter.selected_target.timeout_seconds, invocation_id=source.operation_id,
+            timeout_seconds=remaining if intent.get('managed_required') else adapter.selected_target.timeout_seconds,
+            invocation_id=source.operation_id,
             snapshot_id=snapshot.snapshot_id, prompt_path=artifact_dir / "prompt.txt",
             child_environment=child_environment, cancellation=cancellation)
+        if cancellation.cancelled:
+            return failure(AdapterStatus.CANCELLED, 'proposal_cancelled')
         if process.state is ProcessState.CANCELLED:
             return failure(AdapterStatus.CANCELLED, "proposal_cancelled")
         if process.state is ProcessState.TIMED_OUT:
@@ -191,24 +214,60 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
             return failure(AdapterStatus.INVALID_OUTPUT, "proposal_turn_incomplete")
         if parsed.invalid_output_code:
             return failure(AdapterStatus.INVALID_OUTPUT, parsed.invalid_output_code)
-        if live_process_group_members(process.pid):
+        if not intent.get('managed_required') and live_process_group_members(process.pid):
             return failure(AdapterStatus.UNCERTAIN, "proposal_writer_still_active")
         verify_proposal_link(inputs, source, terminal=False)
+        if intent.get('managed_required'):
+            from execution.process.managed import validate_completion, digest
+            from .codex_smoke import inventory_codex_runtime, scan_smoke_artifacts
+            job_binding = inputs.store.get_artifact(inputs._artifact_id(source.operation_id, 'managed-job-intent'))['payload']
+            completion = inputs.store.get_artifact(inputs._artifact_id(source.operation_id, 'managed-job-completion'))['payload']
+            receipt = validate_completion(Path(job_binding['root']), operation_id=source.operation_id,
+                receipt_sha256=completion['receipt_sha256'], snapshot_id=snapshot.snapshot_id,
+                source_manifest_sha256=source.sha256)
+            if receipt['intent_sha256'] != job_binding['intent_sha256']:
+                raise CandidateError('proposal_managed_intent_changed')
+            binding = intent['runtime_binding']
+            runtime = inventory_codex_runtime(Path(binding['root']), Path(binding['pinned_binary']),
+                binding['pinned_sha256'], runtime_binding=binding)
+            scan = scan_smoke_artifacts(inputs.authority)
+            inputs.persist(source.operation_id, 'proposal-postflight',
+                           {'runtime': runtime, 'authority_scan': scan, 'receipt_sha256': digest(receipt)})
+            if runtime['findings'] or scan['findings']:
+                raise CandidateError('proposal_postflight_failed')
         data = read_trusted_file(native_path, min(config.max_final_output_bytes, MAX_PROPOSAL_BYTES))
+        if intent.get('managed_required'):
+            descriptor = os.open(native_path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
         proposal = validate_proposal(data, source)
-        inputs.persist(source.operation_id, "proposal-result", {
+        if cancellation.cancelled:
+            return failure(AdapterStatus.CANCELLED, 'proposal_cancelled')
+        verify_proposal_link(inputs, source, terminal=False)
+        result_record = {
             "snapshot_id": snapshot.snapshot_id, "source_sha256": source.sha256,
             "status": proposal.status, "native": evidence_file(native_path),
             "process_result": adapter.process_runner._result_json(process),
             "native_logs": [evidence_file(path, inputs.limits.manifest_bytes)
                             for path in (process.stdout_path, process.stderr_path)],
-        })
+        }
+        if intent.get('managed_required'):
+            result_record['managed_evidence'] = {name: evidence_file(Path(job_binding['root']) / name)
+                for name in ('completion.json', 'transport.json', 'native-session.json')}
+        inputs.persist(source.operation_id, "proposal-result", result_record)
         scratch.cleanup()
         scratch = None
         # COMPLETED denotes terminal transport only. This result never goes through
         # completed WorkerOutput classification or publication.
         return ProposalExecutionResult(RawAdapterOutcome(AdapterStatus.COMPLETED, **common),
                                        proposal, process, native_path)
+    except ProcessExecutionError:
+        return failure(AdapterStatus.UNCERTAIN, 'proposal_managed_transport_failed')
     except (OSError, ValueError, TypeError, KeyError):
         return failure(AdapterStatus.INVALID_OUTPUT if process is not None else AdapterStatus.MISCONFIGURED,
                        "proposal_evidence_invalid")
+    finally:
+        if getattr(adapter.process_runner, 'defer_reference_release', False):
+            adapter.process_runner.release_reference()

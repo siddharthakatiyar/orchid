@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import time
 import uuid
@@ -65,6 +66,29 @@ def read_record(path):
 
 def boot_id():
     return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
+def stdin_binding(path):
+    """Bind finite, protected prompt input without opening FIFOs or following links."""
+    path = Path(path)
+    if not path.is_absolute():
+        raise ManagedJobError('stdin_absolute_path_required')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_mode & 0o022 or before.st_size > 65536):
+            raise ManagedJobError('stdin_not_bounded_protected_regular_file')
+        data = os.read(fd, 65537)
+        after = os.fstat(fd)
+        if ((before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                (after.st_size, after.st_mtime_ns, after.st_ctime_ns) or len(data) != before.st_size):
+            raise ManagedJobError('stdin_changed')
+        return {'path': str(path), 'device': before.st_dev, 'inode': before.st_ino,
+                'size': len(data), 'sha256': sha256(data).hexdigest(),
+                'uid': before.st_uid, 'mode': stat.S_IMODE(before.st_mode)}
+    finally:
+        os.close(fd)
 
 
 class UnitReference:
@@ -159,7 +183,10 @@ def validate_effective(intent, observed):
     if any(observed.get(k) != v for k, v in FIXED.items()):
         raise ManagedJobError('required_property_ineffective')
     for name, seconds in (('RuntimeMaxUSec', 'runtime_seconds'), ('TimeoutStopUSec', 'stop_seconds')):
-        if observed.get(name) != f"{intent['launch'][seconds]}s":
+        minutes, remainder = divmod(intent['launch'][seconds], 60)
+        expected = (f'{minutes}min' + (f' {remainder}s' if remainder else '')
+                    if minutes else f'{remainder}s')
+        if observed.get(name) != expected:
             raise ManagedJobError('required_deadline_ineffective')
     if (observed.get('Id') != intent['unit'] or observed.get('LoadState') != 'loaded'
             or observed.get('NRestarts') != '0'):
@@ -198,7 +225,9 @@ class ManagedJob:
         self.reference = None
 
     def start(self, command, *, operation_id, environment, cwd, runtime_seconds=10,
-              stop_seconds=2, snapshot_id=None, source_manifest_sha256=None, on_intent=None, creation_mask=None):
+              stop_seconds=2, snapshot_id=None, source_manifest_sha256=None, on_intent=None,
+              creation_mask=None, stdin_path=None, before_release=None):
+        self.deadline = time.monotonic() + runtime_seconds + stop_seconds + 5
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', operation_id):
             raise ManagedJobError('invalid_operation_identity')
         if creation_mask not in (None, '0077'):
@@ -220,6 +249,8 @@ class ManagedJob:
                   'runtime_seconds': runtime_seconds, 'stop_seconds': stop_seconds}
         if creation_mask is not None:
             launch['creation_mask'] = creation_mask
+        if stdin_path is not None:
+            launch['stdin'] = stdin_binding(stdin_path)
         self.intent = {'version': 1, 'operation_id': operation_id, 'nonce': nonce,
             'unit': 'orchid-job-' + operation_id.lower() + '-' + nonce + '.service',
             'launch': launch, 'launch_sha256': digest(launch), 'requested_properties': FIXED,
@@ -247,7 +278,10 @@ class ManagedJob:
             ready = read_record(self.root / 'launcher-ready.json')
             if creation_mask is not None and ready.get('creation_mask') != creation_mask:
                 raise ManagedJobError('launcher_creation_mask_mismatch')
+            if ready.get('stdin') != launch.get('stdin'):
+                raise ManagedJobError('launcher_stdin_mismatch')
             observed = self.manager.show(self.intent['unit'])
+            write_record(self.root / 'launch-observed.json', observed)
             validate_effective(self.intent, observed)
             cgroup = observed.get('ControlGroup', '')
             if (not cgroup.startswith('/user.slice/') or '..' in cgroup.split('/')
@@ -264,6 +298,10 @@ class ManagedJob:
                 'start_monotonic': observed['ExecMainStartTimestampMonotonic']}
             write_record(self.root / 'identity.json', self.identity)
             write_record(self.root / 'initial.json', observed)
+            if stdin_path is not None and stdin_binding(stdin_path) != launch['stdin']:
+                raise ManagedJobError('stdin_changed_before_release')
+            if before_release is not None:
+                before_release()
             write_record(self.root / 'release', {'intent_sha256': digest(self.intent)})
         except Exception as error:
             write_record(self.root / 'launch-error.json', {'error': str(error), 'outcome': 'uncertain'})
@@ -271,6 +309,9 @@ class ManagedJob:
             if creation_requested:
                 try:
                     self.manager.stop(self.intent['unit'])
+                    if hasattr(self, 'identity'):
+                        write_record(self.root / 'stop-intent.json', {'outcome': 'uncertain'})
+                        self.wait()
                 except ManagedJobError:
                     pass
             if self.reference:
@@ -299,17 +340,17 @@ class ManagedJob:
         self.manager.stop(self.intent['unit'])
         return self.wait()
 
-    def wait(self):
-        deadline = time.monotonic() + self.intent['launch']['runtime_seconds'] + self.intent['launch']['stop_seconds'] + 5
-        while time.monotonic() < deadline:
+    def wait(self, *, on_completion=None, retain_reference=False):
+        deadline = getattr(self, 'deadline', time.monotonic() + self.intent['launch']['stop_seconds'] + 5)
+        while True:
             observed, populated = self.observe()
             try:
                 terminal_facts(observed, populated)
                 break
             except ManagedJobError:
+                if time.monotonic() >= deadline:
+                    raise ManagedJobError('job_teardown_unknown')
                 time.sleep(.02)
-        else:
-            raise ManagedJobError('job_teardown_unknown')
         outcome = ('timed_out' if observed['Result'] == 'timeout' else
                    'succeeded' if observed['Result'] == 'success' and observed['ExecMainCode'] == '1'
                     and observed['ExecMainStatus'] == '0' else 'failed')
@@ -322,9 +363,11 @@ class ManagedJob:
             'outcome': outcome, 'finished_at': datetime.now(UTC).isoformat()}
         write_record(self.root / 'completion.json', receipt)
         self._write_process_result(receipt)
+        if on_completion is not None:
+            on_completion(receipt, self.root)
         # Persisted evidence precedes releasing the manager reference or resetting failures.
         self.manager.stop(self.intent['unit'])
-        if self.reference:
+        if self.reference and not retain_reference:
             self.reference.close()
             self.reference = None
         return receipt
@@ -345,7 +388,8 @@ class ManagedJob:
             'command_sha256': LocalProcessRunner._command_sha256(self.intent['launch']['command']),
             'cwd': self.intent['launch']['cwd'], 'pid': result.pid, 'pgid': self.identity['pgid'],
             'process_start_ticks': self.identity['process_start_ticks'],
-            'native_session_id': None, 'state': state.value,
+            'native_session_id': (read_record(self.root / 'native-session.json')['native_session_id']
+                if (self.root / 'native-session.json').exists() else None), 'state': state.value,
             'result': LocalProcessRunner._result_json(result),
             'managed_job_receipt_sha256': digest(receipt)})
         return result
@@ -376,7 +420,7 @@ class ManagedJob:
 
 
 def validate_completion(root, *, operation_id, receipt_sha256, snapshot_id=None,
-                        source_manifest_sha256=None):
+                        source_manifest_sha256=None, require_success=True):
     """Internal capture prerequisite, in addition to existing proposal gates.
 
     The expected receipt hash belongs in external trusted authority, never source.
@@ -404,6 +448,8 @@ def validate_completion(root, *, operation_id, receipt_sha256, snapshot_id=None,
     validate_identity(intent, identity, initial)
     validate_identity(intent, identity, receipt['terminal'])
     terminal_facts(receipt['terminal'], receipt['populated'])
-    if receipt['terminal']['ExecMainCode'] != '1' or receipt['outcome'] != 'succeeded' or receipt['terminal']['Result'] != 'success' or receipt['terminal']['ExecMainStatus'] != '0':
+    if receipt['outcome'] not in {'succeeded', 'failed', 'cancelled', 'timed_out', 'uncertain'}:
+        raise ManagedJobError('job_outcome_unknown')
+    if require_success and (receipt['terminal']['ExecMainCode'] != '1' or receipt['outcome'] != 'succeeded' or receipt['terminal']['Result'] != 'success' or receipt['terminal']['ExecMainStatus'] != '0'):
         raise ManagedJobError('job_not_successful')
     return receipt

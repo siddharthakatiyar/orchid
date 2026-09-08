@@ -160,11 +160,34 @@ def verify_proposal_link(inputs: CandidateInputs, source: SourceView, *, termina
         if inputs.authority not in path.parents or evidence_file(path) != item:
             raise CandidateError("proposal_artifact_changed")
     if terminal:
+        if intent.get('managed_required'):
+            from .codex_smoke import inventory_codex_runtime
+            binding = intent['runtime_binding']
+            record = inputs.store.get_artifact(inputs._artifact_id(source.operation_id, 'native-runtime-binding'))
+            if record is None or record['payload'] != binding:
+                raise CandidateError('proposal_runtime_binding_missing')
+            inputs.verify_record(source.operation_id, 'native-runtime-binding', binding)
+            runtime = inventory_codex_runtime(Path(binding['root']), Path(binding['pinned_binary']),
+                binding['pinned_sha256'], runtime_binding=binding)
+            postflight = inputs.store.get_artifact(inputs._artifact_id(source.operation_id, 'proposal-postflight'))
+            if postflight is None:
+                raise CandidateError('proposal_postflight_missing')
+            observed = postflight['payload']
+            inputs.verify_record(source.operation_id, 'proposal-postflight', observed)
+            if runtime != observed['runtime'] or runtime['findings'] or observed['authority_scan']['findings']:
+                raise CandidateError('proposal_postflight_invalid')
         artifact = inputs.store.get_artifact(inputs._artifact_id(source.operation_id, "proposal-result"))
         if artifact is None:
             raise CandidateError("proposal_result_missing")
         result = artifact["payload"]
         inputs.verify_record(source.operation_id, "proposal-result", result)
+        if intent.get('managed_required'):
+            managed = result['managed_evidence']
+            if set(managed) != {'completion.json', 'transport.json', 'native-session.json'}:
+                raise CandidateError('proposal_managed_result_incomplete')
+            for item in managed.values():
+                if inputs.authority not in Path(item['path']).parents or evidence_file(Path(item['path'])) != item:
+                    raise CandidateError('proposal_managed_result_changed')
         for item in result["native_logs"]:
             if evidence_file(Path(item["path"]), inputs.limits.manifest_bytes) != item:
                 raise CandidateError("proposal_native_log_changed")

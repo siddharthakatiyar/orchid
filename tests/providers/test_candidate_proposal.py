@@ -31,10 +31,16 @@ CHECKS = (EDITABLE_UNIT, INDEPENDENT_GREETING)
 FAKE = r'''
 import json, os, sys, time, subprocess
 from pathlib import Path
-os.umask(0o022)
+if not managed_fixture: os.umask(0o022)
 args = sys.argv[1:]
 def option(key): return args[args.index(key)+1]
-def event(data): print(json.dumps(data), flush=True)
+def event(data):
+    if not managed_fixture:
+        print(json.dumps(data), flush=True)
+        return
+    encoded = json.dumps(data, ensure_ascii=False).encode() + b'\n'
+    for index in range(0, len(encoded), 3):
+        os.write(1, encoded[index:index+3]); time.sleep(.001)
 text = sys.stdin.read()
 assignment = json.loads(text.split('Mandatory assignment:\n')[1].split('\nSupplementary context')[0])
 assert '--skip-git-repo-check' in args and '--sandbox' not in args
@@ -52,7 +58,8 @@ assert snapshot['logical_role'] == 'implementation_worker' and snapshot['lifecyc
 assert (final.parent / 'spawn-claim').is_file()
 assert not Path('.orchid').exists()
 (final.parent / 'fake-started').write_text('deterministic fake executable, no containment claim')
-event({'type':'thread.started','thread_id':'fake-proposal'})
+event({'type':'thread.started','thread_id':'fake-proposal-नमस्ते' if managed_fixture else 'fake-proposal'})
+if managed_fixture: time.sleep(.2)
 if mode in ('timeout', 'cancel'):
     time.sleep(10)
 if mode == 'nonzero':
@@ -62,7 +69,14 @@ if mode == 'malformed_jsonl':
     print('{broken', flush=True)
 Path('greeting.py').write_text(implementation)
 Path('test_greeting.py').write_text(tests)
-if mode == 'addition': Path('new.py').write_text('generated')
+if mode in ('atomic-default', 'atomic-preserve'):
+    Path('temporary').write_text(implementation)
+    if mode == 'atomic-preserve': Path('temporary').chmod(Path('greeting.py').stat().st_mode & 0o777)
+    os.replace('temporary', 'greeting.py')
+if mode == 'mode-change': Path('greeting.py').chmod(0o755)
+if mode == 'addition':
+    Path('new.py').write_text('generated')
+    Path('new.py').chmod(0o644)
 if mode == 'deletion': Path('greeting.py').unlink()
 if mode == 'env':
     Path('nested').mkdir()
@@ -91,18 +105,29 @@ if mode != 'missing_final':
     final.write_text('{malformed' if mode == 'malformed' else json.dumps(payload))
 if mode == 'turn_failed': event({'type':'turn.failed','error':{'code':'failure'}})
 if mode != 'no_terminal': event({'type':'turn.completed','usage':{'input_tokens':20,'output_tokens':10}})
+if mode == 'terminal-then-failed': sys.exit(7)
+if mode == 'terminal-child':
+    subprocess.Popen(['/usr/bin/python3','-I','-c','import time;time.sleep(1)'], start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if mode == 'terminal-cancel': time.sleep(15)
 '''
 
 
-def prepared(tmp_path, monkeypatch, mode='good', *, qualify=True, timeout=3):
+def prepared(tmp_path, monkeypatch, mode='good', *, qualify=True, timeout=3,
+             managed=False, native_binary=None):
     inputs, source = prepare_candidate_fixture(tmp_path / 'run', operation_id='proposal-test')
     binary = inputs.authority / 'fake-codex'
-    binary.write_text(f'#!{sys.executable}\nmode={mode!r}\nimplementation={UPDATED_IMPLEMENTATION!r}\ntests={UPDATED_TEST!r}\n' + FAKE)
+    binary.write_text(f'#!{sys.executable}\nmode={mode!r}\nmanaged_fixture={managed!r}\nimplementation={UPDATED_IMPLEMENTATION!r}\ntests={UPDATED_TEST!r}\n' + FAKE)
     binary.chmod(0o700)
     engine = _engine(binary)
     qualification = inputs.authority / 'fake-qualification.json'
     qualification.write_bytes(engine.qualification_path.read_bytes())
     engine = replace(engine, qualification_path=qualification)
+    if managed:
+        home = Path(source.directory).parent / 'fixture-home'; home.mkdir(mode=0o700)
+        engine = replace(engine, parent_home_path=home,
+            parent_codex_home_path=Path(source.directory).parent / 'runtime',
+            trusted_runtime_paths=(native_binary or binary,))
     yaml = YAML(typ='safe')
     document = yaml.load(Path('config/control-plane.yaml'))
     for role in document['roles'].values():
@@ -127,7 +152,8 @@ def prepared(tmp_path, monkeypatch, mode='good', *, qualify=True, timeout=3):
     loaded = load_configuration(config, environment={}, runtime_override_path=None)
     resolved = build_resolved_control_plane_config(loaded, reload_generation=0)
     operation = prepare_candidate_proposal(inputs=inputs, source=source, resolved=resolved, engine_config=engine,
-        capabilities=_capabilities(binary, available_model_ids=('gpt-5.6-luna',), supports_skip_git_repo_check=True))
+        capabilities=_capabilities(binary, available_model_ids=('gpt-5.6-luna',), supports_skip_git_repo_check=True,
+            **({'version':'codex-cli 0.153.4'} if native_binary is not None else {})), managed=managed)
     if qualify:
         # Only host/qualification observation is simulated. Actual CLI, snapshot,
         # admission, Git finalizer and exact-candidate checks all execute below.
