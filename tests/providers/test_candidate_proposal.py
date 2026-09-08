@@ -359,3 +359,14 @@ def test_source_changes_before_spawn_are_rejected(tmp_path, monkeypatch):
     result = run_candidate_proposal(operation, checks=CHECKS)
     assert result['status'] == 'proposal_rejected'
     assert not native_dir(operation).exists()
+
+
+def test_fake_proposal_cannot_capture_without_required_managed_receipt(tmp_path, monkeypatch):
+    """Required intent exists before fake dispatch; zero exit/PGID emptiness cannot satisfy it."""
+    operation = prepared(tmp_path, monkeypatch)
+    inputs, source = operation.request.inputs, operation.request.source
+    inputs.persist(source.operation_id, 'managed-job-intent', {
+        'root':str(inputs.authority/'managed-job'), 'intent_sha256':'a'*64})
+    with pytest.raises(CandidateError, match='candidate_managed_completion_missing'):
+        run_candidate_proposal(operation, checks=CHECKS, check_runner=SimulatedRunner())
+    assert_no_candidate(operation)

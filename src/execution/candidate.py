@@ -452,16 +452,47 @@ class CandidateInputs:
             if (proposal_result["process_result"] != LocalProcessRunner._result_json(result)
                     or journal.get("command_sha256") != intent["command_sha256"]):
                 raise CandidateError("candidate_proposal_process_mismatch")
+        managed = self.store.get_artifact(self._artifact_id(view.operation_id, "managed-job-intent"))
+        if managed is not None:
+            from execution.process.managed import (validate_completion, read_record, digest,
+                                                    ManagedJobError)
+            try:
+                binding = managed["payload"]
+                self.verify_record(view.operation_id, "managed-job-intent", binding)
+                root = Path(binding["root"])
+                if self.authority not in root.parents or Path(view.directory) in root.parents:
+                    raise CandidateError("candidate_managed_evidence_exposed")
+                completion = self.store.get_artifact(self._artifact_id(view.operation_id, "managed-job-completion"))
+                if completion is None:
+                    raise CandidateError("candidate_managed_completion_missing")
+                expected = completion["payload"]
+                self.verify_record(view.operation_id, "managed-job-completion", expected)
+                receipt = validate_completion(root, operation_id=view.operation_id,
+                    receipt_sha256=expected["receipt_sha256"], snapshot_id=snapshot_id,
+                    source_manifest_sha256=view.sha256)
+                intent = read_record(root / "intent.json")
+                if (receipt["intent_sha256"] != binding["intent_sha256"]
+                        or receipt["identity"]["pid"] != result.pid
+                        or intent["launch"]["cwd"] != view.directory
+                        or LocalProcessRunner._command_sha256(intent["launch"]["command"]) != journal["command_sha256"]
+                        or journal.get("managed_job_receipt_sha256") != digest(receipt)):
+                    raise CandidateError("candidate_managed_process_mismatch")
+            except CandidateError:
+                raise
+            except (ManagedJobError, KeyError, OSError, ValueError, TypeError) as error:
+                raise CandidateError("candidate_managed_completion_invalid") from error
+        elif journal.get("managed_job_receipt_sha256") is not None:
+            raise CandidateError("candidate_managed_intent_missing")
         if (recovered.state is not ProcessRecoveryState.TERMINAL_RECORDED
                 or journal["control_plane_invocation_id"] != view.operation_id
                 or journal["selected_snapshot_id"] != snapshot_id
                 or journal["cwd"] != view.directory
                 or journal["state"] != result.state.value
-                or recovered.pid != result.pid or recovered.pgid != result.pid
+                or recovered.pid != result.pid or (managed is None and recovered.pgid != result.pid)
                 or journal["result"] != LocalProcessRunner._result_json(result)
                 or result.run_id != view.operation_id):
             raise CandidateError("candidate_editor_evidence_uncertain")
-        if live_process_group_members(recovered.pgid):
+        if managed is None and live_process_group_members(recovered.pgid):
             raise CandidateError("candidate_editor_still_active")
         if read_trusted_file(path, 65536) != raw:
             raise CandidateError("candidate_editor_evidence_changed")
