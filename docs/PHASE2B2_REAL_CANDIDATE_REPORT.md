@@ -148,3 +148,143 @@ model review, integration approval and DONE remain disabled. The disposable fixt
 was not advanced through lifecycle approvals. No protected main/control checkout,
 global host/security/authentication configuration, CLI installation or account
 permissions were changed. No reset, rebase, merge, push or additional trial occurred.
+
+
+## 2026-09-09 — Activation implemented; conditional run blocked before reservation
+
+The native authorization path is implemented in commit
+`ea08fbce5de371537ee88712a389ae2f3a709e28`
+(`feat(codex): consume scoped restricted-trial authorization`). See the
+[activation report](PHASE2B2_RESTRICTED_TRIAL_ACTIVATION_REPORT.md) for the APIs,
+controller trust boundary, repeated-check/reservation semantics and offline proofs.
+The earlier blocked section and its evidence index are preserved unchanged.
+
+**The conditional trial was not reserved or dispatched: exactly 0 provider
+invocations.** The exact native request passed the public dry-run at
+`2026-09-09T13:33:22.772117+00:00`, but a subsequent scoped offline test-runtime
+postflight finding blocked the run. The controller exited before its commit
+barrier. Its issued context was closed by a controller-authored disposition,
+without consuming the model invocation allowance. No replacement attempt started.
+
+### Code and preparation identities
+
+Branch: `integration/mvp-foundation`. Preparation Git HEAD was
+`45790d84403f306519fb02c15a7390fd7e16cab9`; the prepared request binds the tested
+implementation's actual source hashes. Implementation commit:
+`ea08fbce5de371537ee88712a389ae2f3a709e28`.
+There is **no trial code HEAD**, because no live trial executed.
+
+| Identity | Value |
+| --- | --- |
+| Authorization ID | `phase2b2-checkpoint-c-20260909` |
+| Canonical authorization digest | `4c2a2bcebe103f1ffe7ebc79f0f8f79e2924b431acd6e8961d9031c04f558de6` |
+| Invocation / operation | `checkpoint-c-20260909-001` |
+| Genuine snapshot | `cfgsnap-v1-dafaaa6bf4223a412e4c466e8a700b50da3916edc7afec6a2fbcac6d14dc516e` |
+| Source manifest | `99ab018ddfeb2d8265c4a3b247b521b2dce5e1bdd0ea0c707398471a4370029a` |
+| Task identity | `55ce7353ff03e1f5f167ad909ee7561544748820cdb058cc4063bfc4d656bd69` |
+| Input revision | `fcc1b9c32bb1fd70ab05fff6d159ba5d764a5eb2` |
+| Prepared prompt digest | `0c9faa04bcf55326b126965891b98b705e23fb2b93d82857871c403ebc77c7d2` |
+| Proposal-schema digest | `a8f5bcbcb0661880285de7ddb98014bfabddbb6bc7eac2b23a733ce9f39f1589` |
+| Preflight runtime binding | `55c399e607cecba161219153bc6c4fcbce8215836779ba55cf93e7aec449f160` |
+
+The owner approval reference remains
+`f8a9eb58765ad69f9dccb54065f75d53dc6ceadec58a7a51ec7aa91f3f8c0f51`.
+The configuration resolved `gpt-5.6-luna`, `local_account`, subscription billing,
+`implementation_worker` / `implement`, operation `candidate_edits`, **90 seconds**,
+one invocation, no retries/fallback and no API credential references. No model,
+account, billing route or CLI version was substituted.
+
+The prompt/schema digests identify prepared bytes. No native proposal intent,
+spawn claim, managed reservation, output stream, runtime completion receipt or
+admission identity was created. These missing live records are not manufactured
+from the dry-run or historical offline proof.
+
+### Exact remaining blocker
+
+The existing offline fake-generator pipeline returned `candidate_produced`, with
+successful managed/runtime evidence, admission, trusted commit verification and
+both real contained checks. Its subsequent scoped artifact verification was
+**rejected** by the unchanged strict private-runtime inventory:
+
+- Both contained-test `codex/tmp` directories and exact native helper directories
+  had mode **0775**.
+- Their helper `.lock` files had mode **0664**.
+- Strict parent-mode checks rejected four helper aliases per runtime.
+- The authority scan records **8** `symlink_not_scanned` findings; the strict
+  inventories record **7 findings per runtime** (three modes and four references).
+
+The enclosing runtime, HOME and CODEX_HOME directories are **0700**. This finding
+does not establish credential exposure or failed behavioral assertions. It concerns
+the retained credential-free test-runtime footprint, not the saved account or the
+managed writer's service-local `UMask=0077`. QualifiedFixtureRunner records process
+cleanup and retains its private runtime, but its current result path has no
+matching strict runtime inventory/cleanup completion.
+
+The runtime objects and rejected inventories were retained without chmod, mode
+normalization, deletion, scanner relaxation or runner redesign. Because complete
+scoped post-test artifact verification could not be established through the
+unchanged runner, the conditional writer stopped before reservation as required
+for a prerequisite failure. The earlier missing authorization gate is resolved;
+this contained-test runtime postflight behavior is the remaining blocker.
+
+### Reached layers
+
+| Layer | Result |
+| --- | --- |
+| Repository, activation tests and refreshed transport proofs | Passed |
+| Explicit authorization / genuine preparation | Passed; scoped grant issued |
+| Actual public native dry-run | Passed before controller closure; non-consuming |
+| Overall conditional-run preflight | Blocked by offline contained-test runtime artifact inventory |
+| Reservation / provider dispatch | **Not reserved / 0** |
+| Native startup | Not reached |
+| Remote credentials / response | Not reached |
+| Remote proposal-schema acceptance | Not reached; no native response/error establishes acceptance or rejection |
+| Native proposal semantics | Not reached |
+| Managed target / whole-job completion | Not reached for the real candidate |
+| Account-runtime attribution/final inventory | No real-trial receipt; three historical prerequisite receipts verified separately |
+| Actual changed files / capture / admission | No changes; capture and admission not reached |
+| Candidate tree/commit/ref / trusted provenance | None; finalizer not invoked for this real candidate |
+| Exact-candidate object verification | Not reached; actual source, fixture main and control HEAD verified unchanged |
+| Required contained tests / independent acceptance | Not reached for a real candidate; offline results are not substituted |
+| Artifact scanning / cleanup | Real preflight/controller scans passed; offline post-test runtime inventory rejected and retained |
+
+The actual editable source matches its pinned SourceView byte-for-byte and
+mode-for-mode. `greeting.py`, `test_greeting.py` and prohibited `README.md` remain
+**100644** and unchanged. The authoritative fixture files also match the pinned
+base entries. No candidate ref exists; `refs/heads/main` and control HEAD still
+equal the input revision.
+
+The offline proof commit `5944137644feb06889b506c7b1c29d5c63beb51e` belongs to the
+simulated generator only. It is not a model-authored candidate result and is not
+reused for this real fixture. There is no real-trial `orchid_trusted_finalizer`
+provenance to report.
+
+### Tests, usage, cleanup and retained evidence
+
+Tests actually rerun for the implementation were **918 full-suite (164.54 s),
+508 provider (100.81 s), 157 execution (33.17 s), 11 truth-slice (6.12 s)**.
+All 39 new authorization cases passed. `git diff --check` passed. No implementation
+code changed after these gates; this disposition commit changes documentation and
+evidence references only.
+
+Native session/turn identifiers and provider usage are **unreported**.
+USD/subscription charge is **unknown**. The top-level dispatch count is not an
+underlying HTTP-request count. There is no real provider job requiring cleanup.
+The controller stopped without dispatch. Offline checks recorded successful process
+cleanup; their rejected private runtime footprint remains preserved.
+
+Evidence root: `/home/<USER>/.orchid-activation-20260909`.
+The outcome is `conditional-outcome.json`; detailed rejection evidence is
+`offline-postflight-scan.json`. Grant and closure records are under
+`/home/<USER>/.local/state/orchid/restricted-trials/phase2b2-checkpoint-c-20260909`.
+See `phase2b2_restricted_trial_activation_evidence.json` and
+`phase2b2_restricted_candidate_disposition_evidence.json` for verified references.
+Persistent account homes were not recursively scanned or indexed. Credentials
+were not copied, inspected, hashed or exported. Historical reports, receipts and
+indexes retain their original execution identities and code hashes.
+
+The final report commit is the commit introducing this section, with subject
+`docs(codex): record restricted trial blocked by test-runtime inventory`; its exact
+hash is returned with the task result. Finish clean on `integration/mvp-foundation`.
+No push. Production, assigned-worker-branch publication, completed WorkerOutput v1,
+review, integration approval and DONE remain disabled. No next phase was started.
