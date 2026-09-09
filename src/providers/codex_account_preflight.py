@@ -16,13 +16,13 @@ def _directory(path: Path) -> dict:
         raise ValueError('account_absolute_normal_path_required')
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for part in path.parts[1:]:
+        for index, part in enumerate(path.parts[1:], start=1):
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
             info = os.fstat(fd)
             system_sticky_ancestor = (info.st_uid == 0 and info.st_mode & stat.S_ISVTX
-                                      and part != path.parts[-1])
+                                      and index < len(path.parts) - 1)
             if info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022 and not system_sticky_ancestor):
                 raise ValueError('account_parent_ownership_or_mode')
         info = os.fstat(fd)
@@ -37,8 +37,8 @@ def _directory(path: Path) -> dict:
 def inspect_account_mapping(home: Path, codex_home: Path) -> dict:
     """Observe explicit roots and exact bootstrap paths, without listing children.
 
-    There is deliberately no `ready` result: this checkpoint has no qualified
-    account-local runtime binding or safe managed status output channel.
+    There is deliberately no `ready` result: this diagnostic consumes neither
+    account-local runtime qualification nor managed account-status evidence.
     """
     result = {'version': 'codex-account-mapping-diagnostic-v1',
               'parent_home': str(home), 'parent_codex_home': str(codex_home),
