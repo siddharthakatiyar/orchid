@@ -39,12 +39,14 @@ class ManagedProcessRunner:
     _result_json = staticmethod(LocalProcessRunner._result_json)
 
     def __init__(self, log_root, *, source_manifest_sha256, on_intent,
-                 on_completion, before_release=None, manager=None, defer_reference_release=False):
+                 on_completion, before_release=None, manager=None, defer_reference_release=False,
+                 on_observation=None):
         self.log_root = Path(log_root)
         self.log_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.source_manifest_sha256 = source_manifest_sha256
         self.on_intent = on_intent
         self.on_completion = on_completion
+        self.on_observation = on_observation
         self.before_release = before_release
         self.manager = manager
         self.handle = None
@@ -93,6 +95,8 @@ class ManagedProcessRunner:
         if handle.result is not None:
             return handle.result
         observed, populated = handle.job.observe()
+        if self.on_observation is not None and time.monotonic() < handle.deadline:
+            self.on_observation(handle.job, observed, populated)
         pending = handle.job.root / 'target-exited-job-running.json'
         if populated == 1 and observed.get('ExecMainCode') in ('1', '2', '3') and not pending.exists():
             write_record(pending, {'observed': observed, 'populated': populated,

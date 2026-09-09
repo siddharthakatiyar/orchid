@@ -444,6 +444,12 @@ class CandidateInputs:
         recovered = reconcile_process_journal(path)
         snapshot_id = view.sha256  # Historical deterministic editor evidence only.
         proposal_intent = self.store.get_artifact(self._artifact_id(view.operation_id, "proposal-intent"))
+        runtime = self.store.get_artifact(self._artifact_id(view.operation_id, 'native-runtime-binding'))
+        runtime_path = self.authority / 'manifests' / f"{self._artifact_id(view.operation_id, 'native-runtime-binding')}.json"
+        if os.path.lexists(runtime_path) and runtime is None:
+            raise CandidateError('candidate_runtime_binding_missing')
+        if runtime is not None and proposal_intent is None:
+            raise CandidateError('candidate_proposal_intent_missing')
         if proposal_intent is not None:
             from providers.proposal import verify_proposal_link
             snapshot_id = verify_proposal_link(self, view)

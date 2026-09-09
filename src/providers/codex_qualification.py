@@ -27,12 +27,13 @@ def managed_proposal_code_binding():
     names = ('execution/process/managed.py', 'execution/process/managed_launcher.py',
              'execution/process/managed_transport.py', 'providers/codex_cli.py',
              'providers/codex_proposal.py', 'providers/codex_smoke.py',
+             'providers/codex_account_runtime.py', 'providers/codex_account_status.py', 'providers/codex_account_preflight.py',
              'providers/codex_permissions.py', 'providers/codex_qualification.py',
              'providers/proposal.py', 'providers/gateway.py', 'execution/candidate.py', 'execution/candidate_proposal.py')
     return {name: sha256_file(root / name) for name in names}
 
 
-def evaluate_candidate_proposal(adapter, request, profile):
+def _evaluate_candidate_proposal(adapter, request, profile, *, eligibility_only=False):
     """Request-specific non-model eligibility; authenticated deployment stays blocked.
 
     A fixture grant binds one deterministic executable and genuine managed/native
@@ -88,12 +89,22 @@ def evaluate_candidate_proposal(adapter, request, profile):
         request.inputs.verify_record(request.source.operation_id, 'native-runtime-binding', binding)
         if str(config.parent_codex_home_path) != binding['root']:
             return False, 'codex_candidate_runtime_mapping_changed'
-        inventory = inventory_codex_runtime(Path(binding['root']), native,
-            evidence['native_binary']['sha256'], runtime_binding=binding)
-        if inventory['findings']:
-            return False, 'codex_candidate_runtime_invalid'
-        roots = (Path(request.source.directory), request.inputs.authority,
-                 config.scratch_base_path, Path(binding['root']), config.parent_home_path)
+        from .codex_account_runtime import ACCOUNT_MODE, validate_live
+        if binding.get('mode') == ACCOUNT_MODE:
+            validate_live(binding)
+            if (str(config.parent_home_path) != binding['home']
+                    or binding['operation_id'] != request.source.operation_id
+                    or binding['snapshot_id'] != request.snapshot.snapshot_id
+                    or binding['source_sha256'] != request.source.sha256):
+                return False, 'codex_candidate_account_binding_changed'
+            roots = (Path(request.source.directory), request.inputs.authority, config.scratch_base_path)
+        else:
+            inventory = inventory_codex_runtime(Path(binding['root']), native,
+                evidence['native_binary']['sha256'], runtime_binding=binding)
+            if inventory['findings']:
+                return False, 'codex_candidate_runtime_invalid'
+            roots = (Path(request.source.directory), request.inputs.authority,
+                     config.scratch_base_path, Path(binding['root']), config.parent_home_path)
         if any(root is None or root != root.resolve(strict=True) or not root.is_dir()
                or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077 for root in roots):
             return False, 'codex_candidate_topology_invalid'
@@ -140,11 +151,17 @@ def evaluate_candidate_proposal(adapter, request, profile):
                         or pending['observed'].get('ExecMainCode') != '1'
                         or int(pending['observed'].get('ExecMainExitTimestampMonotonic', '0')) <= 0):
                     return False, 'codex_candidate_child_observation_invalid'
+        if eligibility_only:
+            if binding.get('mode') != ACCOUNT_MODE or config.binary_path != native:
+                return False, 'codex_candidate_account_trial_topology_required'
+            request.verify()
+            return True, None
         if evidence.get('scope') != 'deterministic_fixture_only':
             return False, 'codex_candidate_authenticated_runtime_unproven'
         fixture = evidence['fixture_executable']
         if config.binary_path == native or config.binary_path.resolve() == native.resolve():
-            return False, 'codex_candidate_authenticated_runtime_unproven'
+            return False, ('codex_candidate_restricted_trial_authorization_required'
+                           if binding.get('mode') == ACCOUNT_MODE else 'codex_candidate_authenticated_runtime_unproven')
         if (str(config.binary_path) != fixture['path']
                 or sha256_file(config.binary_path) != fixture['sha256']):
             return False, 'codex_candidate_fixture_identity_changed'
@@ -152,6 +169,57 @@ def evaluate_candidate_proposal(adapter, request, profile):
         return True, None
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return False, 'codex_candidate_combined_evidence_invalid'
+
+def evaluate_candidate_proposal(adapter, request, profile):
+    # Dispatch remains fixture-only. A prerequisite evaluation is no authorization.
+    return _evaluate_candidate_proposal(adapter, request, profile)
+
+
+def evaluate_account_trial_prerequisites(adapter, request, profile, *, account_proofs):
+    """Separate offline decision: no dispatch and no claim of remote validation.
+
+    Proofs are explicit (CandidateInputs, SourceView, binding) triples, verified
+    through the same durable capture gate. No current helper discovery is used.
+    """
+    from .codex_account_runtime import ACCOUNT_MODE, verify_historical, validate_live
+    from execution.process.managed import digest
+    unavailable = {'status': 'ineligible', 'remote_credentials_verified': False,
+                   'schema_model_behavior_verified': False, 'dispatch_authorized': False}
+    ready, reason = _evaluate_candidate_proposal(adapter, request, profile, eligibility_only=True)
+    if not ready:
+        return {**unavailable, 'reason': reason}
+    try:
+        binding = adapter.process_runner.runtime_binding
+        validate_live(binding)
+        generated, actual = [], []
+        for inputs, source, proof_binding in account_proofs:
+            receipt = verify_historical(inputs, source, proof_binding)
+            if proof_binding['pinned_binary'] != binding['pinned_binary'] or proof_binding['pinned_sha256'] != binding['pinned_sha256']:
+                raise ValueError('native identity mismatch')
+            if proof_binding['root'] == binding['root'] and proof_binding['home'] == binding['home']:
+                if proof_binding['roots'] != binding['roots'] or proof_binding['parent_launch'] != binding['parent_launch']:
+                    raise ValueError('selected account proof identity mismatch')
+                actual.append((proof_binding, receipt))
+            else:
+                generated.append((proof_binding, receipt))
+        if (binding['mode'] != ACCOUNT_MODE or len(actual) != 1 or len(generated) != 2
+                or generated[0][0]['root'] != generated[1][0]['root']
+                or generated[0][1]['managed_root'] == generated[1][1]['managed_root']
+                or {v['helper']['path'] for v in generated[0][1]['inventories']} &
+                   {v['helper']['path'] for v in generated[1][1]['inventories']}):
+            raise ValueError('required invocation proofs missing or borrowed')
+        return {'status': 'eligible_for_separately_authorized_restricted_trial',
+                'structural_prerequisites': 'verified_current',
+                'saved_account_label': binding['status']['normalized']['status'],
+                'managed_transport_lifetime': 'verified_non_generation',
+                'native_runtime_attribution_inventory': 'verified_generated_and_selected_account',
+                'request_topology': 'verified_current',
+                'proof_receipt_sha256': [digest(r) for _, r in generated + actual],
+                'remote_credentials_verified': False, 'schema_model_behavior_verified': False,
+                'dispatch_authorized': False}
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return {**unavailable, 'reason': 'codex_candidate_account_runtime_proofs_invalid'}
+
 
 WORKSPACE_REQUIRED_PROBES = (
     "workspace_profile_launch_allowed",

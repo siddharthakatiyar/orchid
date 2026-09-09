@@ -159,6 +159,26 @@ def verify_proposal_link(inputs: CandidateInputs, source: SourceView, *, termina
         path = Path(item["path"])
         if inputs.authority not in path.parents or evidence_file(path) != item:
             raise CandidateError("proposal_artifact_changed")
+    from .codex_account_runtime import ACCOUNT_MODE, validate_live, verify_historical
+    runtime_record = inputs.store.get_artifact(inputs._artifact_id(source.operation_id, 'native-runtime-binding'))
+    if intent.get('managed_required') and runtime_record is None:
+        raise CandidateError('proposal_runtime_binding_missing')
+    if runtime_record is not None:
+        binding = runtime_record['payload']
+        inputs.verify_record(source.operation_id, 'native-runtime-binding', binding)
+        if not intent.get('managed_required') or intent.get('runtime_binding') != binding:
+            raise CandidateError('proposal_runtime_mode_or_marker_changed')
+        if binding.get('mode') == ACCOUNT_MODE:
+            if (binding['operation_id'] != source.operation_id or binding['snapshot_id'] != snapshot.snapshot_id
+                    or binding['source_sha256'] != source.sha256
+                    or binding['topology']['source'] != source.directory
+                    or binding['topology']['authority'] != str(inputs.authority)
+                    or Path(intent['scratch_directory']).parent != Path(binding['topology']['scratch'])):
+                raise CandidateError('proposal_account_invocation_changed')
+            if terminal:
+                verify_historical(inputs, source, binding)
+            else:
+                validate_live(binding)
     if terminal:
         if intent.get('managed_required'):
             from .codex_smoke import inventory_codex_runtime
@@ -167,8 +187,9 @@ def verify_proposal_link(inputs: CandidateInputs, source: SourceView, *, termina
             if record is None or record['payload'] != binding:
                 raise CandidateError('proposal_runtime_binding_missing')
             inputs.verify_record(source.operation_id, 'native-runtime-binding', binding)
-            runtime = inventory_codex_runtime(Path(binding['root']), Path(binding['pinned_binary']),
-                binding['pinned_sha256'], runtime_binding=binding)
+            runtime = (verify_historical(inputs, source, binding) if binding.get('mode') == ACCOUNT_MODE else
+                inventory_codex_runtime(Path(binding['root']), Path(binding['pinned_binary']),
+                    binding['pinned_sha256'], runtime_binding=binding))
             postflight = inputs.store.get_artifact(inputs._artifact_id(source.operation_id, 'proposal-postflight'))
             if postflight is None:
                 raise CandidateError('proposal_postflight_missing')

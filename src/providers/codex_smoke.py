@@ -437,6 +437,14 @@ def prepare_codex_runtime(root: Path, pinned_binary: Path, pinned_sha256: str) -
             "policy_sha256": codex_runtime_policy_sha256()}
 
 
+def approved_codex_runtime_reference(*, relative, target, uid, safe_parents, pinned_binary):
+    """Shared strict alias rule for fresh trees and exactly attributed account helpers."""
+    pattern = re.compile(r"tmp/arg0/codex-arg0[A-Za-z0-9]+/(apply_patch|applypatch|codex-execve-wrapper|codex-linux-sandbox)")
+    return bool(pattern.fullmatch(relative) and target == str(pinned_binary)
+                and uid == os.geteuid() and safe_parents
+                and pinned_binary.is_file() and not pinned_binary.is_symlink())
+
+
 def inventory_codex_runtime(root: Path, pinned_binary: Path, pinned_sha256: str, *,
                             runtime_binding: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
     """Inventory one designated private runtime home; never traverse a symlink."""
@@ -458,7 +466,6 @@ def inventory_codex_runtime(root: Path, pinned_binary: Path, pinned_sha256: str,
             or metadata.st_mode & 0o077):
         return {"findings": [{"path": ".", "category": "runtime_root_unsafe"}],
                 "validated_references": [], "regular_files": 0}
-    pattern = re.compile(r"tmp/arg0/codex-arg0[A-Za-z0-9]+/(apply_patch|applypatch|codex-execve-wrapper|codex-linux-sandbox)")
     for parent, directories, files in os.walk(root, followlinks=False):
         for name in sorted(directories + files):
             path = Path(parent) / name
@@ -469,9 +476,8 @@ def inventory_codex_runtime(root: Path, pinned_binary: Path, pinned_sha256: str,
                 safe_parents = all(stat.S_ISDIR(p.lstat().st_mode) and p.lstat().st_uid == os.geteuid()
                                    and not p.lstat().st_mode & 0o022
                                    for p in path.parents if p == root or root in p.parents)
-                if (pattern.fullmatch(relative) and target == str(pinned_binary)
-                        and info.st_uid == os.geteuid() and safe_parents
-                        and pinned_binary.is_file() and not pinned_binary.is_symlink()):
+                if approved_codex_runtime_reference(relative=relative, target=target, uid=info.st_uid,
+                        safe_parents=safe_parents, pinned_binary=pinned_binary):
                     references.append({"path": relative, "target": target,
                                        "target_recursively_scanned": False})
                 else:

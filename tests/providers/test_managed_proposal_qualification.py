@@ -18,9 +18,9 @@ from tests.execution.test_managed_jobs import evidence as job_evidence
 from tests.providers.test_candidate_proposal import prepared
 
 
-def fixture(tmp_path, monkeypatch):
+def fixture(tmp_path, monkeypatch, *, account_runtime=None):
     binary = tmp_path / 'native-fixture'; binary.write_text('simulated native bytes'); binary.chmod(0o700)
-    operation = prepared(tmp_path, monkeypatch, qualify=False, managed=True, native_binary=binary)
+    operation = prepared(tmp_path, monkeypatch, qualify=False, managed=True, native_binary=binary, account_runtime=account_runtime)
     config = operation.adapter.engine_config
     config.scratch_base_path.mkdir(mode=0o700)
     scratch = CodexInvocationScratch.create(scratch_base=config.scratch_base_path, invocation_id='qualification',

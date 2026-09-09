@@ -114,7 +114,7 @@ if mode == 'terminal-cancel': time.sleep(15)
 
 
 def prepared(tmp_path, monkeypatch, mode='good', *, qualify=True, timeout=3,
-             managed=False, native_binary=None):
+             managed=False, native_binary=None, account_runtime=None):
     inputs, source = prepare_candidate_fixture(tmp_path / 'run', operation_id='proposal-test')
     binary = inputs.authority / 'fake-codex'
     binary.write_text(f'#!{sys.executable}\nmode={mode!r}\nmanaged_fixture={managed!r}\nimplementation={UPDATED_IMPLEMENTATION!r}\ntests={UPDATED_TEST!r}\n' + FAKE)
@@ -128,6 +128,8 @@ def prepared(tmp_path, monkeypatch, mode='good', *, qualify=True, timeout=3,
         engine = replace(engine, parent_home_path=home,
             parent_codex_home_path=Path(source.directory).parent / 'runtime',
             trusted_runtime_paths=(native_binary or binary,))
+    if account_runtime is not None:
+        engine = replace(engine, parent_home_path=account_runtime[0], parent_codex_home_path=account_runtime[1])
     yaml = YAML(typ='safe')
     document = yaml.load(Path('config/control-plane.yaml'))
     for role in document['roles'].values():
@@ -153,7 +155,8 @@ def prepared(tmp_path, monkeypatch, mode='good', *, qualify=True, timeout=3,
     resolved = build_resolved_control_plane_config(loaded, reload_generation=0)
     operation = prepare_candidate_proposal(inputs=inputs, source=source, resolved=resolved, engine_config=engine,
         capabilities=_capabilities(binary, available_model_ids=('gpt-5.6-luna',), supports_skip_git_repo_check=True,
-            **({'version':'codex-cli 0.153.4'} if native_binary is not None else {})), managed=managed)
+            **({'version':'codex-cli 0.153.4'} if native_binary is not None else {})), managed=managed,
+        **({'runtime_mode':'persistent_account_v1','account_status_authority':account_runtime[2]} if account_runtime is not None else {}))
     if qualify:
         # Only host/qualification observation is simulated. Actual CLI, snapshot,
         # admission, Git finalizer and exact-candidate checks all execute below.

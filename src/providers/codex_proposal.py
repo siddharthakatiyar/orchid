@@ -228,8 +228,10 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
             if receipt['intent_sha256'] != job_binding['intent_sha256']:
                 raise CandidateError('proposal_managed_intent_changed')
             binding = intent['runtime_binding']
-            runtime = inventory_codex_runtime(Path(binding['root']), Path(binding['pinned_binary']),
-                binding['pinned_sha256'], runtime_binding=binding)
+            from .codex_account_runtime import ACCOUNT_MODE, verify_historical
+            runtime = (verify_historical(inputs, source, binding) if binding.get('mode') == ACCOUNT_MODE else
+                inventory_codex_runtime(Path(binding['root']), Path(binding['pinned_binary']),
+                    binding['pinned_sha256'], runtime_binding=binding))
             scan = scan_smoke_artifacts(inputs.authority)
             inputs.persist(source.operation_id, 'proposal-postflight',
                            {'runtime': runtime, 'authority_scan': scan, 'receipt_sha256': digest(receipt)})

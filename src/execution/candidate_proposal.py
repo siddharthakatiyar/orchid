@@ -28,12 +28,16 @@ class PreparedCandidateProposal:
 
 
 def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capabilities,
-                               context=b'{}', process_environment=None, managed=False):
+                               context=b'{}', process_environment=None, managed=False,
+                               runtime_mode='fresh_private_v1', account_status_authority=None):
     """Use the genuine loader result, resolver, environment builder and persisted snapshot.
 
     Only an explicit smoke-only config with one implementation target is accepted.
     Production routing and the ordinary completed-worker invocation remain untouched.
     """
+    from providers.codex_account_runtime import ACCOUNT_MODE, FRESH_MODE
+    if runtime_mode not in (ACCOUNT_MODE, FRESH_MODE) or (runtime_mode == ACCOUNT_MODE and not managed):
+        raise CandidateError('proposal_runtime_mode_invalid')
     active = [(key, role) for key, role in resolved.config.roles.items() if role.enabled]
     if len(active) != 1 or active[0][0] is not LogicalRole.IMPLEMENTATION_WORKER:
         raise CandidateError("proposal_smoke_config_required")
@@ -71,18 +75,36 @@ def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capab
         roots = (Path(source.directory), inputs.authority, engine.scratch_base_path)
         if any(runtime == root or runtime in root.parents or root in runtime.parents for root in roots):
             raise CandidateError('proposal_runtime_topology_overlap')
-        binding = prepare_codex_runtime(runtime, engine.trusted_runtime_paths[0],
-                                        sha256_file(engine.trusted_runtime_paths[0]))
+        observer = None
+        if runtime_mode == ACCOUNT_MODE:
+            from providers.codex_account_runtime import prepare_account_runtime, AccountRuntimeObserver
+            if account_status_authority is None or engine.parent_home_path is None:
+                raise CandidateError('proposal_account_status_missing')
+            binding = prepare_account_runtime(home=engine.parent_home_path, account=runtime,
+                native=engine.trusted_runtime_paths[0], native_sha256=sha256_file(engine.trusted_runtime_paths[0]),
+                status_authority=account_status_authority, operation_id=source.operation_id,
+                snapshot_id=prepared.snapshot.snapshot_id, source_sha256=source.sha256,
+                source=source.directory, scratch=engine.scratch_base_path, authority=inputs.authority)
+            observer = AccountRuntimeObserver(binding,
+                lambda name, value: inputs.persist(source.operation_id, name, value))
+        else:
+            binding = prepare_codex_runtime(runtime, engine.trusted_runtime_paths[0],
+                                            sha256_file(engine.trusted_runtime_paths[0]))
         inputs.persist(source.operation_id, 'native-runtime-binding', binding)
         def bind(intent, root):
+            if observer is not None:
+                from providers.codex_account_runtime import validate_job_binding
+                validate_job_binding(binding, intent)
             inputs.persist(source.operation_id, 'managed-job-intent',
                            {'root': str(root), 'intent_sha256': digest(intent)})
         def complete(receipt, root):
             inputs.persist(source.operation_id, 'managed-job-completion',
                            {'receipt_sha256': digest(receipt)})
+            if observer is not None:
+                observer.finalize(receipt, root)
         runner = ManagedProcessRunner(inputs.authority / 'proposal-process',
             source_manifest_sha256=source.sha256, on_intent=bind, on_completion=complete,
-            defer_reference_release=True)
+            defer_reference_release=True, on_observation=observer)
         runner.runtime_binding = binding
     else:
         runner = LocalProcessRunner(inputs.authority / "proposal-process", cancellation_grace_seconds=.2)
