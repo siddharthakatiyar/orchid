@@ -1090,7 +1090,7 @@ class CodexCliAdapter:
 
     def qualify_proposal(self, request, profile):
         from .codex_qualification import evaluate_candidate_proposal
-        ready, reason = evaluate_candidate_proposal(self, request, profile)
+        ready, reason = evaluate_candidate_proposal(self, request, profile, authorization=request.authorization)
         return PreflightResult('ready' if ready else 'misconfigured', reason)
 
     def invoke_proposal(self, request, cancellation, child_environment):

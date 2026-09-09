@@ -1,4 +1,4 @@
-"""Offline B4.2 prerequisite decision, never a dispatch or authorization."""
+"""Offline prerequisite and prepared-authorization inspection; never dispatches."""
 import argparse
 from dataclasses import replace
 import json
@@ -15,6 +15,27 @@ from providers.codex_qualification import evaluate_account_trial_prerequisites
 from providers.codex_status_wrapper import NATIVE_BINARY
 from tests.providers.test_candidate_proposal import prepared
 from tools.probe_managed_proposal import fixture_evidence
+
+
+def diagnose_prepared_trial(operation, *, account_proofs):
+    """Use the current public gate with whatever trusted context was attached.
+
+    No context means denial. Valid context may qualify this exact request, but
+    this diagnostic never reserves, launches, or changes an existing reservation.
+    """
+    from execution.candidate_proposal import dry_run_candidate_proposal
+    config=operation.adapter.engine_config
+    scratch=CodexInvocationScratch.create(scratch_base=config.scratch_base_path.parent/'qualification-scratch',
+        invocation_id='account-diagnostic',worktree_path=Path(operation.request.source.directory))
+    try:
+        profile=build_candidate_profile(source=operation.request.source,scratch=scratch,runtime_paths=config.trusted_runtime_paths)
+        prerequisite=evaluate_account_trial_prerequisites(operation.adapter,operation.request,profile,account_proofs=account_proofs)
+        gate=dry_run_candidate_proposal(operation)
+        return {'prerequisites':prerequisite,'prepared_gate':{'status':gate.status,'reason':gate.reason_code},
+                'trusted_authorization_attached':operation.request.authorization is not None,
+                'reservation_created':False,'proposal_invocation_started':False,'provider_dispatch_count':0}
+    finally:
+        scratch.cleanup()
 
 
 def load_proof(root, operation_id):
@@ -36,6 +57,7 @@ def run(root,transport,generated,actual):
     _,fixture_decision=fixture_evidence(operation,transport)
     assert fixture_decision.status=='ready',fixture_decision
     operation.adapter.engine_config=replace(operation.adapter.engine_config,binary_path=NATIVE_BINARY)
+    operation.adapter.capabilities=replace(operation.adapter.capabilities,binary_path=NATIVE_BINARY)
     source=operation.request.source
     scratch=CodexInvocationScratch.create(scratch_base=operation.adapter.engine_config.scratch_base_path,
         invocation_id='eligibility-only',worktree_path=Path(source.directory))
@@ -50,9 +72,11 @@ def run(root,transport,generated,actual):
     assert decision['status']=='eligible_for_separately_authorized_restricted_trial',decision
     assert missing['status']==borrowed['status']=='ineligible'
     assert dispatch.status=='misconfigured',dispatch
+    prepared_diagnostic=diagnose_prepared_trial(operation,account_proofs=proofs)
+    assert prepared_diagnostic['prepared_gate']['status']=='misconfigured'
     result={'decision':decision,'missing_proof':missing,'borrowed_proof':borrowed,
             'generation_dispatch_gate':dispatch.reason_code,'model_calls':0,'api_calls':0,
-            'proposal_invocation_started':False,'checkpoint_c':False}
+            'proposal_invocation_started':False,'checkpoint_c':False,'prepared_diagnostic':prepared_diagnostic}
     write_record(operation.request.inputs.authority/'account-eligibility.json',result)
     scratch.cleanup()
     print(json.dumps(result))

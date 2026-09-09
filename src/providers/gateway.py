@@ -74,6 +74,23 @@ class ProviderGateway:
         adapter = self._registry.get(provider_name)
         return adapter.identity() if adapter is not None else None
 
+    def qualify_proposal(self, request, profile, *, selected_target):
+        """Read-only prepared-request decision: no reservation, executor or process."""
+        from supervisor.configured_execution import selected_target_from_snapshot
+        from .base import PreflightResult
+        try:
+            request.verify()
+            expected = selected_target_from_snapshot(request.snapshot)
+            adapter = self._registry.get(expected.provider_alias)
+            if (selected_target != expected or adapter is None
+                    or getattr(adapter, 'selected_target', None) != expected
+                    or not _selected_matches_identity(expected, adapter.identity())):
+                return PreflightResult('misconfigured', 'proposal_selected_identity_mismatch')
+            base = adapter.preflight()
+            return adapter.qualify_proposal(request, profile) if base.status == 'ready' else base
+        except Exception:
+            return PreflightResult('misconfigured', 'proposal_request_invalid')
+
     def invoke_proposal(self, request, cancellation=None, *, selected_target, child_environment):
         """Internal proposal result only; never normalize into completed WorkerOutput."""
         from supervisor.configured_execution import selected_target_from_snapshot

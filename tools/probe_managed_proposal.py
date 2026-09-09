@@ -27,7 +27,7 @@ from providers.proposal import PROPOSAL_OPERATION
 from tests.providers.test_candidate_proposal import prepared, CHECKS
 
 
-def fixture_evidence(operation, evidence_root):
+def _proposal_evidence(operation, evidence_root, *, native_trial=False):
     config = operation.adapter.engine_config
     config.scratch_base_path.mkdir(mode=0o700, exist_ok=True)
     native = config.trusted_runtime_paths[0]
@@ -44,7 +44,8 @@ def fixture_evidence(operation, evidence_root):
                         'job_root': str(authority / 'jobs' / ('transport-' + case))}
     now = datetime.now(UTC)
     evidence = {'probe_suite': MANAGED_PROPOSAL_PROBE_SUITE, 'operation': PROPOSAL_OPERATION,
-        'scope': 'deterministic_fixture_only', 'qualified_at': now.isoformat(),
+        'scope': 'account_restricted_trial_prerequisites' if native_trial else 'deterministic_fixture_only',
+        'qualified_at': now.isoformat(),
         'expires_at': (now + timedelta(days=1)).isoformat(),
         'os': platform.system(), 'kernel': platform.release(), 'manager': UserManager().show(),
         'required_properties': FIXED, 'creation_mask': '0077',
@@ -54,17 +55,33 @@ def fixture_evidence(operation, evidence_root):
         'billing_auth_policy': 'subscription/local_account/no_api_credentials',
         'native_binary': {'path': str(native), 'sha256': sha256(native.read_bytes()).hexdigest()},
         'codex_version': 'codex-cli 0.153.4',
-        'fixture_executable': {'path': str(config.binary_path), 'sha256': sha256(config.binary_path.read_bytes()).hexdigest()},
         'probes': probes,
         'authentication_observations': 'simulated fixture capabilities; real auth store not accessed',
         'authenticated_runtime_placement': 'unproven', 'live_schema_model_behavior': 'not_tested',
         'checkpoint_c_authorized': False}
-    # Replace only the generated regression helper's old fake qualification file.
-    config.qualification_path.write_text(json.dumps(evidence, indent=2) + '\n')
-    config.qualification_path.chmod(0o600)
+    if native_trial:
+        if config.binary_path != native:
+            raise ValueError('native_trial_executable_mismatch')
+        evidence['authentication_observations'] = 'bounded saved-account evidence checked separately; remote usability untested'
+        # A new prerequisite record, never a relabeled fixture executable grant.
+        write_record(config.qualification_path, evidence)
+    else:
+        evidence['fixture_executable'] = {'path': str(config.binary_path), 'sha256': sha256(config.binary_path.read_bytes()).hexdigest()}
+        # Replace only the generated regression helper's old fake qualification file.
+        config.qualification_path.write_text(json.dumps(evidence, indent=2) + '\n')
+        config.qualification_path.chmod(0o600)
     decision = operation.adapter.qualify_proposal(operation.request, profile)
     scratch.cleanup()
     return evidence, decision
+
+
+def fixture_evidence(operation, evidence_root):
+    return _proposal_evidence(operation, evidence_root)
+
+
+def native_trial_evidence(operation, evidence_root):
+    """Fresh non-generation prerequisites; grants no authorization by itself."""
+    return _proposal_evidence(operation, evidence_root, native_trial=True)
 
 
 def run(root, evidence_root, case):

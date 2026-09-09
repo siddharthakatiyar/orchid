@@ -29,12 +29,13 @@ def managed_proposal_code_binding():
              'providers/codex_proposal.py', 'providers/codex_smoke.py',
              'providers/codex_account_runtime.py', 'providers/codex_account_status.py', 'providers/codex_account_preflight.py',
              'providers/codex_permissions.py', 'providers/codex_qualification.py',
+             'providers/codex_trial_authorization.py',
              'providers/proposal.py', 'providers/gateway.py', 'execution/candidate.py', 'execution/candidate_proposal.py')
     return {name: sha256_file(root / name) for name in names}
 
 
-def _evaluate_candidate_proposal(adapter, request, profile, *, eligibility_only=False):
-    """Request-specific non-model eligibility; authenticated deployment stays blocked.
+def _evaluate_candidate_proposal(adapter, request, profile, *, eligibility_only=False, authorization=None):
+    """Request-specific qualification with a separate restricted native branch.
 
     A fixture grant binds one deterministic executable and genuine managed/native
     probe receipts. It cannot qualify the native executable for generation.
@@ -156,12 +157,23 @@ def _evaluate_candidate_proposal(adapter, request, profile, *, eligibility_only=
                 return False, 'codex_candidate_account_trial_topology_required'
             request.verify()
             return True, None
+        if config.binary_path == native or config.binary_path.resolve() == native.resolve():
+            if binding.get('mode') != ACCOUNT_MODE:
+                return False, 'codex_candidate_authenticated_runtime_unproven'
+            if authorization is None:
+                return False, 'codex_candidate_restricted_trial_authorization_required'
+            if (evidence.get('scope') != 'account_restricted_trial_prerequisites'
+                    or 'fixture_executable' in evidence or config.binary_path != native):
+                return False, 'codex_candidate_native_trial_evidence_required'
+            from .codex_trial_authorization import validate_restricted_trial
+            validate_restricted_trial(adapter, request, profile, authorization)
+            request.verify()
+            return True, None
+        if authorization is not None:
+            return False, 'codex_candidate_authorization_native_only'
         if evidence.get('scope') != 'deterministic_fixture_only':
             return False, 'codex_candidate_authenticated_runtime_unproven'
         fixture = evidence['fixture_executable']
-        if config.binary_path == native or config.binary_path.resolve() == native.resolve():
-            return False, ('codex_candidate_restricted_trial_authorization_required'
-                           if binding.get('mode') == ACCOUNT_MODE else 'codex_candidate_authenticated_runtime_unproven')
         if (str(config.binary_path) != fixture['path']
                 or sha256_file(config.binary_path) != fixture['sha256']):
             return False, 'codex_candidate_fixture_identity_changed'
@@ -170,9 +182,9 @@ def _evaluate_candidate_proposal(adapter, request, profile, *, eligibility_only=
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return False, 'codex_candidate_combined_evidence_invalid'
 
-def evaluate_candidate_proposal(adapter, request, profile):
-    # Dispatch remains fixture-only. A prerequisite evaluation is no authorization.
-    return _evaluate_candidate_proposal(adapter, request, profile)
+def evaluate_candidate_proposal(adapter, request, profile, *, authorization=None):
+    # A prerequisite evaluation alone remains non-dispatch and non-consuming.
+    return _evaluate_candidate_proposal(adapter, request, profile, authorization=authorization)
 
 
 def evaluate_account_trial_prerequisites(adapter, request, profile, *, account_proofs):

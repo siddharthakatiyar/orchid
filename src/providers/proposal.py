@@ -105,6 +105,8 @@ class ProposalRequest:
     source: SourceView
     snapshot: ExecutionConfigurationSnapshot
     context: bytes = b'{}'
+    # Trusted controller context. Never serialized into the worker prompt/schema.
+    authorization: object | None = None
 
     def verify(self) -> None:
         self.inputs.verify_source(self.source)
@@ -120,6 +122,9 @@ class ProposalRequest:
             raise CandidateError("proposal_assignment_identity_mismatch")
         if len(self.context) > MAX_CONTEXT_BYTES or not isinstance(strict_json(self.context), dict):
             raise CandidateError("proposal_context_invalid")
+        if self.authorization is not None:
+            from .codex_trial_authorization import verify_request_authorization
+            verify_request_authorization(self)
 
 
 @dataclass(frozen=True)
@@ -145,6 +150,8 @@ def verify_proposal_link(inputs: CandidateInputs, source: SourceView, *, termina
         raise CandidateError("proposal_intent_missing")
     intent = artifact["payload"]
     inputs.verify_record(source.operation_id, "proposal-intent", intent)
+    from .codex_trial_authorization import verify_authorization_link
+    verify_authorization_link(inputs, source, intent, terminal=terminal)
     snapshot = load_persisted_execution_snapshot(inputs.store, intent["snapshot_id"])
     if inputs.store.get_artifact(snapshot.snapshot_id)["task_id"] != source.task_id:
         raise CandidateError("proposal_snapshot_task_mismatch")

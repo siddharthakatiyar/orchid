@@ -1,4 +1,4 @@
-"""Codex implementation of the internal proposal operation; live gate is closed in A."""
+"""Codex proposal execution with qualified, explicitly scoped native activation."""
 from __future__ import annotations
 
 import os
@@ -90,6 +90,7 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
     common = None
     native_path = None
     scratch = None
+    trial_reserved = False
     def failure(status, code):
         raw = (adapter._simple_raw(status, safe_error_code=code) if common is None else
                RawAdapterOutcome(status, safe_error_code=code,
@@ -166,6 +167,9 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
         if getattr(adapter.process_runner, 'managed_required', False):
             intent['managed_required'] = True
             intent['runtime_binding'] = dict(adapter.process_runner.runtime_binding)
+        if request.authorization is not None:
+            from .codex_trial_authorization import authorization_reference
+            intent['restricted_trial_authorization'] = authorization_reference(request.authorization)
         inputs.persist(source.operation_id, "proposal-intent", intent)
         verify_proposal_link(inputs, source, terminal=False)
         # Revalidate selected launch evidence at the last pre-spawn boundary.
@@ -180,6 +184,10 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
         verify_proposal_link(inputs, source, terminal=False)
         # Durable exclusive claim: crashes and replay cannot dispatch a second turn.
         _write_private(artifact_dir / "spawn-claim", b"one invocation; recovery must not redispatch\n")
+        if request.authorization is not None:
+            from .codex_trial_authorization import reserve_restricted_trial
+            reserve_restricted_trial(adapter, request, profile, intent, artifact_dir / 'spawn-claim')
+            trial_reserved = True
         if intent.get('managed_required'):
             def release():
                 request.verify()
@@ -190,6 +198,9 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
                     raise CandidateError('proposal_source_changed_before_release')
                 if adapter.qualify_proposal(request, profile).status != 'ready':
                     raise CandidateError('proposal_qualification_changed_before_release')
+                if request.authorization is not None:
+                    from .codex_trial_authorization import authorize_managed_release
+                    authorize_managed_release(request)
             adapter.process_runner.before_release = release
         remaining = deadline - time.monotonic()
         if intent.get('managed_required') and remaining < 1:
@@ -271,5 +282,10 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
         return failure(AdapterStatus.INVALID_OUTPUT if process is not None else AdapterStatus.MISCONFIGURED,
                        "proposal_evidence_invalid")
     finally:
-        if getattr(adapter.process_runner, 'defer_reference_release', False):
-            adapter.process_runner.release_reference()
+        try:
+            if trial_reserved:
+                from .codex_trial_authorization import record_trial_disposition
+                record_trial_disposition(request, process)
+        finally:
+            if getattr(adapter.process_runner, 'defer_reference_release', False):
+                adapter.process_runner.release_reference()

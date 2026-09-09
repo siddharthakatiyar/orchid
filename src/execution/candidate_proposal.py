@@ -97,6 +97,8 @@ def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capab
                 validate_job_binding(binding, intent)
             inputs.persist(source.operation_id, 'managed-job-intent',
                            {'root': str(root), 'intent_sha256': digest(intent)})
+            from providers.codex_trial_authorization import bind_managed_reservation
+            bind_managed_reservation(inputs, source, intent, root)
         def complete(receipt, root):
             inputs.persist(source.operation_id, 'managed-job-completion',
                            {'receipt_sha256': digest(receipt)})
@@ -114,6 +116,22 @@ def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capab
     request = ProposalRequest(inputs, source, prepared.snapshot, context)
     request.verify()
     return PreparedCandidateProposal(request, prepared, composition.gateway, adapter)
+
+
+def dry_run_candidate_proposal(operation):
+    """Evaluate the actual public native/fixture gate without consuming a claim."""
+    from providers.codex_permissions import CodexInvocationScratch
+    from providers.codex_proposal import build_candidate_profile
+    config = operation.adapter.engine_config
+    scratch = CodexInvocationScratch.create(scratch_base=config.scratch_base_path.parent / 'qualification-scratch',
+        invocation_id='dry-run', worktree_path=Path(operation.request.source.directory))
+    try:
+        profile = build_candidate_profile(source=operation.request.source, scratch=scratch,
+                                           runtime_paths=config.trusted_runtime_paths)
+        return operation.gateway.qualify_proposal(operation.request, profile,
+                                                  selected_target=operation.prepared.selected_target)
+    finally:
+        scratch.cleanup()
 
 
 def run_candidate_proposal(operation, *, checks, check_runner=None, cancellation=None):
