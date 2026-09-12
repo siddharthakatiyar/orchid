@@ -18,6 +18,7 @@ from config import load_configuration, build_resolved_control_plane_config
 from config.schema import to_primitive
 from execution.candidate_demo import prepare_candidate_fixture, EDITABLE_UNIT, INDEPENDENT_GREETING
 from execution.candidate_contained import QualifiedFixtureRunner
+from execution.candidate_test_completion import completion_code_binding
 from execution.candidate_proposal import (prepare_candidate_proposal, dry_run_candidate_proposal,
                                           run_candidate_proposal)
 from execution.process.managed import digest, read_record, write_record
@@ -27,7 +28,9 @@ from providers.codex_proposal import build_candidate_profile
 from providers.codex_qualification import (CodexContainmentQualification, current_qualification_facts,
     evaluate_qualification, managed_proposal_code_binding, sha256_file)
 from providers.codex_trial_authorization import (CONTROLLER_ROOT, provision_restricted_trial,
-                                                authorization_reference)
+                                                authorization_reference, provision_restricted_trial_successor,
+                                                verify_unreserved_predecessor, disposition_name,
+                                                close_unreserved_trial)
 from providers.proposal import evidence_file, proposal_schema
 from tools.evaluate_account_trial import load_proof, diagnose_prepared_trial
 from tools.probe_managed_proposal import native_trial_evidence
@@ -52,12 +55,29 @@ def contained_readiness(inputs, qualification_path):
     record = {'qualification':evidence_file(qualification_path),'facts':to_primitive(facts),
               'checks':[{'id':check.check_id,'sha256':check.sha256} for check in CHECKS],
               'timeout_seconds':10,'output_limit_bytes':1048576,
-              'current_candidate_checks_executed':False}
+              'current_candidate_checks_executed':False,'completion_code_binding':completion_code_binding(),
+              'creation_mask':'0077','integrated_postflight_required':True}
     return record,QualifiedFixtureRunner(inputs,qualification_path=qualification_path,binary=native,launcher=launcher)
 
 
-def prepare(root, configuration, transport, proof_references, *, account_home, account_root, status_authority):
-    if (CONTROLLER_ROOT/'authorization.json').exists() or (CONTROLLER_ROOT/'reservation.json').exists():
+def verify_implementation_head(implementation_head):
+    def git(*args):
+        return subprocess.check_output(['/usr/bin/git',*args],cwd=REPO,text=True).strip()
+    if (not re.fullmatch('[0-9a-f]{40}',implementation_head or '')
+            or git('rev-parse','HEAD') != implementation_head
+            or git('branch','--show-current') != 'integration/mvp-foundation'
+            or git('status','--porcelain')):
+        raise ValueError('implementation_commit_or_clean_tree_required')
+
+
+def prepare(root, configuration, transport, proof_references, *, account_home, account_root, status_authority,
+            successor=False, implementation_head=None, offline_proof=None):
+    if successor:
+        verify_implementation_head(implementation_head)
+        from tools.contained_runtime_evidence import verify_offline_proof
+        verify_offline_proof(offline_proof)
+        verify_unreserved_predecessor()
+    elif (CONTROLLER_ROOT/'authorization.json').exists() or (CONTROLLER_ROOT/'reservation.json').exists():
         raise ValueError('existing_restricted_trial_requires_inspection_not_replacement')
     qualification = REPO/'docs/phase2a3d_codex_containment_qualification.json'
     host = CodexContainmentQualification.from_mapping(read_record(qualification))
@@ -75,7 +95,7 @@ def prepare(root, configuration, transport, proof_references, *, account_home, a
     capabilities = CodexCliCapabilities(**{k:v for k,v in observed.items() if k in allowed})
     loaded = load_configuration(configuration,environment={},runtime_override_path=None)
     resolved = build_resolved_control_plane_config(loaded,reload_generation=0)
-    inputs,source = prepare_candidate_fixture(root,operation_id='checkpoint-c-20260909-001')
+    inputs,source = prepare_candidate_fixture(root,operation_id='checkpoint-c-20260912-001' if successor else 'checkpoint-c-20260909-001')
     engine = CodexEngineConfig(binary_path=native,version_constraint='==0.153.4',auth_kind='local_account',
         network_isolated=True,parent_home_path=account_home,parent_codex_home_path=account_root,
         trusted_runtime_paths=(native,),qualification_path=inputs.authority/'native-trial-qualification.json')
@@ -97,23 +117,31 @@ def prepare(root, configuration, transport, proof_references, *, account_home, a
         invocation_id='authorize',worktree_path=Path(source.directory))
     try:
         profile = build_candidate_profile(source=source,scratch=scratch,runtime_paths=(native,))
-        operation = provision_restricted_trial(operation,profile,account_proofs=proof_inputs)
+        if successor:
+            verify_implementation_head(implementation_head)
+            verify_offline_proof(offline_proof)
+        issue = provision_restricted_trial_successor if successor else provision_restricted_trial
+        operation = issue(operation,profile,account_proofs=proof_inputs)
     finally:
         scratch.cleanup()
-    decision = dry_run_candidate_proposal(operation)
-    diagnostic = diagnose_prepared_trial(operation,account_proofs=proof_inputs)
-    record = {'at':datetime.now(UTC).isoformat(),'status':decision.status,'reason':decision.reason_code,
-        'authorization':authorization_reference(operation.request.authorization),
-        'snapshot_id':operation.request.snapshot.snapshot_id,'source_sha256':source.sha256,
-        'configuration':evidence_file(configuration),
-        'code_binding':managed_proposal_code_binding(),'contained_readiness':readiness,
-        'schema_sha256':digest(proposal_schema()),'provider_dispatch_count':0,'reservation_created':False,
-        'selected_model':operation.prepared.selected_target.native_model_id,
-        'timeout_seconds':operation.prepared.selected_target.timeout_seconds,
-        'scope':'prepared native request, public gate, no model dispatch','diagnostic':diagnostic}
-    inputs.persist(source.operation_id,'restricted-trial-dry-run',record)
-    if decision.status != 'ready':
-        raise ValueError('authorized_native_dry_run_failed')
+    try:
+        decision = dry_run_candidate_proposal(operation)
+        diagnostic = diagnose_prepared_trial(operation,account_proofs=proof_inputs)
+        record = {'at':datetime.now(UTC).isoformat(),'status':decision.status,'reason':decision.reason_code,
+            'authorization':authorization_reference(operation.request.authorization),
+            'snapshot_id':operation.request.snapshot.snapshot_id,'source_sha256':source.sha256,
+            'configuration':evidence_file(configuration),
+            'code_binding':managed_proposal_code_binding(),'contained_readiness':readiness,
+            'schema_sha256':digest(proposal_schema()),'provider_dispatch_count':0,'reservation_created':False,
+            'selected_model':operation.prepared.selected_target.native_model_id,
+            'timeout_seconds':operation.prepared.selected_target.timeout_seconds,
+            'scope':'prepared native request, public gate, no model dispatch','diagnostic':diagnostic}
+        inputs.persist(source.operation_id,'restricted-trial-dry-run',record)
+        if decision.status != 'ready':
+            raise ValueError('authorized_native_dry_run_failed')
+    except Exception:
+        close_unreserved_trial(operation.request, 'authorized_native_preflight_failed')
+        raise
     return operation,checks,record
 
 
@@ -153,7 +181,7 @@ def execute(operation, checks, prepared_record, implementation_head):
     summary.update(implementation_head=implementation_head,trial_code_head=implementation_head,
         authorization=authorization_reference(operation.request.authorization),
         reservation=read_record(CONTROLLER_ROOT/'reservation.json') if (CONTROLLER_ROOT/'reservation.json').exists() else None,
-        dispatch=read_record(CONTROLLER_ROOT/'disposition.json') if (CONTROLLER_ROOT/'disposition.json').exists() else None,
+        dispatch=read_record(CONTROLLER_ROOT/disposition_name(operation.request.authorization)) if (CONTROLLER_ROOT/disposition_name(operation.request.authorization)).exists() else None,
         charge_usd='unknown',subscription_charge='unknown',production_enabled=False)
     inputs.persist(source.operation_id,'restricted-trial-outcome',summary)
     return summary
@@ -165,10 +193,24 @@ def main():
         parser.add_argument('--'+name,type=Path,required=True)
     parser.add_argument('--proof',nargs=2,action='append',required=True,metavar=('ROOT','OPERATION'))
     parser.add_argument('--wait-for-commit',action='store_true')
+    parser.add_argument('--successor',action='store_true')
+    parser.add_argument('--implementation-head')
+    parser.add_argument('--offline-proof',type=Path)
     args=parser.parse_args()
+    if args.successor and (args.wait_for_commit or not args.implementation_head or args.offline_proof is None):
+        parser.error('successor requires committed implementation and offline proof; no commit wait')
     operation,checks,record=prepare(args.root,args.configuration,args.transport,args.proof,
-        account_home=args.account_home,account_root=args.account_root,status_authority=args.status_authority)
+        account_home=args.account_home,account_root=args.account_root,status_authority=args.status_authority,
+        successor=args.successor,implementation_head=args.implementation_head,offline_proof=args.offline_proof)
     print(json.dumps({'dry_run':record,'controller_root':str(CONTROLLER_ROOT)},default=str),flush=True)
+    if args.successor:
+        try:
+            print(json.dumps(execute(operation,checks,record,args.implementation_head),default=str),flush=True)
+        except Exception:
+            if not (CONTROLLER_ROOT/'reservation.json').exists():
+                close_unreserved_trial(operation.request, 'final_preflight_failed')
+            raise
+        return
     if not args.wait_for_commit:
         return
     # This is a controller commit barrier, not an additional owner-approval prompt.

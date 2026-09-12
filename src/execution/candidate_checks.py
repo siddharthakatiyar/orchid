@@ -7,7 +7,7 @@ Nothing here grants review/integration approval or executes Python in-process.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -73,8 +73,13 @@ class CheckObservation:
     reason: str
     exit_code: int | None = None
     process_evidence_id: str | None = None
+    completion_sha256: str | None = None
+    verification_eligible: bool = False
 
     def __post_init__(self) -> None:
+        if (type(self.verification_eligible) is not bool
+                or (self.completion_sha256 is not None and re.fullmatch('[0-9a-f]{64}', self.completion_sha256) is None)):
+            raise CandidateError("candidate_check_completion_invalid")
         if self.mode not in {"contained", "simulated", "not_run"} or self.status not in {"passed", "failed", "not_run"}:
             raise CandidateError("candidate_check_observation_invalid")
         if self.mode == "not_run" and (self.status != "not_run" or self.exit_code is not None):
@@ -103,7 +108,11 @@ class CandidateTestDisposition:
         # Simulated observations never become real acceptance evidence.
         return (len(self.checks) == len(self.observations) and bool(self.checks)
                 and any(check.independently_authored for check in self.checks)
-                and all(item.mode == "contained" and item.status == "passed" for item in self.observations))
+                and all(item.mode == "contained" and item.status == "passed"
+                        and item.completion_sha256 is not None and item.verification_eligible
+                        and item.candidate_sha == self.candidate_sha and item.view_sha256 == self.view_sha256
+                        and item.check_sha256 == check.sha256
+                        for check,item in zip(self.checks,self.observations)))
 
 
 def run_candidate_checks(finalizer: CandidateFinalizer, source: SourceView,
@@ -158,10 +167,16 @@ def run_candidate_checks(finalizer: CandidateFinalizer, source: SourceView,
             raise CandidateError("candidate_test_identity_mismatch")
         if _inventory(directory, inputs.limits, inputs.git.object_format) != baseline:
             raise CandidateError("candidate_test_view_changed")
+        if observation.mode == "contained":
+            from execution.candidate_test_completion import verify_contained_completion
+            observation = replace(observation, verification_eligible=verify_contained_completion(inputs, view, check, observation))
         observations.append(observation)
         inputs.persist(source.operation_id, f"check-{check.check_id}", observation)
     # Object, ref, source, and process evidence remain independently checked after testing.
     finalizer.verify(source, capture, admission, receipt)
+    for index, (check, observation) in enumerate(zip(checks, observations)):
+        if observation.mode == "contained":
+            observations[index] = replace(observation, verification_eligible=verify_contained_completion(inputs, view, check, observation))
     disposition = CandidateTestDisposition(source.operation_id, receipt.commit_id, view.sha256,
                                            checks, tuple(observations))
     inputs.persist(source.operation_id, "test-disposition", disposition)

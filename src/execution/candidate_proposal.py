@@ -163,4 +163,5 @@ def run_candidate_proposal(operation, *, checks, check_runner=None, cancellation
     tests = run_candidate_checks(finalizer, source, capture, admission, receipt,
                                   directory=Path(source.directory).parent / "tested", checks=checks, runner=check_runner)
     return {"status": "candidate_produced", "outcome": outcome, "capture": capture, "admission": admission,
-            "receipt": receipt, "verification": verification, "tests": tests}
+            "receipt": receipt, "verification": verification, "tests": tests,
+            "candidate_accepted": verification.verified and tests.tests_passed}

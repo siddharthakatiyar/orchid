@@ -30,6 +30,8 @@ def managed_proposal_code_binding():
              'providers/codex_account_runtime.py', 'providers/codex_account_status.py', 'providers/codex_account_preflight.py',
              'providers/codex_permissions.py', 'providers/codex_qualification.py',
              'providers/codex_trial_authorization.py',
+             'execution/candidate_contained.py', 'execution/candidate_checks.py',
+             'execution/candidate_test_completion.py', 'execution/process/runner.py',
              'providers/proposal.py', 'providers/gateway.py', 'execution/candidate.py', 'execution/candidate_proposal.py')
     return {name: sha256_file(root / name) for name in names}
 

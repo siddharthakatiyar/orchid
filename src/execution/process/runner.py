@@ -105,6 +105,7 @@ class ProcessHandle:
     _forced_state: ProcessState | None = None
     _result: ProcessResult | None = None
     _timer: threading.Timer | None = None
+    creation_mask: int | None = None
 
     @property
     def state(self) -> ProcessState:
@@ -142,10 +143,13 @@ class LocalProcessRunner:
         run_id: str | None = None,
         stdin_path: str | Path | None = None,
         journal_context: ProcessJournalContext | None = None,
+        creation_mask: int | None = None,
     ) -> ProcessHandle:
         """Start a command and immediately return its PID, handles, and log paths."""
 
         argv = self._validate_command(command)
+        if creation_mask is not None and (type(creation_mask) is not int or creation_mask != 0o077):
+            raise ProcessExecutionError("unsupported child creation mask")
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise ProcessExecutionError("timeout_seconds must be positive when supplied")
         execution_id = run_id or uuid.uuid4().hex
@@ -193,6 +197,7 @@ class LocalProcessRunner:
                 stdout=stdout_stream,
                 stderr=stderr_stream,
                 start_new_session=True,
+                **({"umask": creation_mask} if creation_mask is not None else {}),
             )
         except OSError as error:
             if stdin_stream is not None:
@@ -218,6 +223,7 @@ class LocalProcessRunner:
                 timeout_seconds=timeout_seconds,
                 result=result,
                 journal_context=journal_context,
+                creation_mask=creation_mask,
             )
             raise ProcessExecutionError(f"failed to start {argv[0]!r}: {error}") from error
         finally:
@@ -252,6 +258,7 @@ class LocalProcessRunner:
             process_start_ticks=process_start_ticks,
             journal_context=journal_context,
             native_session_id=None,
+            creation_mask=creation_mask,
             _process=process,
             _stdout_stream=stdout_stream,
             _stderr_stream=stderr_stream,
@@ -410,6 +417,7 @@ class LocalProcessRunner:
         handle: ProcessHandle | None = None,
         result: ProcessResult | None = None,
         journal_context: ProcessJournalContext | None = None,
+        creation_mask: int | None = None,
     ) -> None:
         context = handle.journal_context if handle is not None else journal_context
         payload: dict[str, object] = {
@@ -449,6 +457,9 @@ class LocalProcessRunner:
             "state": (result.state if result is not None else ProcessState.RUNNING).value,
             "result": self._result_json(result) if result is not None else None,
         }
+        mask = handle.creation_mask if handle is not None else creation_mask
+        if mask is not None:
+            payload["creation_mask"] = format(mask, "04o")
         temporary_path: Path | None = None
         try:
             with tempfile_named(metadata_path) as temporary_path:
