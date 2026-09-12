@@ -288,3 +288,145 @@ The final report commit is the commit introducing this section, with subject
 hash is returned with the task result. Finish clean on `integration/mvp-foundation`.
 No push. Production, assigned-worker-branch publication, completed WorkerOutput v1,
 review, integration approval and DONE remain disabled. No next phase was started.
+
+## 2026-09-12 — Contained runtime correction and single successor trial
+
+**Outcome: one provider dispatch, timed out, no accepted candidate. Remaining
+allowance: zero.** The historical blocked outcome above remains unchanged.
+
+Branch: `integration/mvp-foundation`. Implementation and trial code HEAD:
+`9c9b1929c89f7ebdb810f6eaf1d57e317aa5e42a`. The implementation was committed with
+a clean tree before successor preparation. The report commit is the commit
+introducing this section, with subject
+`docs(codex): record successor trial timeout and unadmitted output`; its exact hash
+is returned in the task result. There is no real candidate commit.
+
+### Completed correction and offline gates
+
+`QualifiedFixtureRunner` now passes child-local `umask=0077` through its existing
+Popen runner. Fresh observed native directories/locks are 0700/0600. Authority,
+native runtime and scratch have explicit complete scopes, and check acceptance
+requires bound post-cleanup runtime and authority receipts. Strict scanning and
+helper-reference rules remain enforced. The controller mask and unrelated runner
+defaults remain unchanged.
+
+The complete fake-generator pipeline passed real admission, trusted finalization,
+contained required checks, independent acceptance and integrated postflight. The
+weakened-test fixture failed independent acceptance. All six offline check runtime
+inventories and authority/scratch scans were clean, with verified cleanup and
+unchanged test views. These are offline results, never substitutes for this trial.
+See [the implementation report](PHASE2B2_CONTAINED_TEST_RUNTIME_REPORT.md).
+
+Final implementation gates actually run: **961 full-suite, 531 provider,
+177 execution, 11 truth-slice tests passed**; `git diff --check` passed. The
+implementation evidence index binds the logs and 20 current code identities.
+No code changed after those gates; this outcome commit changes only documentation.
+
+### Predecessor, publication and consumed reservation
+
+The fixed family scope is
+`/home/<USER>/.local/state/orchid/restricted-trials/phase2b2-checkpoint-c-20260909`.
+The predecessor was verified closed before reservation with no launch evidence
+and no surviving predecessor controller. All seven historical disposition-index
+files still match their original byte hashes after the new trial.
+
+The controller exclusively selected and authoritatively published one successor,
+then performed the actual public non-consuming qualification before reserving and
+dispatching. Canonical record digests (distinct from raw-file index hashes):
+
+| Record | SHA-256 |
+| --- | --- |
+| Predecessor authorization | `4c2a2bcebe103f1ffe7ebc79f0f8f79e2924b431acd6e8961d9031c04f558de6` |
+| Predecessor closed disposition | `dc3c8c8f5039341f4c9638fafc3815fd5abf14e7829820fae547ec329eb68960` |
+| Successor selection | `d7748f84f24517dbf077a64ece26d06f6a370cbe2b34fe304111aa2361ad1386` |
+| Successor authorization | `dd3bf3e5cde2e8d27c4498fc2e1eb6dee1e79798e130cfa09e9a462e22551fbc` |
+| Successor publication | `7db77ae759dc81764ce90db423268e34dfcfa8139d74cf7f618443a1429f92e1` |
+| Family reservation | `6967d0e0be0592451645f22110ad07d3d9876afd7081c9841b61bc88e5eb0e7c` |
+
+Operation: `checkpoint-c-20260912-001`. Snapshot:
+`cfgsnap-v1-b636898491b3e0053a4db4b91e3cbbdddf3631239d48cdc129aca731b266259c`.
+Fresh source digest:
+`96e59881a9a74177e0b7a47e99993b03775a5e23599fb01080863940365fba55`.
+The route remained `gpt-5.6-luna`, `local_account`, `subscription`,
+`implementation_worker` / `implement`, candidate-proposal, CLI 0.153.4.
+Exactly **one** provider invocation was dispatched, with no retry, fallback,
+resume or replacement context. This count is not an underlying HTTP-request count.
+The predecessor remains closed; the successor's allowance is consumed.
+
+### Native, remote, proposal and completion facts
+
+| Stage | Actual observation |
+| --- | --- |
+| Native startup | Observed and attributed to the owned managed invocation |
+| Remote activity | Agent progress and tool actions observed |
+| Remote schema rejection | Not observed |
+| Terminal schema validation | Not reached: no terminal proposal output |
+| Proposal | No accepted candidate-proposal/v1; no turn-completed event |
+| Provider result | `timed_out`, safe error `proposal_gateway_timeout` |
+| Configured proposal limit | 90 seconds; managed remaining runtime 84 seconds |
+| Managed completion | Verified terminal timeout and owned-job teardown |
+| Account-runtime completion | Failed disposition `runtime_inventory_unavailable`, reason `managed_timed_out`; no accepted completion receipt |
+
+The native stream emitted session `<CODEX_THREAD_ID_4>`;
+the timed-out gateway result did not expose a session ID. No completed turn or
+usage was emitted. Charges remain **unknown**. Remote activity does not establish
+terminal schema or candidate acceptance.
+
+The managed terminal receipt digest is
+`2227aaa83671bbc4c5f64e3efdbe28bae6cafea27bfd674b4a3580ffb4881b1c`.
+The exact service
+`orchid-job-checkpoint-c-20260912-001-147e52c99e634535b9f16e7e3654f7f6.service`
+remains retained as failed with `Result=timeout`, `ExitType=cgroup`, no restarts.
+The original PID and cgroup are absent. This verifies cleanup of the failed job;
+it does not supply successful account-runtime completion.
+
+### Unadmitted source and checks not reached
+
+Read-only inspection found changed `greeting.py` (98 bytes) and `test_greeting.py`
+(232 bytes), both preserving assigned 100644 modes. `README.md` remained unchanged
+at 24 bytes and 100644. There were no missing assigned files. Three unexpected
+**empty** directories, `.agents`, `.codex` and `.git`, were present at 0755.
+Their creator is not established by the retained event stream. An empty `.git`
+directory is not evidence that Git initialization or a commit occurred.
+Strict candidate inventory rejected the reserved `.git` path. All source objects
+were preserved without repair, normalization or unauthorized-directory deletion.
+
+Capture, admission, trusted finalization and exact candidate-object verification
+were **not reached**. Candidate tree, commit, ref and `orchid_trusted_finalizer`
+provenance are absent. The fixture's authoritative files and main/control HEAD
+remain at base `fcc1b9c32bb1fd70ab05fff6d159ba5d764a5eb2`.
+There are no candidate refs or real-trial test views. Real required contained tests
+and independent acceptance were **not run**, and their runtime roots/inventories
+were **not created**. The writer voluntarily attempted a `python` self-test, which
+exited 127 because that command was unavailable in its PATH; this was not a trusted
+contained check and does not report failure of the required assertions.
+
+### Coverage, retained evidence and stop
+
+Strict postflight artifact scans reported zero findings across trial authority
+(39 files, 359,777 bytes), safe account-status evidence (18 files, 10,524 bytes),
+and controller records (10 files, 18,324 bytes). The three regular source files
+also passed content scanning (354 bytes); this does not override their failed
+source-topology contract. Persistent account HOME/CODEX_HOME were not recursively
+scanned or indexed, and account-runtime acceptance remains failed as reported.
+The mutable authority database was scanned but is excluded from immutable file
+references. Native helper references were handled by the existing account-runtime
+rules, not recursively followed or treated as ordinary authority files.
+
+Evidence remains under
+`/home/<USER>/.orchid-contained-runtime-20260912`, including
+`conditional-outcome.json`, `live-cleanup.json`, `live-native-events.json`,
+`live-postflight-scans.json`, `live-source-inspection.json`,
+`live-source-topology.json`, and the actual trial authority/status records.
+[The successor-trial evidence index](phase2b2_restricted_successor_trial_evidence.json)
+binds 77 immutable files and links the unchanged implementation and historical
+indexes. The implementation index's 280 files, eight dependencies and 20 code
+bindings were verified again after the trial; all seven old disposition files
+remain byte-identical. Historical failed runtimes and authorization bytes remain
+preserved.
+
+The immediate blocker is the proposal timeout with no accepted proposal or
+account-runtime completion; the retained unexpected source directories are an
+additional admission blocker. Cleanup is verified, and no invocation allowance
+remains. No retry, repair, push, assigned-branch publication, completed WorkerOutput,
+review, integration, DONE or next phase was performed.
