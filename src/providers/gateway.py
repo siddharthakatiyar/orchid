@@ -95,11 +95,11 @@ class ProviderGateway:
         """Internal proposal result only; never normalize into completed WorkerOutput."""
         from supervisor.configured_execution import selected_target_from_snapshot
         from .proposal import ProposalExecutionResult
-        def failure(status, code):
+        def failure(status, code, diagnostics=None):
             return ProposalExecutionResult(RawAdapterOutcome(
                 status, _now(), _now(), safe_error_code=code,
                 timed_out=status is AdapterStatus.TIMED_OUT,
-                cancelled=status is AdapterStatus.CANCELLED))
+                cancelled=status is AdapterStatus.CANCELLED, **(diagnostics or {})))
         try:
             request.verify()
             expected = selected_target_from_snapshot(request.snapshot)
@@ -122,6 +122,7 @@ class ProviderGateway:
             result = future.result(timeout=expected.timeout_seconds)
         except FutureTimeout:
             token.cancel()
+            diagnostics = {}
             if getattr(getattr(adapter, 'process_runner', None), 'managed_required', False):
                 # Reject durably before allowing a late adapter return. Give the
                 # exact owned job its bounded teardown interval; no redispatch.
@@ -135,8 +136,18 @@ class ProviderGateway:
                     return failure(AdapterStatus.UNCERTAIN, 'proposal_managed_cleanup_uncertain')
                 except Exception:
                     pass
+                # The future has stopped. Recover only independently bound
+                # diagnostics, never a late proposal, usage claim or success.
+                diagnostic_reader = getattr(adapter, 'proposal_failure_diagnostics', None)
+                if diagnostic_reader is not None:
+                    try:
+                        observed = diagnostic_reader(request)
+                        diagnostics = {key: observed[key] for key in
+                            ('native_session_id', 'diagnostic_artifact') if key in observed}
+                    except Exception:
+                        pass
             executor.shutdown(wait=False, cancel_futures=True)
-            return failure(AdapterStatus.TIMED_OUT, "proposal_gateway_timeout")
+            return failure(AdapterStatus.TIMED_OUT, "proposal_gateway_timeout", diagnostics)
         except Exception:
             executor.shutdown(wait=True, cancel_futures=True)
             return failure(AdapterStatus.UNCERTAIN, "proposal_adapter_error")

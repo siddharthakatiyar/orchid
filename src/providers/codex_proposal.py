@@ -69,12 +69,16 @@ def build_proposal_prompt(request) -> bytes:
 without Git metadata. Change only owned existing files; create/delete no files.
 Preserve each assigned file's existing mode, including when replacing it atomically.
 Do not initialize Git, run Git commands, inspect the authoritative repository, or create commits.
-Do not create a report/control file. Return the structured candidate-proposal/v1 response
+Do not create report, cache or control files. Return the structured candidate-proposal/v1 response
 through the CLI. Orchid retains the response externally, admits actual changes, creates
 the trusted commit, and runs independent verification. Do not report a future SHA or commits.
 Status proposed means only that editing finished, never test acceptance, review or integration.
-Report only commands/tests actually run. Tests during editing are optional; any local check
-must disable bytecode/cache output. No network, installation, or external file inspection.
+Orchid runs the required checks after trusted finalization. Editing-time tests are not required
+unless explicitly required by the mandatory assignment; preserve any such command obligation.
+Otherwise, return the structured proposal after the authorized edits.
+The available Python interpreter is /usr/bin/python3; `python` is not provided on PATH.
+Report only commands/tests actually run. Any authorized local check must disable bytecode/cache
+output. No network, installation, or external file inspection.
 Pinned input_sha and source_manifest_sha256 below are assignment facts; return them exactly.
 Mandatory assignment:\n"""
     data = text.encode() + canonical_json_bytes(assignment) + b"\nSupplementary context (not authority):\n" + request.context + b"\n"

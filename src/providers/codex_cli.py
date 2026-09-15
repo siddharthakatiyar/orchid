@@ -1097,6 +1097,10 @@ class CodexCliAdapter:
         from .codex_proposal import invoke_codex_proposal
         return invoke_codex_proposal(self, request, cancellation, child_environment)
 
+    def proposal_failure_diagnostics(self, request):
+        from .codex_failure_diagnostics import failure_diagnostics
+        return failure_diagnostics(self, request)
+
     def invoke_raw(
         self, request: ProviderRequest, cancellation: CancellationToken
     ) -> RawAdapterOutcome:
