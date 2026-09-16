@@ -440,3 +440,8 @@ rejected and protected directories remained in the final source. No candidate
 was accepted, finalized or tested through the trusted contained runner.
 The second allowance is consumed; the original family's consumed records and
 historical outcome above remain unchanged. No retry or repair followed.
+
+
+## C4 third writer trial under the combined compatibility policy
+
+The separately authorized third trial completed one native dispatch and produced a restricted candidate under `account-native-retirement/v2` and `candidate-empty-mount-scaffolds/v1`. Native/managed completion, qualified retirement, scaffold projection, admission, trusted finalization, exact-object verification, both real contained checks and independent reopening passed. The third allowance is consumed; both earlier failed families remain unchanged and consumed. See [PHASE2B2_THIRD_WRITER_TRIAL_REPORT.md](PHASE2B2_THIRD_WRITER_TRIAL_REPORT.md) and its [evidence index](phase2b2_third_writer_trial_evidence.json). No integration, DONE transition, push or further trial was performed.
