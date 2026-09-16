@@ -1,4 +1,4 @@
-"""One controller-issued Checkpoint C grant, outside all worker-controlled roots.
+"""Fixed controller-issued Checkpoint C grants, outside all worker-controlled roots.
 
 The issuing/loading APIs are trusted controller APIs, not provider inputs. A hash
 is only a reference: acceptance also requires the fixed controller record, its
@@ -25,6 +25,9 @@ OWNER_APPROVAL_REFERENCE = 'f8a9eb58765ad69f9dccb54065f75d53dc6ceadec58a7a51ec7a
 # Deliberately not selected by a request, environment variable, or fixture root.
 CONTROLLER_ROOT = (Path(pwd.getpwuid(os.getuid()).pw_dir) / '.local/state/orchid'
                    / 'restricted-trials' / AUTHORIZATION_ID)
+SECOND_TRIAL_ID = 'phase2b2-checkpoint-c-trial2-180s'
+SECOND_TRIAL_ROOT = CONTROLLER_ROOT.parent / SECOND_TRIAL_ID
+SECOND_APPROVAL_REFERENCE = 'be5fe1041c881d58154a02f1e1787d2cd84d5bfc55d09bcf9a09b36b754cd560'
 _ISSUED = object()
 SUCCESSOR_APPROVAL_REFERENCE = '6e23098ce2437ae21d7f3b8a25eaf37b90fd9af9e79ada55b5914516b27d35ef'
 # Exact immutable predecessor records independently indexed in the prior report.
@@ -40,21 +43,35 @@ class RestrictedTrialAuthorization:
     record_sha256: str
     _issuer: object = field(default=None, repr=False, compare=False)
     successor: bool = False
+    second_trial: bool = False
 
 
-def _private_root() -> Path:
-    descriptor = _directory_fd(CONTROLLER_ROOT)
+def controller_root(authorization=None) -> Path:
+    if authorization is None:
+        return CONTROLLER_ROOT
+    if (type(authorization) is not RestrictedTrialAuthorization
+            or authorization._issuer is not _ISSUED
+            or type(authorization.second_trial) is not bool
+            or type(authorization.successor) is not bool
+            or (authorization.second_trial and authorization.successor)):
+        raise CandidateError('restricted_trial_controller_reference_required')
+    return SECOND_TRIAL_ROOT if authorization.second_trial else CONTROLLER_ROOT
+
+
+def _private_root(authorization=None) -> Path:
+    root = controller_root(authorization)
+    descriptor = _directory_fd(root)
     try:
         info = os.fstat(descriptor)
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise CandidateError('restricted_trial_controller_root_unsafe')
     finally:
         os.close(descriptor)
-    return CONTROLLER_ROOT
+    return root
 
 
-def _record(name):
-    path = _private_root() / name
+def _record(name, authorization=None):
+    path = _private_root(authorization) / name
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
             or stat.S_IMODE(info.st_mode) != 0o600):
@@ -66,29 +83,46 @@ def _grant(authorization):
     if (type(authorization) is not RestrictedTrialAuthorization
             or authorization._issuer is not _ISSUED):
         raise CandidateError('restricted_trial_controller_reference_required')
-    grant = _record('successor-authorization.json' if authorization.successor else 'authorization.json')
+    grant = _record('successor-authorization.json' if authorization.successor else 'authorization.json', authorization)
     if authorization.successor:
         _verify_successor_publication(grant)
     if (grant['version'] != 'restricted-codex-trial/v1'
-            or grant['authorization_id'] != AUTHORIZATION_ID
-            or grant['owner_approval_reference'] != OWNER_APPROVAL_REFERENCE
+            or grant['authorization_id'] != (SECOND_TRIAL_ID if authorization.second_trial else AUTHORIZATION_ID)
+            or grant['owner_approval_reference'] != (SECOND_APPROVAL_REFERENCE if authorization.second_trial else OWNER_APPROVAL_REFERENCE)
             or digest(grant) != authorization.record_sha256):
         raise CandidateError('restricted_trial_authorization_changed')
     return grant
 
 
 def authorization_reference(authorization):
-    _grant(authorization)
-    return {'authorization_id': AUTHORIZATION_ID,
-            'path': str(CONTROLLER_ROOT / ('successor-authorization.json' if authorization.successor else 'authorization.json')),
+    grant = _grant(authorization)
+    return {'authorization_id': grant['authorization_id'],
+            'path': str(controller_root(authorization) / ('successor-authorization.json' if authorization.successor else 'authorization.json')),
             'sha256': authorization.record_sha256}
 
 
-def load_restricted_trial_authorization(*, successor=False):
+def load_restricted_trial_authorization(*, successor=False, second_trial=False):
     """Load only the already-issued controller record; never provision or refund."""
-    authorization = RestrictedTrialAuthorization(digest(_record('successor-authorization.json' if successor else 'authorization.json')), _ISSUED, successor)
+    scope = RestrictedTrialAuthorization('', _ISSUED, successor, second_trial)
+    authorization = replace(scope, record_sha256=digest(_record(
+        'successor-authorization.json' if successor else 'authorization.json', scope)))
     _grant(authorization)
     return authorization
+
+
+def _authorization_from_reference(reference):
+    # Only the three fixed controller publications can be selected by a linkage.
+    # The reference itself is never authority and cannot supply a root or grant.
+    for second, successor in ((False, False), (False, True), (True, False)):
+        scope = RestrictedTrialAuthorization('', _ISSUED, successor, second)
+        name = 'successor-authorization.json' if successor else 'authorization.json'
+        identity = SECOND_TRIAL_ID if second else AUTHORIZATION_ID
+        if (isinstance(reference, dict) and reference.get('authorization_id') == identity
+                and reference.get('path') == str(controller_root(scope) / name)):
+            authorization = load_restricted_trial_authorization(successor=successor, second_trial=second)
+            if reference == authorization_reference(authorization):
+                return authorization
+    raise CandidateError('restricted_trial_authorization_link_missing')
 
 
 def _proof_references(proofs):
@@ -127,7 +161,7 @@ def _load_proofs(references):
     return proofs
 
 
-def _binding(adapter, request, profile):
+def _binding(adapter, request, profile, *, second_trial=False):
     from supervisor.configured_execution import selected_target_from_snapshot
     from .codex_proposal import build_proposal_prompt
     from .codex_qualification import managed_proposal_code_binding
@@ -144,10 +178,12 @@ def _binding(adapter, request, profile):
         raise CandidateError('restricted_trial_route_or_scope_mismatch')
     if request.inputs.store.get_control_mode()['mode'] != 'RUNNING':
         raise CandidateError('restricted_trial_control_stopped')
+    if second_trial and target.timeout_seconds != 180:
+        raise CandidateError('restricted_trial_second_budget_required')
     roots = (Path(source.directory), request.inputs.authority, config.scratch_base_path,
              request.inputs.git.repository)
-    if any(root == CONTROLLER_ROOT or root in CONTROLLER_ROOT.parents
-           or CONTROLLER_ROOT in root.parents for root in roots):
+    if any(root == scope or root in scope.parents or scope in root.parents
+           for root in roots for scope in (CONTROLLER_ROOT, SECOND_TRIAL_ROOT)):
         raise CandidateError('restricted_trial_controller_scope_overlap')
     return {'project_id': source.project_id, 'task_id': source.task_id,
         'operation': PROPOSAL_OPERATION, 'operation_id': source.operation_id,
@@ -179,7 +215,7 @@ def digest_bytes(data):
     return sha256(data).hexdigest()
 
 
-def _build_grant(operation, profile, *, account_proofs):
+def _build_grant(operation, profile, *, account_proofs, second_trial=False):
     """Owner-authorized controller action. Exclusive issue in the fixed scope.
 
     Not called by preparation, qualification, the gateway, or an invocation retry.
@@ -191,7 +227,7 @@ def _build_grant(operation, profile, *, account_proofs):
     decision = evaluate_account_trial_prerequisites(adapter, request, profile, account_proofs=account_proofs)
     if decision['status'] != 'eligible_for_separately_authorized_restricted_trial':
         raise CandidateError('restricted_trial_prerequisites_unavailable')
-    binding = _binding(adapter, request, profile)
+    binding = _binding(adapter, request, profile, second_trial=second_trial)
     evidence = read_record(adapter.engine_config.qualification_path)
     now = datetime.now(UTC)
     status = adapter.process_runner.runtime_binding['status']['normalized']
@@ -200,8 +236,9 @@ def _build_grant(operation, profile, *, account_proofs):
                   now + timedelta(hours=2))
     if expires <= now:
         raise CandidateError('restricted_trial_prerequisites_expired')
-    grant = {'version': 'restricted-codex-trial/v1', 'authorization_id': AUTHORIZATION_ID,
-             'owner_approval_reference': OWNER_APPROVAL_REFERENCE,
+    grant = {'version': 'restricted-codex-trial/v1',
+             'authorization_id': SECOND_TRIAL_ID if second_trial else AUTHORIZATION_ID,
+             'owner_approval_reference': SECOND_APPROVAL_REFERENCE if second_trial else OWNER_APPROVAL_REFERENCE,
              'issued_at': now.isoformat(), 'expires_at': expires.isoformat(),
              'binding': binding, 'account_proofs': _proof_references(account_proofs)}
     return grant
@@ -213,6 +250,19 @@ def provision_restricted_trial(operation, profile, *, account_proofs):
     write_record(_private_root() / 'authorization.json', grant)
     authorization = RestrictedTrialAuthorization(digest(grant), _ISSUED)
     return attach_restricted_trial(operation, authorization)
+
+
+def provision_second_trial(operation, profile, *, account_proofs):
+    """Explicit C2 owner action: one separate 180-second approval, no successor."""
+    # An interrupted/partial scope is not adopted or recycled. The exclusive
+    # authorization publication remains the concurrent issuance arbiter.
+    if SECOND_TRIAL_ROOT.exists() and any(SECOND_TRIAL_ROOT.iterdir()):
+        raise CandidateError('restricted_trial_second_scope_already_used')
+    grant = _build_grant(operation, profile, account_proofs=account_proofs, second_trial=True)
+    scope = RestrictedTrialAuthorization(digest(grant), _ISSUED, second_trial=True)
+    SECOND_TRIAL_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_record(_private_root(scope) / 'authorization.json', grant)
+    return attach_restricted_trial(operation, scope)
 
 
 def attach_restricted_trial(operation, authorization):
@@ -246,16 +296,17 @@ def validate_restricted_trial(adapter, request, profile, authorization):
     verify_request_authorization(request)
     if not _timestamp(grant['issued_at']) <= datetime.now(UTC) < _timestamp(grant['expires_at']):
         raise CandidateError('restricted_trial_authorization_expired')
-    if canonical_json_bytes(grant['binding']) != canonical_json_bytes(_binding(adapter, request, profile)):
+    if canonical_json_bytes(grant['binding']) != canonical_json_bytes(_binding(adapter, request, profile, second_trial=authorization.second_trial)):
         raise CandidateError('restricted_trial_binding_changed')
     decision = evaluate_account_trial_prerequisites(adapter, request, profile,
                                                     account_proofs=_load_proofs(grant['account_proofs']))
     if decision['status'] != 'eligible_for_separately_authorized_restricted_trial':
         raise CandidateError('restricted_trial_prerequisites_unavailable')
-    if os.path.lexists(CONTROLLER_ROOT / disposition_name(authorization)):
+    root = controller_root(authorization)
+    if os.path.lexists(root / disposition_name(authorization)):
         raise CandidateError('restricted_trial_attempt_closed')
-    if (CONTROLLER_ROOT / 'reservation.json').exists():
-        reservation = _record('reservation.json')
+    if (controller_root(request.authorization) / 'reservation.json').exists():
+        reservation = _record('reservation.json', request.authorization)
         if (reservation['authorization'] != authorization_reference(authorization)
                 or reservation['managed_root'] != grant['binding']['managed_root']):
             raise CandidateError('restricted_trial_reservation_changed')
@@ -280,7 +331,7 @@ def reserve_restricted_trial(adapter, request, profile, intent, spawn_claim):
         'proposal_intent_sha256': digest(intent), 'spawn_claim': evidence_file(spawn_claim),
         'managed_root': str(adapter.process_runner.log_root / request.source.operation_id),
         'reserved_at': datetime.now(UTC).isoformat(), 'recovery': 'never_redispatch'}
-    write_record(_private_root() / 'reservation.json', reservation)
+    write_record(_private_root(request.authorization) / 'reservation.json', reservation)
     request.inputs.persist(request.source.operation_id, 'restricted-trial-reservation', reservation)
 
 
@@ -288,26 +339,27 @@ def bind_managed_reservation(inputs, source, intent, root):
     proposal = inputs.store.get_artifact(inputs._artifact_id(source.operation_id, 'proposal-intent'))
     if proposal is None or 'restricted_trial_authorization' not in proposal['payload']:
         return
-    reservation = _record('reservation.json')
+    authorization = _authorization_from_reference(proposal['payload']['restricted_trial_authorization'])
+    reservation = _record('reservation.json', authorization)
     inputs.verify_record(source.operation_id, 'restricted-trial-reservation', reservation)
     if (reservation['proposal_intent_sha256'] != digest(proposal['payload'])
             or reservation['managed_root'] != str(root)
             or intent['operation_id'] != source.operation_id
             or intent['snapshot_id'] != reservation['snapshot_id']):
         raise CandidateError('restricted_trial_managed_reservation_mismatch')
-    write_record(_private_root() / 'managed-reservation.json',
+    write_record(_private_root(authorization) / 'managed-reservation.json',
                  {'root': str(root), 'intent_sha256': digest(intent), 'unit': intent['unit'],
                   'reservation_sha256': digest(reservation)})
 
 
 def authorize_managed_release(request):
-    reservation, managed = _record('reservation.json'), _record('managed-reservation.json')
+    reservation, managed = _record('reservation.json', request.authorization), _record('managed-reservation.json', request.authorization)
     request.inputs.verify_record(request.source.operation_id, 'restricted-trial-reservation', reservation)
     if (managed['reservation_sha256'] != digest(reservation)
             or managed['root'] != reservation['managed_root']):
         raise CandidateError('restricted_trial_managed_link_changed')
     # This records permission to release, not an assertion that exec occurred.
-    write_record(_private_root() / 'release-authorized.json', {
+    write_record(_private_root(request.authorization) / 'release-authorized.json', {
         'managed_reservation_sha256': digest(managed), 'at': datetime.now(UTC).isoformat()})
 
 
@@ -319,7 +371,7 @@ def verify_authorization_link(inputs, source, intent, *, terminal):
     linked = inputs.store.get_artifact(inputs._artifact_id(source.operation_id, 'restricted-trial-authorization'))
     if reference is None and not native and linked is None:
         return
-    authorization = load_restricted_trial_authorization(successor=(reference is not None and reference.get('path') == str(CONTROLLER_ROOT / 'successor-authorization.json')))
+    authorization = _authorization_from_reference(reference)
     if reference != authorization_reference(authorization):
         raise CandidateError('restricted_trial_authorization_link_missing')
     inputs.verify_record(source.operation_id, 'restricted-trial-authorization', reference)
@@ -332,21 +384,21 @@ def verify_authorization_link(inputs, source, intent, *, terminal):
             or grant['binding']['native_binary'] != intent['command'][0]):
         raise CandidateError('restricted_trial_wrong_invocation')
     if terminal:
-        reservation, managed = _record('reservation.json'), _record('managed-reservation.json')
+        reservation, managed = _record('reservation.json', authorization), _record('managed-reservation.json', authorization)
         inputs.verify_record(source.operation_id, 'restricted-trial-reservation', reservation)
         job = inputs.store.get_artifact(inputs._artifact_id(source.operation_id, 'managed-job-intent'))['payload']
         if (reservation['proposal_intent_sha256'] != digest(intent)
                 or managed['reservation_sha256'] != digest(reservation)
                 or managed['root'] != job['root'] or managed['intent_sha256'] != job['intent_sha256']
-                or _record('release-authorized.json')['managed_reservation_sha256'] != digest(managed)):
+                or _record('release-authorized.json', authorization)['managed_reservation_sha256'] != digest(managed)):
             raise CandidateError('restricted_trial_terminal_authorization_changed')
 
 
 def record_trial_disposition(request, process):
     """Durable observations; an unknown exec is never a refundable reservation."""
-    if not (CONTROLLER_ROOT / 'reservation.json').exists():
+    if not (controller_root(request.authorization) / 'reservation.json').exists():
         return
-    reservation = _record('reservation.json')
+    reservation = _record('reservation.json', request.authorization)
     if reservation['authorization'] != authorization_reference(request.authorization):
         raise CandidateError('restricted_trial_disposition_mismatch')
     root = Path(reservation['managed_root'])
@@ -369,7 +421,7 @@ def record_trial_disposition(request, process):
              'process_state': process.state.value if process is not None else 'unreported',
              'managed_root': str(root), 'at': datetime.now(UTC).isoformat(),
              'allowance_reusable': False}
-    write_record(_private_root() / disposition_name(request.authorization), value)
+    write_record(_private_root(request.authorization) / disposition_name(request.authorization), value)
 
 
 def disposition_name(authorization):
@@ -510,10 +562,10 @@ def provision_restricted_trial_successor(operation, profile, *, account_proofs):
 def close_unreserved_trial(request, reason):
     """Preserve a failed preflight without extending or replacing its grant."""
     grant = _grant(request.authorization)
-    if (os.path.lexists(CONTROLLER_ROOT / 'reservation.json')
+    if (os.path.lexists(controller_root(request.authorization) / 'reservation.json')
             or os.path.lexists(Path(grant['binding']['managed_root']))):
         raise CandidateError('restricted_trial_reserved_closure_requires_reconciliation')
-    write_record(_private_root() / disposition_name(request.authorization), {
+    write_record(_private_root(request.authorization) / disposition_name(request.authorization), {
         'authorization': authorization_reference(request.authorization),
         'status': 'blocked_before_reservation', 'reservation_created': False,
         'actual_dispatch_count': 0, 'allowance_reusable': False,

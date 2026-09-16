@@ -102,12 +102,13 @@ def invoke(operation, token=None):
 
 def intercept(monkeypatch, operation, profile, *, cancel=None, gate=None):
     calls = []
+    scope = trial.controller_root(operation.request.authorization)
     runner = operation.adapter.process_runner
     def start(command, **kwargs):
         calls.append(tuple(command))
         assert command[0] == str(operation.adapter.engine_config.binary_path)
-        assert (trial.CONTROLLER_ROOT/'reservation.json').is_file()
-        reservation = read_record(trial.CONTROLLER_ROOT/'reservation.json')
+        assert (scope/'reservation.json').is_file()
+        reservation = read_record(scope/'reservation.json')
         root = Path(reservation['managed_root'])
         root.mkdir(mode=0o700)
         managed = {'operation_id':operation.request.source.operation_id,
@@ -125,10 +126,10 @@ def intercept(monkeypatch, operation, profile, *, cancel=None, gate=None):
             cancel.cancel()
             with pytest.raises(ProcessExecutionError, match='proposal_cancelled_before_release'):
                 runner.before_release()
-            assert not (trial.CONTROLLER_ROOT/'release-authorized.json').exists()
+            assert not (scope/'release-authorized.json').exists()
         else:
             runner.before_release()
-            assert (trial.CONTROLLER_ROOT/'release-authorized.json').is_file()
+            assert (scope/'release-authorized.json').is_file()
         raise ProcessExecutionError('simulated_native_boundary_no_process_created')
     monkeypatch.setattr(runner,'start',start)
     return calls

@@ -9,6 +9,7 @@ import argparse
 from dataclasses import asdict, fields
 from datetime import UTC, datetime
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -30,13 +31,15 @@ from providers.codex_qualification import (CodexContainmentQualification, curren
 from providers.codex_trial_authorization import (CONTROLLER_ROOT, provision_restricted_trial,
                                                 authorization_reference, provision_restricted_trial_successor,
                                                 verify_unreserved_predecessor, disposition_name,
-                                                close_unreserved_trial)
+                                                close_unreserved_trial, SECOND_TRIAL_ROOT,
+                                                provision_second_trial, controller_root)
 from providers.proposal import evidence_file, proposal_schema
 from tools.evaluate_account_trial import load_proof, diagnose_prepared_trial
 from tools.probe_managed_proposal import native_trial_evidence
 
 REPO = Path(__file__).resolve().parents[1]
 CHECKS = (EDITABLE_UNIT, INDEPENDENT_GREETING)
+SECOND_TRIAL_CONFIGURATION = REPO / 'config/trials/phase2b2-second-writer.yaml'
 
 
 def contained_readiness(inputs, qualification_path):
@@ -71,12 +74,20 @@ def verify_implementation_head(implementation_head):
 
 
 def prepare(root, configuration, transport, proof_references, *, account_home, account_root, status_authority,
-            successor=False, implementation_head=None, offline_proof=None):
-    if successor:
+            successor=False, second_trial=False, implementation_head=None, offline_proof=None):
+    if successor and second_trial:
+        raise ValueError('restricted_trial_scope_conflict')
+    if second_trial:
+        if os.path.lexists(SECOND_TRIAL_ROOT):
+            raise ValueError('existing_second_trial_requires_inspection_not_replacement')
+        if configuration.resolve() != SECOND_TRIAL_CONFIGURATION.resolve():
+            raise ValueError('second_trial_committed_configuration_required')
+    if successor or second_trial:
         verify_implementation_head(implementation_head)
         from tools.contained_runtime_evidence import verify_offline_proof
         verify_offline_proof(offline_proof)
-        verify_unreserved_predecessor()
+        if successor:
+            verify_unreserved_predecessor()
     elif (CONTROLLER_ROOT/'authorization.json').exists() or (CONTROLLER_ROOT/'reservation.json').exists():
         raise ValueError('existing_restricted_trial_requires_inspection_not_replacement')
     qualification = REPO/'docs/phase2a3d_codex_containment_qualification.json'
@@ -95,7 +106,8 @@ def prepare(root, configuration, transport, proof_references, *, account_home, a
     capabilities = CodexCliCapabilities(**{k:v for k,v in observed.items() if k in allowed})
     loaded = load_configuration(configuration,environment={},runtime_override_path=None)
     resolved = build_resolved_control_plane_config(loaded,reload_generation=0)
-    inputs,source = prepare_candidate_fixture(root,operation_id='checkpoint-c-20260912-001' if successor else 'checkpoint-c-20260909-001')
+    inputs,source = prepare_candidate_fixture(root,operation_id=('checkpoint-c-trial2-180s' if second_trial else
+        'checkpoint-c-20260912-001' if successor else 'checkpoint-c-20260909-001'))
     engine = CodexEngineConfig(binary_path=native,version_constraint='==0.153.4',auth_kind='local_account',
         network_isolated=True,parent_home_path=account_home,parent_codex_home_path=account_root,
         trusted_runtime_paths=(native,),qualification_path=inputs.authority/'native-trial-qualification.json')
@@ -105,6 +117,8 @@ def prepare(root, configuration, transport, proof_references, *, account_home, a
     # Preserve the existing separately loaded candidate timeout; no probe default.
     if not 60 <= operation.prepared.selected_target.timeout_seconds <= 300:
         raise ValueError('restricted_trial_real_proposal_timeout_required')
+    if second_trial and operation.prepared.selected_target.timeout_seconds != 180:
+        raise ValueError('restricted_trial_second_budget_required')
     proof_inputs = [load_proof(Path(path),operation_id) for path,operation_id in proof_references]
     native_trial_evidence(operation,transport)
     readiness,checks = contained_readiness(inputs,qualification)
@@ -117,10 +131,11 @@ def prepare(root, configuration, transport, proof_references, *, account_home, a
         invocation_id='authorize',worktree_path=Path(source.directory))
     try:
         profile = build_candidate_profile(source=source,scratch=scratch,runtime_paths=(native,))
-        if successor:
+        if successor or second_trial:
             verify_implementation_head(implementation_head)
             verify_offline_proof(offline_proof)
-        issue = provision_restricted_trial_successor if successor else provision_restricted_trial
+        issue = (provision_second_trial if second_trial else
+                 provision_restricted_trial_successor if successor else provision_restricted_trial)
         operation = issue(operation,profile,account_proofs=proof_inputs)
     finally:
         scratch.cleanup()
@@ -178,10 +193,11 @@ def execute(operation, checks, prepared_record, implementation_head):
     except Exception as error:
         summary={'status':'trial_pipeline_rejected','exception_type':type(error).__name__,
                  'safe_error_code':str(error) if re.fullmatch('[a-z][a-z0-9_]{0,127}',str(error)) else 'pipeline_exception'}
+    scope = controller_root(operation.request.authorization)
     summary.update(implementation_head=implementation_head,trial_code_head=implementation_head,
         authorization=authorization_reference(operation.request.authorization),
-        reservation=read_record(CONTROLLER_ROOT/'reservation.json') if (CONTROLLER_ROOT/'reservation.json').exists() else None,
-        dispatch=read_record(CONTROLLER_ROOT/disposition_name(operation.request.authorization)) if (CONTROLLER_ROOT/disposition_name(operation.request.authorization)).exists() else None,
+        reservation=read_record(scope/'reservation.json') if (scope/'reservation.json').exists() else None,
+        dispatch=read_record(scope/disposition_name(operation.request.authorization)) if (scope/disposition_name(operation.request.authorization)).exists() else None,
         charge_usd='unknown',subscription_charge='unknown',production_enabled=False)
     inputs.persist(source.operation_id,'restricted-trial-outcome',summary)
     return summary
@@ -193,21 +209,24 @@ def main():
         parser.add_argument('--'+name,type=Path,required=True)
     parser.add_argument('--proof',nargs=2,action='append',required=True,metavar=('ROOT','OPERATION'))
     parser.add_argument('--wait-for-commit',action='store_true')
-    parser.add_argument('--successor',action='store_true')
+    choice=parser.add_mutually_exclusive_group()
+    choice.add_argument('--successor',action='store_true')
+    choice.add_argument('--second-trial',action='store_true')
     parser.add_argument('--implementation-head')
     parser.add_argument('--offline-proof',type=Path)
     args=parser.parse_args()
-    if args.successor and (args.wait_for_commit or not args.implementation_head or args.offline_proof is None):
-        parser.error('successor requires committed implementation and offline proof; no commit wait')
+    if (args.successor or args.second_trial) and (args.wait_for_commit or not args.implementation_head or args.offline_proof is None):
+        parser.error('successor/second trial requires committed implementation and offline proof; no commit wait')
     operation,checks,record=prepare(args.root,args.configuration,args.transport,args.proof,
         account_home=args.account_home,account_root=args.account_root,status_authority=args.status_authority,
-        successor=args.successor,implementation_head=args.implementation_head,offline_proof=args.offline_proof)
-    print(json.dumps({'dry_run':record,'controller_root':str(CONTROLLER_ROOT)},default=str),flush=True)
-    if args.successor:
+        successor=args.successor,second_trial=args.second_trial,implementation_head=args.implementation_head,offline_proof=args.offline_proof)
+    scope = controller_root(operation.request.authorization)
+    print(json.dumps({'dry_run':record,'controller_root':str(scope)},default=str),flush=True)
+    if args.successor or args.second_trial:
         try:
             print(json.dumps(execute(operation,checks,record,args.implementation_head),default=str),flush=True)
         except Exception:
-            if not (CONTROLLER_ROOT/'reservation.json').exists():
+            if not (scope/'reservation.json').exists():
                 close_unreserved_trial(operation.request, 'final_preflight_failed')
             raise
         return

@@ -130,11 +130,12 @@ def test_edits_and_complete_looking_progress_without_final_stay_timed_out(tmp_pa
     assert run_candidate_proposal(operation,checks=CHECKS)['status']=='invocation_already_attempted'
 
 
-@pytest.mark.parametrize('elapsed,launched',[(5.6,True),(90.1,False)])
-def test_managed_launch_uses_remaining_proposal_budget(tmp_path,monkeypatch,elapsed,launched):
+@pytest.mark.parametrize('budget,elapsed,launched',[(90,5.6,True),(90,90.1,False),
+                                                   (180,5.6,True),(180,180.1,False)])
+def test_managed_launch_uses_remaining_proposal_budget(tmp_path,monkeypatch,budget,elapsed,launched):
     from providers import codex_proposal
     from execution.process import ProcessExecutionError
-    operation=prepared(tmp_path,monkeypatch,timeout=90,managed=True)
+    operation=prepared(tmp_path,monkeypatch,timeout=budget,managed=True)
     times=iter((100.0,100.0+elapsed))
     monkeypatch.setattr(codex_proposal,'time',SimpleNamespace(monotonic=lambda:next(times)))
     observed=[]
@@ -143,7 +144,7 @@ def test_managed_launch_uses_remaining_proposal_budget(tmp_path,monkeypatch,elap
         raise ProcessExecutionError('generated stop before process launch')
     monkeypatch.setattr(operation.adapter,'_execute_cli',execute)
     result=operation.adapter.invoke_proposal(operation.request,CancellationToken(),operation.prepared.child_environment)
-    assert observed==([pytest.approx(90-elapsed)] if launched else [])
+    assert observed==([pytest.approx(budget-elapsed)] if launched else [])
     assert result.raw.adapter_status is (AdapterStatus.UNCERTAIN if launched else AdapterStatus.TIMED_OUT)
     assert not (operation.request.inputs.authority/'captures'/operation.request.source.operation_id).exists()
 
