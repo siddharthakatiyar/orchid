@@ -150,6 +150,20 @@ def verify_proposal_link(inputs: CandidateInputs, source: SourceView, *, termina
         raise CandidateError("proposal_intent_missing")
     intent = artifact["payload"]
     inputs.verify_record(source.operation_id, "proposal-intent", intent)
+    if "source_layout_sha256" in intent:
+        from execution.candidate_layout import load, sha
+        if sha(load(inputs, source, required=True)) != intent["source_layout_sha256"]:
+            raise CandidateError("proposal_source_layout_mismatch")
+        if 'source_layout_qualification_sha256' in intent:
+            from execution.candidate_layout import verify_native_proof
+            artifact = inputs.store.get_artifact(inputs._artifact_id(source.operation_id,'source-layout-qualification'))
+            if artifact is None:
+                raise CandidateError('candidate_layout_qualification_missing')
+            value = artifact['payload']
+            inputs.verify_record(source.operation_id,'source-layout-qualification',value)
+            if sha(value) != intent['source_layout_qualification_sha256']:
+                raise CandidateError('candidate_layout_qualification_changed')
+            verify_native_proof(value,load(inputs,source,required=True),current=False)
     from .codex_trial_authorization import verify_authorization_link
     verify_authorization_link(inputs, source, intent, terminal=terminal)
     snapshot = load_persisted_execution_snapshot(inputs.store, intent["snapshot_id"])

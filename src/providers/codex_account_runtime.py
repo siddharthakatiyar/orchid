@@ -87,7 +87,8 @@ def validate_status(authority, home, account, *, now=None):
 
 
 def prepare_account_runtime(*, home, account, native, native_sha256, status_authority,
-                            operation_id, snapshot_id, source_sha256, source, scratch, authority):
+                            operation_id, snapshot_id, source_sha256, source, scratch, authority,
+                            retirement_evidence=None):
     request, mapping = status_request(Path(home), Path(account))
     status = validate_status(status_authority, home, account)
     if status['native_binary'] != str(native) or status['native_sha256'] != native_sha256:
@@ -98,7 +99,11 @@ def prepare_account_runtime(*, home, account, native, native_sha256, status_auth
         raise ValueError('account_runtime_topology_overlap')
     if any(p == Path(home) or p == Path(account) or Path(account) in p.parents or p in Path(account).parents for p in roots):
         raise ValueError('account_runtime_topology_overlap')
-    return {'mode': ACCOUNT_MODE, 'root': str(account), 'home': str(home),
+    retirement = {}
+    if retirement_evidence is not None:
+        from .codex_runtime_retirement import qualify
+        retirement['retirement_policy'] = qualify(retirement_evidence, native=native, native_sha256=native_sha256)
+    return {**retirement, 'mode': ACCOUNT_MODE, 'root': str(account), 'home': str(home),
             'roots': request['roots'], 'bootstrap': mapping['bootstrap'],
             'pinned_binary': str(native), 'pinned_sha256': native_sha256,
             'policy_sha256': codex_runtime_policy_sha256(), 'parent_launch': observe_parent_launch(),
@@ -108,6 +113,9 @@ def prepare_account_runtime(*, home, account, native, native_sha256, status_auth
 
 
 def validate_live(binding):
+    if 'retirement_policy' in binding:
+        from .codex_runtime_retirement import validate_policy
+        validate_policy(binding['retirement_policy'], current=True)
     if binding['mode'] != ACCOUNT_MODE or binding['creation_mask'] != '0077':
         raise ValueError('account_runtime_mode_invalid')
     request, mapping = status_request(Path(binding['home']), Path(binding['root']))
@@ -196,18 +204,27 @@ class AccountRuntimeObserver:
     Direct native targets and direct native children of an owned wrapper are
     supported. No process tree discovery or account-wide helper discovery occurs.
     """
-    def __init__(self, binding, persist):
+    def __init__(self, binding, persist, *, inputs=None, source=None):
         self.binding = binding
+        self.inputs, self.source = inputs, source
         self.persist = persist
         self.observed = {}
         self.failure = None
+        self.stage = "attribution"
+        self.current_helper = None
+        self.diagnostic = None
+        self.verified_completion = None
+        self.native_terminal_verified = False
 
     def __call__(self, job, observed, populated):
         if self.failure or not populated:
             return
+        self.stage = "attribution"
         try:
             validate_identity(job.intent, job.identity, observed)
             validate_job_binding(self.binding, job.intent)
+            if "retirement_policy" in self.binding:
+                self._check_retirement_live(job)
             root_pid = job.identity['pid']
             if LocalProcessRunner._process_start_ticks(root_pid) != job.identity['process_start_ticks']:
                 # Whole-job child draining cannot establish a new native owner.
@@ -244,6 +261,7 @@ class AccountRuntimeObserver:
                             info = stream.read(4097)
                         if len(info) > 4096:
                             raise ValueError('account_runtime_lock_evidence_oversized')
+                        self.current_helper = str(target.parent)
                         inventory = inventory_helper(self.binding, target.parent)
                         lock = inventory['lock']
                         opened = (proc / 'fd' / fd).stat()
@@ -273,34 +291,137 @@ class AccountRuntimeObserver:
                     # Fast exit never grants attribution. Existing observations
                     # still require their exact terminal inventory later.
                     continue
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError) as error:
             self.failure = 'runtime_attribution_unavailable'
+            self.diagnostic = self._diagnostic(error, self.failure)
+
+    def _check_retirement_live(self, job):
+        # Observed early disappearance cannot be hidden by later native success.
+        for value in self.observed.values():
+            helper = Path(value['inventory']['helper']['path'])
+            try:
+                metadata = _metadata(helper)
+                if metadata != value['inventory']['helper']:
+                    self.stage = 'live_helper_identity'
+                    self.current_helper = str(helper)
+                    raise ValueError('account_runtime_helper_changed')
+            except FileNotFoundError:
+                pid = value['pid']
+                if LocalProcessRunner._process_start_ticks(pid) == value['start_ticks']:
+                    from .codex_runtime_retirement import native_terminal
+                    self.stage = 'active_helper_disappearance'
+                    self.current_helper = str(helper)
+                    native_terminal(self.inputs, self.source, job.root, transport_required=False)
+
+    def _diagnostic(self, error, code):
+        # No raw exception messages or arbitrary paths: only stable categories
+        # and the exact helper already reached through native lock attribution.
+        relative = None
+        if self.current_helper is not None:
+            path = Path(self.current_helper)
+            if path.parent == Path(self.binding['root']) / 'tmp/arg0' and re.fullmatch(r'codex-arg0[A-Za-z0-9]+', path.name):
+                relative = 'tmp/arg0/' + path.name
+        return {'version': 1, 'stage': self.stage, 'failure_code': code,
+                'exception_type': type(error).__name__ if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}',type(error).__name__) else 'validation_error',
+                'errno': error.errno if isinstance(error, OSError) and isinstance(error.errno, int) else None,
+                'relative_helper': relative,
+                'helper_identity': {k:v for k,v in self.observed.get(self.current_helper, {}).get('inventory', {}).get('helper', {}).items() if k != 'path'},
+                'managed_completion_verified': self.verified_completion is not None,
+                'managed_outcome': self.verified_completion.get('outcome') if self.verified_completion else None,
+                'native_turn_verified': self.native_terminal_verified}
 
     def finalize(self, receipt, root):
+        self.stage = "managed_completion"
         try:
             verified = validate_completion(Path(root), operation_id=self.binding['operation_id'],
                 receipt_sha256=digest(receipt), snapshot_id=self.binding['snapshot_id'],
                 source_manifest_sha256=self.binding['source_sha256'], require_success=False)
+            self.verified_completion = verified
             if verified['outcome'] != 'succeeded':
                 # Preserve known cancellation/timeout transport dispositions;
                 # neither may publish a successful account runtime receipt.
                 self.persist('account-runtime-disposition', {
                     'disposition': 'runtime_inventory_unavailable',
                     'reason': 'managed_' + verified['outcome'],
+                    'diagnostic': self._diagnostic(ValueError(), 'managed_unsuccessful'),
                     'binding_sha256': digest(self.binding),
                     'operation_id': self.binding['operation_id'],
                     'managed_completion_sha256': digest(verified),
                     'attributed_helpers': len(self.observed), 'accepted': False})
                 return None
+            if 'retirement_policy' in self.binding:
+                return self._finalize_retirement(verified, root)
             return self._finalize(receipt, root)
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, ValueError, RuntimeError) as error:
             self.persist('account-runtime-disposition', {
                 'disposition': 'runtime_inventory_unavailable',
+                'diagnostic': self.diagnostic or self._diagnostic(error, {
+                    'managed_completion':'managed_completion_invalid',
+                    'retirement_policy':'retirement_qualification_unavailable',
+                    'native_terminal':'native_terminal_unverified',
+                    'live_binding':'runtime_live_binding_invalid',
+                    'durable_observation':'runtime_durable_observation_invalid',
+                    'final_helper_inventory':'runtime_terminal_inventory_unavailable'
+                }.get(self.stage,'runtime_verification_failed')),
                 'binding_sha256': digest(self.binding),
                 'operation_id': self.binding['operation_id'],
                 'managed_completion_sha256': digest(receipt),
                 'attributed_helpers': len(self.observed), 'accepted': False})
             raise
+
+    def _finalize_retirement(self, verified, root):
+        from .codex_runtime_retirement import native_terminal, validate_policy, POLICY
+        binding = self.binding
+        if self.inputs is None or self.source is None:
+            raise ValueError('retirement_durable_context_missing')
+        if self.failure or not self.observed:
+            raise ValueError(self.failure or 'runtime_attribution_unavailable')
+        self.stage = 'retirement_policy'
+        validate_policy(binding['retirement_policy'], current=True)
+        validate_job_binding(binding, read_record(Path(root)/'intent.json'))
+        self.stage = 'native_terminal'
+        terminal = native_terminal(self.inputs, self.source, root)
+        self.native_terminal_verified = True
+        self.stage = 'live_binding'
+        validate_live(binding)
+        helpers = []
+        for index,value in enumerate(self.observed.values()):
+            self.stage = 'durable_observation'
+            self.inputs.verify_record(self.source.operation_id, 'account-runtime-observation-'+str(index), value)
+            if (value['binding_sha256'] != digest(binding)
+                    or value['managed_intent_sha256'] != verified['intent_sha256']
+                    or value['managed_identity_sha256'] != verified['identity_sha256']):
+                raise ValueError('account_runtime_invocation_mismatch')
+            self.stage = 'final_helper_inventory'
+            self.current_helper = value['inventory']['helper']['path']
+            try:
+                current = inventory_helper(binding, self.current_helper)
+            except FileNotFoundError:
+                # Only total absence of this exact child is eligible. Missing lock
+                # or alias inside a surviving helper never becomes retirement.
+                try:
+                    Path(self.current_helper).lstat()
+                except FileNotFoundError:
+                    helpers.append({'disposition':'retired',
+                        'observed_inventory_sha256':digest(value['inventory']),
+                        'terminal_observation':'exact_path_absent_after_verified_whole_job_completion'})
+                else:
+                    raise ValueError('retirement_partial_inventory')
+            else:
+                if current != value['inventory']:
+                    raise ValueError('runtime_inventory_unavailable')
+                helpers.append({'disposition':'retained','inventory':current})
+        validate_live(binding)
+        result = {'version':2,'policy':POLICY,'mode':ACCOUNT_MODE,
+            'disposition':'complete_with_qualified_retirement' if any(h['disposition']=='retired' for h in helpers) else 'complete_retained',
+            'binding_sha256':digest(binding),'operation_id':binding['operation_id'],
+            'snapshot_id':binding['snapshot_id'],'source_sha256':binding['source_sha256'],
+            'managed_root':str(root),'completion_sha256':digest(verified),
+            'observations':list(self.observed.values()),'terminal_helpers':helpers,
+            'native_terminal':terminal,'findings':[],
+            'terminal_requirement':'bound_live_inventory_then_qualified_native_shutdown_or_exact_retained_inventory'}
+        self.persist('account-runtime-receipt',result)
+        return result
 
     def _finalize(self, receipt, root):
         binding = self.binding
@@ -310,9 +431,12 @@ class AccountRuntimeObserver:
             source_manifest_sha256=binding['source_sha256'])
         if self.failure or not self.observed:
             raise ValueError(self.failure or 'runtime_attribution_unavailable')
+        self.stage = "live_binding"
         validate_live(binding)
         inventories = []
         for value in self.observed.values():
+            self.stage = 'final_helper_inventory'
+            self.current_helper = value['inventory']['helper']['path']
             current = inventory_helper(binding, value['inventory']['helper']['path'])
             if current != value['inventory']:
                 raise ValueError('runtime_inventory_unavailable')
@@ -347,6 +471,10 @@ def verify_historical(inputs, source, binding):
     receipt = record('account-runtime-receipt')
     managed = record('managed-job-intent')
     completion = record('managed-job-completion')
+    if receipt.get('version') == 2:
+        return _verify_retirement_historical(inputs, source, binding, receipt, managed, completion, record)
+    if 'retirement_policy' in binding:
+        raise ValueError('retirement_receipt_required')
     if (receipt['version'] != 1 or receipt['mode'] != ACCOUNT_MODE
             or receipt['binding_sha256'] != digest(binding) or receipt['operation_id'] != source.operation_id
             or receipt['snapshot_id'] != binding['snapshot_id'] or receipt['source_sha256'] != source.sha256
@@ -372,4 +500,47 @@ def verify_historical(inputs, source, binding):
                 or value['cgroup'] != verified['identity']['cgroup']
                 or value['inventory'] != receipt['inventories'][index] or value['inventory']['findings']):
             raise ValueError('account_runtime_observation_invalid')
+    return receipt
+
+
+def _verify_retirement_historical(inputs, source, binding, receipt, managed, completion, record):
+    from .codex_runtime_retirement import POLICY, validate_policy, native_terminal
+    if 'retirement_policy' not in binding:
+        raise ValueError('retirement_policy_missing')
+    validate_policy(binding['retirement_policy'])
+    if (receipt['policy'] != POLICY or receipt['mode'] != ACCOUNT_MODE
+            or receipt['binding_sha256'] != digest(binding) or receipt['operation_id'] != source.operation_id
+            or receipt['snapshot_id'] != binding['snapshot_id'] or receipt['source_sha256'] != source.sha256
+            or receipt['findings'] or receipt['managed_root'] != managed['root']
+            or receipt['completion_sha256'] != completion['receipt_sha256']
+            or not 1 <= len(receipt['observations']) <= MAX_HELPERS
+            or len(receipt['terminal_helpers']) != len(receipt['observations'])
+            or len({v['inventory']['helper']['path'] for v in receipt['observations']}) != len(receipt['observations'])
+            or receipt['terminal_requirement'] != 'bound_live_inventory_then_qualified_native_shutdown_or_exact_retained_inventory'):
+        raise ValueError('retirement_receipt_invalid')
+    root=Path(managed['root'])
+    validate_job_binding(binding, read_record(root/'intent.json'))
+    verified=validate_completion(root,operation_id=source.operation_id,receipt_sha256=receipt['completion_sha256'],
+        snapshot_id=binding['snapshot_id'],source_manifest_sha256=source.sha256)
+    if verified['intent_sha256'] != managed['intent_sha256']:
+        raise ValueError('account_runtime_managed_link_invalid')
+    if native_terminal(inputs,source,root) != receipt['native_terminal']:
+        raise ValueError('retirement_native_evidence_changed')
+    retired=False
+    for index,(value,terminal) in enumerate(zip(receipt['observations'],receipt['terminal_helpers'])):
+        if (record('account-runtime-observation-'+str(index)) != value
+                or value['binding_sha256'] != digest(binding)
+                or value['managed_intent_sha256'] != verified['intent_sha256']
+                or value['managed_identity_sha256'] != verified['identity_sha256']
+                or value['cgroup'] != verified['identity']['cgroup'] or value['inventory']['findings']):
+            raise ValueError('account_runtime_observation_invalid')
+        if terminal['disposition']=='retired':
+            retired=True
+            expected={'disposition':'retired','observed_inventory_sha256':digest(value['inventory']),
+                'terminal_observation':'exact_path_absent_after_verified_whole_job_completion'}
+        else:
+            expected={'disposition':'retained','inventory':value['inventory']}
+        if terminal != expected:raise ValueError('retirement_terminal_helper_invalid')
+    expected='complete_with_qualified_retirement' if retired else 'complete_retained'
+    if receipt['disposition'] != expected:raise ValueError('retirement_disposition_invalid')
     return receipt

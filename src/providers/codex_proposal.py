@@ -126,7 +126,7 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
             raise CandidateError("proposal_topology_overlap")
         # Reject preloaded output/control content; immutable SourceView is not a
         # claim that its mutable directory still contains the original bytes.
-        inventory = _inventory(source_root, inputs.limits, inputs.git.object_format)
+        inventory = inputs.source_inventory(source)
         expected_directories = tuple(sorted({str(parent) for item in source.files
             for parent in PurePosixPath(item.path).parents if str(parent) != "."}))
         if inventory[0] != source.files or inventory[1] != expected_directories:
@@ -174,6 +174,13 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
         if request.authorization is not None:
             from .codex_trial_authorization import authorization_reference
             intent['restricted_trial_authorization'] = authorization_reference(request.authorization)
+        from execution.candidate_layout import load as load_layout, sha as layout_sha
+        layout = load_layout(inputs, source)
+        if layout is not None:
+            intent["source_layout_sha256"] = layout_sha(layout)
+            qualified_layout = inputs.store.get_artifact(inputs._artifact_id(source.operation_id,'source-layout-qualification'))
+            if qualified_layout is not None:
+                intent['source_layout_qualification_sha256'] = layout_sha(qualified_layout['payload'])
         inputs.persist(source.operation_id, "proposal-intent", intent)
         verify_proposal_link(inputs, source, terminal=False)
         # Revalidate selected launch evidence at the last pre-spawn boundary.
@@ -183,7 +190,7 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
             return failure(AdapterStatus.MISCONFIGURED, "proposal_launch_binding_changed")
         if cancellation.cancelled:
             return failure(AdapterStatus.CANCELLED, "proposal_cancelled")
-        if _inventory(source_root, inputs.limits, inputs.git.object_format) != inventory:
+        if inputs.source_inventory(source) != inventory:
             raise CandidateError("proposal_source_changed_before_spawn")
         verify_proposal_link(inputs, source, terminal=False)
         # Durable exclusive claim: crashes and replay cannot dispatch a second turn.
@@ -198,7 +205,7 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
                 verify_proposal_link(inputs, source, terminal=False)
                 if cancellation.cancelled:
                     raise ProcessExecutionError('proposal_cancelled_before_release')
-                if _inventory(source_root, inputs.limits, inputs.git.object_format) != inventory:
+                if inputs.source_inventory(source) != inventory:
                     raise CandidateError('proposal_source_changed_before_release')
                 if adapter.qualify_proposal(request, profile).status != 'ready':
                     raise CandidateError('proposal_qualification_changed_before_release')
@@ -244,6 +251,14 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
                 raise CandidateError('proposal_managed_intent_changed')
             binding = intent['runtime_binding']
             from .codex_account_runtime import ACCOUNT_MODE, verify_historical
+            if 'retirement_policy' in binding:
+                # Transport records and source-bound native output are now durable.
+                # A successful target exit alone never publishes this receipt.
+                scan_before = scan_smoke_artifacts(inputs.authority)
+                if scan_before['findings']:
+                    raise CandidateError('proposal_postflight_failed')
+                observer = adapter.process_runner.account_runtime_observer
+                observer.finalize(receipt, Path(job_binding['root']))
             runtime = (verify_historical(inputs, source, binding) if binding.get('mode') == ACCOUNT_MODE else
                 inventory_codex_runtime(Path(binding['root']), Path(binding['pinned_binary']),
                     binding['pinned_sha256'], runtime_binding=binding))

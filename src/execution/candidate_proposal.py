@@ -29,14 +29,16 @@ class PreparedCandidateProposal:
 
 def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capabilities,
                                context=b'{}', process_environment=None, managed=False,
-                               runtime_mode='fresh_private_v1', account_status_authority=None):
+                               runtime_mode='fresh_private_v1', account_status_authority=None,
+                               runtime_retirement_evidence=None):
     """Use the genuine loader result, resolver, environment builder and persisted snapshot.
 
     Only an explicit smoke-only config with one implementation target is accepted.
     Production routing and the ordinary completed-worker invocation remain untouched.
     """
     from providers.codex_account_runtime import ACCOUNT_MODE, FRESH_MODE
-    if runtime_mode not in (ACCOUNT_MODE, FRESH_MODE) or (runtime_mode == ACCOUNT_MODE and not managed):
+    if (runtime_mode not in (ACCOUNT_MODE, FRESH_MODE) or (runtime_mode == ACCOUNT_MODE and not managed)
+            or (runtime_retirement_evidence is not None and runtime_mode != ACCOUNT_MODE)):
         raise CandidateError('proposal_runtime_mode_invalid')
     active = [(key, role) for key, role in resolved.config.roles.items() if role.enabled]
     if len(active) != 1 or active[0][0] is not LogicalRole.IMPLEMENTATION_WORKER:
@@ -84,9 +86,10 @@ def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capab
                 native=engine.trusted_runtime_paths[0], native_sha256=sha256_file(engine.trusted_runtime_paths[0]),
                 status_authority=account_status_authority, operation_id=source.operation_id,
                 snapshot_id=prepared.snapshot.snapshot_id, source_sha256=source.sha256,
-                source=source.directory, scratch=engine.scratch_base_path, authority=inputs.authority)
+                source=source.directory, scratch=engine.scratch_base_path, authority=inputs.authority,
+                retirement_evidence=runtime_retirement_evidence)
             observer = AccountRuntimeObserver(binding,
-                lambda name, value: inputs.persist(source.operation_id, name, value))
+                lambda name, value: inputs.persist(source.operation_id, name, value), inputs=inputs, source=source)
         else:
             binding = prepare_codex_runtime(runtime, engine.trusted_runtime_paths[0],
                                             sha256_file(engine.trusted_runtime_paths[0]))
@@ -102,12 +105,13 @@ def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capab
         def complete(receipt, root):
             inputs.persist(source.operation_id, 'managed-job-completion',
                            {'receipt_sha256': digest(receipt)})
-            if observer is not None:
+            if observer is not None and ('retirement_policy' not in binding or receipt['outcome'] != 'succeeded'):
                 observer.finalize(receipt, root)
         runner = ManagedProcessRunner(inputs.authority / 'proposal-process',
             source_manifest_sha256=source.sha256, on_intent=bind, on_completion=complete,
             defer_reference_release=True, on_observation=observer)
         runner.runtime_binding = binding
+        runner.account_runtime_observer = observer
     else:
         runner = LocalProcessRunner(inputs.authority / "proposal-process", cancellation_grace_seconds=.2)
     adapter = CodexCliAdapter(selected_target=prepared.selected_target, engine_config=engine,

@@ -45,7 +45,11 @@ text = sys.stdin.read()
 assignment = json.loads(text.split('Mandatory assignment:\n')[1].split('\nSupplementary context')[0])
 assert '--skip-git-repo-check' in args and '--sandbox' not in args
 assert option('--model') == 'gpt-5.6-luna'
-assert Path.cwd() == Path(option('--cd')) and not Path('.git').exists()
+assert Path.cwd() == Path(option('--cd'))
+if mount_scaffolds:
+    assert all(Path(n).is_dir() and not list(Path(n).iterdir()) for n in ('.git','.agents','.codex'))
+else:
+    assert not Path('.git').exists()
 assert os.environ['PATH'] == '/usr/bin:/bin'
 final = Path(option('--output-last-message'))
 intent_path = next((final.parents[2] / 'manifests').glob('*-proposal-intent.json'))
@@ -93,6 +97,15 @@ payload = {'proposal_version':'candidate-proposal/v1','status':'proposed',
     'summary':'Edited greeting punctuation and corresponding tests.',
     'files_changed':['greeting.py','test_greeting.py'], 'commands_run':[], 'tests_run':[],
     'risks':[], 'blocking_reason':None}
+if mode.startswith('layout-'):
+    p=Path('.git')
+    if mode=='layout-populate': (p/'config').write_text('generated')
+    if mode=='layout-transient': (p/'config').write_text('generated');(p/'config').unlink()
+    if mode=='layout-replace': p.rename('.git-saved');p.mkdir(mode=0o700)
+    if mode=='layout-link': p.rmdir();p.symlink_to(final.parent,target_is_directory=True)
+    if mode=='layout-nested': Path('nested').mkdir();Path('nested/.git').mkdir()
+    if mode=='layout-addition': Path('unowned.py').write_text('generated')
+    if mode=='layout-mode': Path('greeting.py').chmod(0o755)
 if mode == 'missing_identity': payload.pop('source_manifest_sha256')
 if mode == 'wrong_identity': payload['source_manifest_sha256'] = 'a'*64
 if mode == 'wrong_input': payload['input_sha'] = 'b'*40
@@ -114,10 +127,10 @@ if mode == 'terminal-cancel': time.sleep(15)
 
 
 def prepared(tmp_path, monkeypatch, mode='good', *, qualify=True, timeout=3,
-             managed=False, native_binary=None, account_runtime=None):
-    inputs, source = prepare_candidate_fixture(tmp_path / 'run', operation_id='proposal-test')
+             managed=False, native_binary=None, account_runtime=None, mount_scaffolds=False, runtime_retirement_evidence=None):
+    inputs, source = prepare_candidate_fixture(tmp_path / 'run', operation_id='proposal-test', mount_scaffolds=mount_scaffolds)
     binary = inputs.authority / 'fake-codex'
-    binary.write_text(f'#!{sys.executable}\nmode={mode!r}\nmanaged_fixture={managed!r}\nimplementation={UPDATED_IMPLEMENTATION!r}\ntests={UPDATED_TEST!r}\n' + FAKE)
+    binary.write_text(f'#!{sys.executable}\nmode={mode!r}\nmanaged_fixture={managed!r}\nmount_scaffolds={mount_scaffolds!r}\nimplementation={UPDATED_IMPLEMENTATION!r}\ntests={UPDATED_TEST!r}\n' + FAKE)
     binary.chmod(0o700)
     engine = _engine(binary)
     qualification = inputs.authority / 'fake-qualification.json'
@@ -156,6 +169,7 @@ def prepared(tmp_path, monkeypatch, mode='good', *, qualify=True, timeout=3,
     operation = prepare_candidate_proposal(inputs=inputs, source=source, resolved=resolved, engine_config=engine,
         capabilities=_capabilities(binary, available_model_ids=('gpt-5.6-luna',), supports_skip_git_repo_check=True,
             **({'version':'codex-cli 0.153.4'} if native_binary is not None else {})), managed=managed,
+        runtime_retirement_evidence=runtime_retirement_evidence,
         **({'runtime_mode':'persistent_account_v1','account_status_authority':account_runtime[2]} if account_runtime is not None else {}))
     if qualify:
         # Only host/qualification observation is simulated. Actual CLI, snapshot,

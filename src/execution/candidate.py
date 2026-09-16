@@ -198,13 +198,20 @@ def read_trusted_file(path: Path, limit: int) -> bytes:
         os.close(descriptor)
 
 
-def _inventory(directory: Path, limits: CandidateLimits, object_format: str, *, trusted_checkout: bool = False):
+def _inventory(directory: Path, limits: CandidateLimits, object_format: str, *, trusted_checkout: bool = False, layout=None):
     files: list[CandidateFile] = []
     directories: list[str] = []
     contents: dict[str, bytes] = {}
     identities: dict[str, tuple[int, ...]] = {}
     count = total = 0
     root = _directory_fd(directory)
+    if layout is not None:
+        from .candidate_layout import identity, PATHS, POLICY
+        if (layout["version"] != POLICY or set(layout["entries"]) != set(PATHS)
+                or layout["source_directory"] != str(directory)
+                or identity(os.fstat(root)) != layout["root"]):
+            os.close(root)
+            raise CandidateError("candidate_layout_root_changed")
 
     def walk(descriptor: int, prefix: str) -> None:
         nonlocal count, total
@@ -219,7 +226,20 @@ def _inventory(directory: Path, limits: CandidateLimits, object_format: str, *, 
                 if count > limits.max_entries:
                     raise CandidateError("candidate_count_exceeded")
                 names.append(entry.name)
+        if not prefix and layout is not None and not set(layout['entries']).issubset(names):
+            raise CandidateError('candidate_scaffold_missing')
         for name in sorted(names):
+            if not prefix and layout is not None and name in layout['entries']:
+                from .candidate_layout import verify_directory, identity
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+                try:
+                    verify_directory(child, layout['entries'][name])
+                    if identity(os.stat(name, dir_fd=descriptor, follow_symlinks=False), timestamps=True) != layout['entries'][name]:
+                        raise CandidateError('candidate_scaffold_identity_changed')
+                    identities[name] = _identity(os.fstat(child))
+                finally:
+                    os.close(child)
+                continue
             relative = source_path(f"{prefix}/{name}" if prefix else name, limits)
             info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):
@@ -372,7 +392,8 @@ class CandidateInputs:
         visit(first[5:].decode("ascii"), "")
         return tuple(sorted(files, key=lambda item: item.path))
 
-    def prepare(self, *, operation_id: str, directory: Path, read_scope: tuple[str, ...]) -> SourceView:
+    def prepare(self, *, operation_id: str, directory: Path, read_scope: tuple[str, ...],
+                mount_scaffolds: bool = False) -> SourceView:
         self._artifact_id(operation_id, "source")
         directory = Path(directory)
         real_directory(directory.parent)
@@ -406,7 +427,15 @@ class CandidateInputs:
             target.chmod(0o755 if item.mode == "100755" else 0o644)
         if _inventory(directory, self.limits, self.git.object_format)[0] != selected:
             raise CandidateError("candidate_materialization_mismatch")
+        if mount_scaffolds:
+            from .candidate_layout import create
+            create(self, view)
         return view
+
+    def source_inventory(self, view):
+        from .candidate_layout import load
+        layout = load(self, view)
+        return _inventory(Path(view.directory), self.limits, self.git.object_format, layout=layout)
 
     def load_source(self, operation_id: str) -> SourceView:
         artifact = self.store.get_artifact(self._artifact_id(operation_id, "source"))
@@ -513,15 +542,18 @@ class CandidateInputs:
         if self.store.get_artifact(self._artifact_id(view.operation_id, "rejection")):
             raise CandidateError("candidate_operation_rejected")
         terminal = self._terminal(view, result)
+        from .candidate_layout import load, sha
+        layout = load(self, view)
         self.persist(view.operation_id, "editor-terminal", {
+            **({'layout_sha256':sha(layout)} if layout is not None else {}),
             "journal_path": str(result.metadata_path), "journal_sha256": terminal,
             "process_result": LocalProcessRunner._result_json(result),
         })
         staging = self.authority / "captures" / view.operation_id
         staging.mkdir(mode=0o700)
         try:
-            first = _inventory(Path(view.directory), self.limits, self.git.object_format)
-            second = _inventory(Path(view.directory), self.limits, self.git.object_format)
+            first = self.source_inventory(view)
+            second = self.source_inventory(view)
             if first != second:
                 raise CandidateError("candidate_capture_race")
             if self._terminal(view, result) != terminal:
@@ -548,6 +580,13 @@ class CandidateInputs:
             capture = CapturedCandidate(view.operation_id, view.task_id, view.sha256, files,
                                         directories, claimed_changes, terminal, str(staging))
             self.persist(view.operation_id, "capture", capture)
+            if layout is not None:
+                self.persist(view.operation_id, 'source-projection', {
+                    'version':'candidate-source-projection/v1', 'source_sha256':view.sha256,
+                    'capture_sha256':capture.sha256, 'layout_sha256':sha(layout),
+                    'raw_entries':{k:list(v) for k,v in first[3].items() if k},
+                    'excluded_scaffolds':list(layout['entries']),
+                    'payload_paths':sorted([f.path for f in files]+list(directories))})
             self.verify_capture(view, capture)
             return capture
         except (ValueError, OSError) as error:
@@ -562,6 +601,10 @@ class CandidateInputs:
             raise CandidateError("candidate_editor_evidence_missing")
         evidence = artifact["payload"]
         self.verify_record(view.operation_id, "editor-terminal", evidence)
+        if 'layout_sha256' in evidence:
+            from .candidate_layout import load, sha
+            if sha(load(self, view, required=True)) != evidence['layout_sha256']:
+                raise CandidateError('candidate_layout_capture_mismatch')
         payload = dict(evidence["process_result"])
         for name in ("stdout_path", "stderr_path", "metadata_path"):
             payload[name] = Path(payload[name])
@@ -578,6 +621,21 @@ class CandidateInputs:
         self.verify_source(view)
         self.verify_record(view.operation_id, "capture", capture)
         self.verify_editor(view, capture)
+        terminal_record = self.store.get_artifact(self._artifact_id(view.operation_id,'editor-terminal'))['payload']
+        if 'layout_sha256' in terminal_record:
+            from .candidate_layout import PATHS
+            artifact = self.store.get_artifact(self._artifact_id(view.operation_id,'source-projection'))
+            if artifact is None:
+                raise CandidateError('candidate_projection_missing')
+            projection = artifact['payload']
+            self.verify_record(view.operation_id,'source-projection',projection)
+            paths = sorted([f.path for f in capture.files]+list(capture.directories))
+            if (projection['version'] != 'candidate-source-projection/v1'
+                    or projection['source_sha256'] != view.sha256 or projection['capture_sha256'] != capture.sha256
+                    or projection['layout_sha256'] != terminal_record['layout_sha256']
+                    or projection['excluded_scaffolds'] != list(PATHS) or projection['payload_paths'] != paths
+                    or set(projection['raw_entries']) != set(paths)|set(PATHS)):
+                raise CandidateError('candidate_projection_invalid')
         if (capture.operation_id != view.operation_id or capture.task_id != view.task_id
                 or capture.source_sha256 != view.sha256
                 or capture.staging != str(self.authority / "captures" / view.operation_id)):

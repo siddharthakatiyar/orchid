@@ -27,7 +27,8 @@ def managed_proposal_code_binding():
     names = ('execution/process/managed.py', 'execution/process/managed_launcher.py',
              'execution/process/managed_transport.py', 'providers/codex_cli.py',
              'providers/codex_proposal.py', 'providers/codex_failure_diagnostics.py', 'providers/codex_smoke.py',
-             'providers/codex_account_runtime.py', 'providers/codex_account_status.py', 'providers/codex_account_preflight.py',
+             'providers/codex_account_runtime.py', 'providers/codex_runtime_retirement.py',
+             'execution/candidate_layout.py', 'providers/codex_account_status.py', 'providers/codex_account_preflight.py',
              'providers/codex_permissions.py', 'providers/codex_qualification.py',
              'providers/codex_trial_authorization.py',
              'execution/candidate_contained.py', 'execution/candidate_checks.py',
@@ -51,6 +52,8 @@ def _evaluate_candidate_proposal(adapter, request, profile, *, eligibility_only=
     if not getattr(runner, 'managed_required', False):
         return False, 'codex_candidate_proposal_unqualified'
     try:
+        from execution.candidate_layout import verify_qualification
+        verify_qualification(request.inputs, request.source, profile)
         if config.qualification_path is None or not config.qualification_path.is_file():
             return False, 'codex_candidate_evidence_missing'
         if (request.inputs.authority not in config.qualification_path.parents

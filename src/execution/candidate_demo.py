@@ -40,7 +40,7 @@ print("independent greeting cases passed:", len(names))
 ''', True)
 
 
-def prepare_candidate_fixture(root: Path, *, operation_id: str):
+def prepare_candidate_fixture(root: Path, *, operation_id: str, mount_scaffolds: bool = False):
     """Shared pinned greeting task/source preparation for deterministic and native proposals."""
     if not root.is_absolute() or root.exists():
         raise ValueError("candidate fixture requires a fresh absolute disposable root")
@@ -72,7 +72,7 @@ def prepare_candidate_fixture(root: Path, *, operation_id: str):
     store.create_task(task["task_id"], task["project_id"], "Offline candidate greeting", fixture.base_sha, contract=task)
     inputs = CandidateInputs(task=task, store=store, git=CandidateGit(fixture.repo, authority), authority=authority)
     source = inputs.prepare(operation_id=operation_id, directory=root / "editable",
-                            read_scope=("greeting.py", "test_greeting.py", "README.md"))
+                            read_scope=("greeting.py", "test_greeting.py", "README.md"), mount_scaffolds=mount_scaffolds)
     return inputs, source
 
 

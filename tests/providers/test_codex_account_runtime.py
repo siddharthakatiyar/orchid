@@ -22,7 +22,7 @@ from tests.providers.test_codex_account_status import account
 from tests.providers.test_candidate_proposal import prepared
 
 
-def bound(tmp_path, monkeypatch):
+def bound(tmp_path, monkeypatch, *, retirement=False):
     home, root = account(tmp_path)
     (root / 'auth.json').write_text('generated confidential sentinel')
     inputs, source = prepare_candidate_fixture(tmp_path/'run',operation_id='runtime-test')
@@ -33,13 +33,14 @@ def bound(tmp_path, monkeypatch):
     binding = runtime.prepare_account_runtime(home=home,account=root,native=binary,
         native_sha256=normalized['native_sha256'],status_authority=tmp_path/'status',
         operation_id=source.operation_id,snapshot_id=source.sha256,source_sha256=source.sha256,
-        source=source.directory,scratch=tmp_path/'scratch',authority=inputs.authority)
+        source=source.directory,scratch=tmp_path/'scratch',authority=inputs.authority,
+        retirement_evidence='generated-simulated-qualification' if retirement else None)
     inputs.persist(source.operation_id,'native-runtime-binding',binding)
     return inputs,source,binding
 
 
-def owned(tmp_path, monkeypatch):
-    inputs,source,binding=bound(tmp_path,monkeypatch)
+def owned(tmp_path, monkeypatch, *, retirement=False):
+    inputs,source,binding=bound(tmp_path,monkeypatch,retirement=retirement)
     helper=Path(binding['root'])/'tmp/arg0/codex-arg0OWNED';helper.mkdir(mode=0o700)
     lock=(helper/'.lock').open('w');os.chmod(helper/'.lock',0o600)
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -51,7 +52,7 @@ def owned(tmp_path, monkeypatch):
         'environment':{'HOME':binding['home'],'CODEX_HOME':binding['root'],'PATH':'/usr/bin:/bin'}}}
     job=SimpleNamespace(intent=intent,identity=identity)
     monkeypatch.setattr(runtime,'validate_identity',lambda *a:None) # simulated manager only
-    observer=runtime.AccountRuntimeObserver(binding,lambda name,value:inputs.persist(source.operation_id,name,value))
+    observer=runtime.AccountRuntimeObserver(binding,lambda name,value:inputs.persist(source.operation_id,name,value), inputs=inputs, source=source)
     return inputs,source,binding,helper,lock,job,observer
 
 
