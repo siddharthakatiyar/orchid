@@ -32,7 +32,7 @@ from providers.codex_trial_authorization import (CONTROLLER_ROOT, provision_rest
                                                 authorization_reference, provision_restricted_trial_successor,
                                                 verify_unreserved_predecessor, disposition_name,
                                                 close_unreserved_trial, SECOND_TRIAL_ROOT,
-                                                provision_second_trial, controller_root)
+                                                provision_second_trial, controller_root, THIRD_TRIAL_ROOT, provision_third_trial)
 from providers.proposal import evidence_file, proposal_schema
 from tools.evaluate_account_trial import load_proof, diagnose_prepared_trial
 from tools.probe_managed_proposal import native_trial_evidence
@@ -40,6 +40,7 @@ from tools.probe_managed_proposal import native_trial_evidence
 REPO = Path(__file__).resolve().parents[1]
 CHECKS = (EDITABLE_UNIT, INDEPENDENT_GREETING)
 SECOND_TRIAL_CONFIGURATION = REPO / 'config/trials/phase2b2-second-writer.yaml'
+THIRD_TRIAL_CONFIGURATION = REPO / 'config/trials/phase2b2-third-writer.yaml'
 
 
 def contained_readiness(inputs, qualification_path):
@@ -74,18 +75,28 @@ def verify_implementation_head(implementation_head):
 
 
 def prepare(root, configuration, transport, proof_references, *, account_home, account_root, status_authority,
-            successor=False, second_trial=False, implementation_head=None, offline_proof=None):
-    if successor and second_trial:
+            successor=False, second_trial=False, third_trial=False, implementation_head=None, offline_proof=None,
+            retirement_proof=None, layout_proof=None):
+    if sum((successor, second_trial, third_trial)) > 1:
         raise ValueError('restricted_trial_scope_conflict')
+    if third_trial:
+        if os.path.lexists(THIRD_TRIAL_ROOT):
+            raise ValueError('existing_third_trial_requires_inspection_not_replacement')
+        if configuration.resolve() != THIRD_TRIAL_CONFIGURATION.resolve():
+            raise ValueError('third_trial_committed_configuration_required')
+        if retirement_proof is None or layout_proof is None:
+            raise ValueError('third_trial_combined_policy_proofs_required')
+    elif retirement_proof is not None or layout_proof is not None:
+        raise ValueError('compatibility_selection_requires_third_trial')
     if second_trial:
         if os.path.lexists(SECOND_TRIAL_ROOT):
             raise ValueError('existing_second_trial_requires_inspection_not_replacement')
         if configuration.resolve() != SECOND_TRIAL_CONFIGURATION.resolve():
             raise ValueError('second_trial_committed_configuration_required')
-    if successor or second_trial:
+    if successor or second_trial or third_trial:
         verify_implementation_head(implementation_head)
         from tools.contained_runtime_evidence import verify_offline_proof
-        verify_offline_proof(offline_proof)
+        verify_offline_proof(offline_proof, require_compatibility=third_trial)
         if successor:
             verify_unreserved_predecessor()
     elif (CONTROLLER_ROOT/'authorization.json').exists() or (CONTROLLER_ROOT/'reservation.json').exists():
@@ -106,19 +117,23 @@ def prepare(root, configuration, transport, proof_references, *, account_home, a
     capabilities = CodexCliCapabilities(**{k:v for k,v in observed.items() if k in allowed})
     loaded = load_configuration(configuration,environment={},runtime_override_path=None)
     resolved = build_resolved_control_plane_config(loaded,reload_generation=0)
-    inputs,source = prepare_candidate_fixture(root,operation_id=('checkpoint-c-trial2-180s' if second_trial else
+    inputs,source = prepare_candidate_fixture(root,mount_scaffolds=third_trial,
+        operation_id=('checkpoint-c-trial3-compat180s' if third_trial else 'checkpoint-c-trial2-180s' if second_trial else
         'checkpoint-c-20260912-001' if successor else 'checkpoint-c-20260909-001'))
+    if third_trial:
+        from execution.candidate_layout import bind_native_proof
+        bind_native_proof(inputs, source, layout_proof)
     engine = CodexEngineConfig(binary_path=native,version_constraint='==0.153.4',auth_kind='local_account',
         network_isolated=True,parent_home_path=account_home,parent_codex_home_path=account_root,
         trusted_runtime_paths=(native,),qualification_path=inputs.authority/'native-trial-qualification.json')
     operation = prepare_candidate_proposal(inputs=inputs,source=source,resolved=resolved,
         engine_config=engine,capabilities=capabilities,managed=True,runtime_mode='persistent_account_v1',
-        account_status_authority=status_authority)
+        account_status_authority=status_authority, runtime_retirement_evidence=retirement_proof)
     # Preserve the existing separately loaded candidate timeout; no probe default.
     if not 60 <= operation.prepared.selected_target.timeout_seconds <= 300:
         raise ValueError('restricted_trial_real_proposal_timeout_required')
-    if second_trial and operation.prepared.selected_target.timeout_seconds != 180:
-        raise ValueError('restricted_trial_second_budget_required')
+    if (second_trial or third_trial) and operation.prepared.selected_target.timeout_seconds != 180:
+        raise ValueError('restricted_trial_third_budget_required' if third_trial else 'restricted_trial_second_budget_required')
     proof_inputs = [load_proof(Path(path),operation_id) for path,operation_id in proof_references]
     native_trial_evidence(operation,transport)
     readiness,checks = contained_readiness(inputs,qualification)
@@ -131,10 +146,10 @@ def prepare(root, configuration, transport, proof_references, *, account_home, a
         invocation_id='authorize',worktree_path=Path(source.directory))
     try:
         profile = build_candidate_profile(source=source,scratch=scratch,runtime_paths=(native,))
-        if successor or second_trial:
+        if successor or second_trial or third_trial:
             verify_implementation_head(implementation_head)
-            verify_offline_proof(offline_proof)
-        issue = (provision_second_trial if second_trial else
+            verify_offline_proof(offline_proof, require_compatibility=third_trial)
+        issue = (provision_third_trial if third_trial else provision_second_trial if second_trial else
                  provision_restricted_trial_successor if successor else provision_restricted_trial)
         operation = issue(operation,profile,account_proofs=proof_inputs)
     finally:
@@ -212,17 +227,21 @@ def main():
     choice=parser.add_mutually_exclusive_group()
     choice.add_argument('--successor',action='store_true')
     choice.add_argument('--second-trial',action='store_true')
+    choice.add_argument('--third-trial',action='store_true')
+    parser.add_argument('--retirement-proof',type=Path)
+    parser.add_argument('--layout-proof',type=Path)
     parser.add_argument('--implementation-head')
     parser.add_argument('--offline-proof',type=Path)
     args=parser.parse_args()
-    if (args.successor or args.second_trial) and (args.wait_for_commit or not args.implementation_head or args.offline_proof is None):
-        parser.error('successor/second trial requires committed implementation and offline proof; no commit wait')
+    if (args.successor or args.second_trial or args.third_trial) and (args.wait_for_commit or not args.implementation_head or args.offline_proof is None):
+        parser.error('successor/second/third trial requires committed implementation and offline proof; no commit wait')
     operation,checks,record=prepare(args.root,args.configuration,args.transport,args.proof,
         account_home=args.account_home,account_root=args.account_root,status_authority=args.status_authority,
-        successor=args.successor,second_trial=args.second_trial,implementation_head=args.implementation_head,offline_proof=args.offline_proof)
+        successor=args.successor,second_trial=args.second_trial,third_trial=args.third_trial,
+        retirement_proof=args.retirement_proof,layout_proof=args.layout_proof,implementation_head=args.implementation_head,offline_proof=args.offline_proof)
     scope = controller_root(operation.request.authorization)
     print(json.dumps({'dry_run':record,'controller_root':str(scope)},default=str),flush=True)
-    if args.successor or args.second_trial:
+    if args.successor or args.second_trial or args.third_trial:
         try:
             print(json.dumps(execute(operation,checks,record,args.implementation_head),default=str),flush=True)
         except Exception:

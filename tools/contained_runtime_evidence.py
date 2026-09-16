@@ -42,7 +42,7 @@ def reopen_checks(authority, operation_id):
     return inputs,view,checks,tuple(CheckObservation(**item) for item in disposition['observations'])
 
 
-def verify_offline_proof(path):
+def verify_offline_proof(path, *, require_compatibility=False):
     if path is None:
         raise ValueError('offline_completion_proof_required')
     proof = read_record(Path(path))
@@ -71,10 +71,36 @@ def verify_offline_proof(path):
                     or summary['candidate_receipt']['provenance'] != 'orchid_trusted_finalizer'
                     or summary['verification']['verified'] is not True or summary['admission']['accepted'] is not True):
                 raise ValueError('offline_pipeline_completion_changed')
+    if require_compatibility:
+        from providers.proposal import verify_proposal_link
+        from providers.codex_account_runtime import verify_historical
+        from execution.candidate_layout import load, sha, POLICY as LAYOUT_POLICY
+        from providers.codex_runtime_retirement import POLICY as RUNTIME_POLICY
+        reference = proof['cases']['fake-pipeline']
+        inputs, view, _, _ = reopen_checks(reference['authority'], reference['operation_id'])
+        source = inputs.load_source(view.operation_id)
+        binding = load_stage(inputs, view.operation_id, 'native-runtime-binding')
+        if binding.get('retirement_policy', {}).get('policy') != RUNTIME_POLICY:
+            raise ValueError('offline_combined_runtime_policy_required')
+        receipt = verify_historical(inputs, source, binding)
+        layout = load(inputs, source, required=True)
+        intent = load_stage(inputs, view.operation_id, 'proposal-intent')
+        if (layout['version'] != LAYOUT_POLICY or intent.get('source_layout_sha256') != sha(layout)
+                or receipt['version'] != 2 or receipt['findings']):
+            raise ValueError('offline_combined_layout_required')
+        verify_proposal_link(inputs, source)
+        # Reopen exact candidate objects using the trusted finalizer's verifier.
+        from execution.candidate_finalize import CandidateFinalizer, FinalizationReceipt
+        summary = read_record(inputs.authority/'account-proposal-proof.json')
+        candidate = FinalizationReceipt(**summary['candidate_receipt'])
+        capture = inputs.load_capture(source)
+        admission = inputs.admit(source, capture)
+        if not CandidateFinalizer(inputs).verify(source, capture, admission, candidate).verified:
+            raise ValueError('offline_candidate_objects_changed')
     return {'path':str(Path(path)), 'sha256':digest(proof), 'cases':list(proof['cases']), 'verified':True}
 
 
-def build_offline_proof(root, transport):
+def build_offline_proof(root, transport, *, layout_proof=None, retirement_proof=None):
     """Fresh deterministic generation; real candidate and native check completion."""
     from execution.candidate_demo import run_candidate_demo
     from execution.process.managed import write_record
@@ -109,7 +135,8 @@ def build_offline_proof(root, transport):
     status = observe_account_status(authority=generated/'status',home=home,codex_home=account,operation_id='contained-offline-status')
     if status['status'] != 'local_account_label_observed':
         raise ValueError('offline_generated_status_unavailable')
-    operation,result = fake_pipeline(root/'fake-pipeline',Path(transport),generated)
+    operation,result = fake_pipeline(root/'fake-pipeline',Path(transport),generated,
+        layout_proof=layout_proof, retirement_proof=retirement_proof)
     if not result['candidate_accepted']:
         raise ValueError('offline_fake_pipeline_not_accepted')
     inputs,source=operation.request.inputs,operation.request.source
@@ -123,7 +150,7 @@ def build_offline_proof(root, transport):
            'generation':'simulated generator only; real native contained checks and postflight','model_calls':0}
     path=root/'offline-proof.json'
     write_record(path,proof)
-    return verify_offline_proof(path)
+    return verify_offline_proof(path, require_compatibility=layout_proof is not None or retirement_proof is not None)
 
 
 if __name__=='__main__':

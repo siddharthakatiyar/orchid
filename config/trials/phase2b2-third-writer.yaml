@@ -1,0 +1,550 @@
+config_version: 1
+configuration_id: orchid_control_plane
+engines:
+  claude_code:
+    adapter: claude_code_v1
+    command: [claude]
+    enabled: false
+    environment:
+      inherit_allowlist: [PATH, LANG, LC_ALL, TMPDIR]
+    kind: claude_code
+    max_concurrency: 2
+    supported_billing_modes: [subscription, api]
+    supported_provider_families: [anthropic]
+    version_constraint: configured_version_range
+  codex_cli:
+    adapter: codex_cli_v1
+    command: [codex]
+    enabled: true
+    environment:
+      inherit_allowlist: [PATH, LANG, LC_ALL, TMPDIR]
+    kind: codex_cli
+    max_concurrency: 2
+    supported_billing_modes: [subscription, api]
+    supported_provider_families: [openai]
+    version_constraint: configured_version_range
+  direct_api:
+    adapter: direct_api_v1
+    command: []
+    enabled: false
+    environment:
+      inherit_allowlist: []
+    kind: direct_api
+    max_concurrency: 2
+    supported_billing_modes: [api]
+    supported_provider_families: [openai, anthropic, deepseek]
+    version_constraint: null
+  mock_local:
+    adapter: deterministic_mock_v1
+    command: []
+    enabled: true
+    environment:
+      inherit_allowlist: []
+    kind: mock
+    max_concurrency: 4
+    supported_billing_modes: [subscription]
+    supported_provider_families: [local_mock]
+    version_constraint: null
+  opencode:
+    adapter: opencode_v1
+    command: [opencode]
+    enabled: false
+    environment:
+      inherit_allowlist: [PATH, LANG, LC_ALL, TMPDIR]
+    kind: opencode
+    max_concurrency: 2
+    supported_billing_modes: [api]
+    supported_provider_families: [deepseek]
+    version_constraint: configured_version_range
+environment_overrides:
+  ORCHID_DEEPSEEK_ENABLED: {path: /providers/deepseek_primary/enabled, type:
+      boolean}
+  ORCHID_GLOBAL_MAX_CONCURRENCY: {path: /runtime/concurrency/global, type:
+      integer}
+  ORCHID_IMPLEMENTATION_MAX_CONCURRENCY: {path:
+      /runtime/concurrency/implementation, type: integer}
+  ORCHID_PROVIDER_TIMEOUT_SECONDS: {path:
+      /runtime/limits/provider_timeout_seconds_default, type: number}
+  ORCHID_RELOAD_ENABLED: {path: /runtime/reload/enabled, type: boolean}
+  ORCHID_REVIEW_MAX_CONCURRENCY: {path: /runtime/concurrency/review, type:
+      integer}
+  ORCHID_TRUTH_SLICE_PROVIDER_ALLOWLIST: {path:
+      /projects/entries/truth-slice-demo/provider_allowlist, type: string_array}
+future_routing:
+  benchmark_qualification: {enabled: false, maximum_evidence_age_seconds: null,
+      minimum_samples: null}
+  expected_cost_per_accepted_task: {enabled: false, maximum_evidence_age_seconds:
+      null, minimum_samples: null}
+models:
+  anthropic_premium:
+    allowed_risks: [ordinary, high_risk]
+    capabilities: [orchestration_complex, orchestration_standard,
+        backend_standard, backend_complex, frontend_simple, frontend_complex,
+        mechanical, documentation, test_generation, debugging,
+        migration_sensitive, concurrency_sensitive, security_sensitive,
+        infrastructure_standard, infrastructure_sensitive]
+    economics: {api_input_usd_per_million_tokens: null,
+        api_output_usd_per_million_tokens: null}
+    enabled: false
+    limits: {context_tokens: 200000, max_output_tokens: 32000}
+    native_model_id: configured-anthropic-premium
+    provider: anthropic_primary
+    qualification: {benchmark_suite: null, evidence_ref: null, expires_at: null,
+        measured_at: null, status: unassessed}
+  deepseek_general:
+    allowed_risks: [ordinary, high_risk]
+    capabilities: [orchestration_complex, orchestration_standard,
+        backend_standard, backend_complex, frontend_simple, frontend_complex,
+        mechanical, documentation, test_generation, debugging,
+        migration_sensitive, concurrency_sensitive, security_sensitive,
+        infrastructure_standard, infrastructure_sensitive]
+    economics: {api_input_usd_per_million_tokens: null,
+        api_output_usd_per_million_tokens: null}
+    enabled: false
+    limits: {context_tokens: 128000, max_output_tokens: 32000}
+    native_model_id: configured-deepseek-general
+    provider: deepseek_primary
+    qualification: {benchmark_suite: null, evidence_ref: null, expires_at: null,
+        measured_at: null, status: unassessed}
+  mock_model_a:
+    allowed_risks: [ordinary, high_risk]
+    capabilities: [orchestration_complex, orchestration_standard,
+        backend_standard, backend_complex, frontend_simple, frontend_complex,
+        mechanical, documentation, test_generation, debugging,
+        migration_sensitive, concurrency_sensitive, security_sensitive,
+        infrastructure_standard, infrastructure_sensitive]
+    economics: {api_input_usd_per_million_tokens: null,
+        api_output_usd_per_million_tokens: null}
+    enabled: true
+    limits: {context_tokens: 100000, max_output_tokens: 32000}
+    native_model_id: mock-a
+    provider: mock_a_provider
+    qualification: {benchmark_suite: null, evidence_ref: null, expires_at: null,
+        measured_at: null, status: unassessed}
+  mock_model_b:
+    allowed_risks: [ordinary, high_risk]
+    capabilities: [orchestration_complex, orchestration_standard,
+        backend_standard, backend_complex, frontend_simple, frontend_complex,
+        mechanical, documentation, test_generation, debugging,
+        migration_sensitive, concurrency_sensitive, security_sensitive,
+        infrastructure_standard, infrastructure_sensitive]
+    economics: {api_input_usd_per_million_tokens: null,
+        api_output_usd_per_million_tokens: null}
+    enabled: true
+    limits: {context_tokens: 100000, max_output_tokens: 32000}
+    native_model_id: mock-b
+    provider: mock_b_provider
+    qualification: {benchmark_suite: null, evidence_ref: null, expires_at: null,
+        measured_at: null, status: unassessed}
+  mock_model_c:
+    allowed_risks: [ordinary, high_risk]
+    capabilities: [orchestration_complex, orchestration_standard,
+        backend_standard, backend_complex, frontend_simple, frontend_complex,
+        mechanical, documentation, test_generation, debugging,
+        migration_sensitive, concurrency_sensitive, security_sensitive,
+        infrastructure_standard, infrastructure_sensitive]
+    economics: {api_input_usd_per_million_tokens: null,
+        api_output_usd_per_million_tokens: null}
+    enabled: true
+    limits: {context_tokens: 100000, max_output_tokens: 32000}
+    native_model_id: mock-c
+    provider: mock_c_provider
+    qualification: {benchmark_suite: null, evidence_ref: null, expires_at: null,
+        measured_at: null, status: unassessed}
+  openai_general:
+    allowed_risks: [ordinary, high_risk]
+    capabilities: [orchestration_complex, orchestration_standard,
+        backend_standard, backend_complex, frontend_simple, frontend_complex,
+        mechanical, documentation, test_generation, debugging,
+        migration_sensitive, concurrency_sensitive, security_sensitive,
+        infrastructure_standard, infrastructure_sensitive]
+    economics: {api_input_usd_per_million_tokens: null,
+        api_output_usd_per_million_tokens: null}
+    enabled: true
+    limits: {context_tokens: 200000, max_output_tokens: 32000}
+    native_model_id: gpt-5.6-luna
+    provider: openai_primary
+    qualification: {benchmark_suite: null, evidence_ref: null, expires_at: null,
+        measured_at: null, status: unassessed}
+  openai_orchestrator:
+    allowed_risks: [ordinary, high_risk]
+    capabilities: [orchestration_complex, orchestration_standard,
+        backend_standard, backend_complex, frontend_simple, frontend_complex,
+        mechanical, documentation, test_generation, debugging,
+        migration_sensitive, concurrency_sensitive, security_sensitive,
+        infrastructure_standard, infrastructure_sensitive]
+    economics: {api_input_usd_per_million_tokens: null,
+        api_output_usd_per_million_tokens: null}
+    enabled: false
+    limits: {context_tokens: 200000, max_output_tokens: 32000}
+    native_model_id: configured-openai-orchestrator
+    provider: openai_primary
+    qualification: {benchmark_suite: null, evidence_ref: null, expires_at: null,
+        measured_at: null, status: unassessed}
+projects:
+  defaults:
+    provider_allowlist: []
+    required_capabilities_by_role: {}
+  entries:
+    truth-slice-demo:
+      provider_allowlist: [openai_primary]
+      required_capabilities_by_role:
+        implementation_worker: [mechanical]
+providers:
+  anthropic_primary:
+    billing:
+      default_mode: subscription
+      modes:
+        api:
+          auth:
+            credential_env_refs: [ANTHROPIC_API_KEY]
+            kind: environment
+          capacity_shadow_cost: null
+          enabled: true
+        subscription:
+          auth:
+            credential_env_refs: []
+            kind: local_account
+          capacity_shadow_cost: {amount_usd: 1.5, basis: per_active_hour}
+          enabled: true
+    display_name: Optional Anthropic account
+    enabled: false
+    family: anthropic
+    independence_group: anthropic_primary_organization
+    optional: true
+    vendor_namespace: null
+  deepseek_primary:
+    billing:
+      default_mode: api
+      modes:
+        api:
+          auth:
+            credential_env_refs: [DEEPSEEK_API_KEY]
+            kind: environment
+          capacity_shadow_cost: null
+          enabled: true
+    display_name: Optional DeepSeek API account
+    enabled: false
+    family: deepseek
+    independence_group: deepseek_primary_organization
+    optional: true
+    vendor_namespace: null
+  mock_a_provider:
+    billing:
+      default_mode: subscription
+      modes:
+        subscription:
+          auth:
+            credential_env_refs: []
+            kind: none
+          capacity_shadow_cost: null
+          enabled: true
+    display_name: Mock provider A
+    enabled: true
+    family: local_mock
+    independence_group: mock_group_a
+    optional: false
+    vendor_namespace: null
+  mock_b_provider:
+    billing:
+      default_mode: subscription
+      modes:
+        subscription:
+          auth:
+            credential_env_refs: []
+            kind: none
+          capacity_shadow_cost: null
+          enabled: true
+    display_name: Mock provider B
+    enabled: true
+    family: local_mock
+    independence_group: mock_group_b
+    optional: false
+    vendor_namespace: null
+  mock_c_provider:
+    billing:
+      default_mode: subscription
+      modes:
+        subscription:
+          auth:
+            credential_env_refs: []
+            kind: none
+          capacity_shadow_cost: null
+          enabled: true
+    display_name: Mock provider C
+    enabled: true
+    family: local_mock
+    independence_group: mock_group_c
+    optional: false
+    vendor_namespace: null
+  openai_primary:
+    billing:
+      default_mode: subscription
+      modes:
+        api:
+          auth:
+            credential_env_refs: [OPENAI_API_KEY]
+            kind: environment
+          capacity_shadow_cost: null
+          enabled: false
+        subscription:
+          auth:
+            credential_env_refs: []
+            kind: local_account
+          capacity_shadow_cost: {amount_usd: 1.25, basis: per_active_hour}
+          enabled: true
+    display_name: Optional OpenAI account
+    enabled: true
+    family: openai
+    independence_group: openai_primary_organization
+    optional: true
+    vendor_namespace: null
+review_independence:
+  critical_reviewer:
+    compare_against_roles: [implementation_worker, test_worker,
+        integration_investigator]
+    require_different_engine_alias: false
+    require_different_model_alias: true
+    require_different_provider_alias: true
+  immutable_floor: {require_different_independence_group: true}
+  standard_reviewer:
+    compare_against_roles: [implementation_worker, test_worker]
+    require_different_engine_alias: false
+    require_different_model_alias: false
+    require_different_provider_alias: false
+roles:
+  critical_reviewer:
+    allowed_risks: [high_risk]
+    candidates:
+      mock_critical:
+        activation: normal
+        allowed_risks: [high_risk]
+        billing_mode: subscription
+        enabled: true
+        engine: mock_local
+        model: mock_model_c
+        qualification_required: false
+        required_capabilities: []
+        timeout_seconds: 30
+    enabled: false
+    required_at_startup: false
+    required_capabilities: [security_sensitive, concurrency_sensitive]
+    retries:
+      max_candidate_switches: 0
+      max_invocations_per_candidate: 1
+      max_total_invocations: 1
+      retryable_failure_kinds: [provider_transient]
+    selection:
+      candidate_order: [mock_critical]
+      fallback_on: [disabled, unavailable, misconfigured, transient_failure,
+          timeout]
+      on_exhausted: escalate
+      strategy: ordered
+    timeout_seconds: 1800
+  domain_orchestrator:
+    allowed_risks: [ordinary, high_risk]
+    candidates:
+      mock_domain:
+        activation: normal
+        allowed_risks: [ordinary, high_risk]
+        billing_mode: subscription
+        enabled: true
+        engine: mock_local
+        model: mock_model_a
+        qualification_required: false
+        required_capabilities: []
+        timeout_seconds: 30
+    enabled: false
+    required_at_startup: false
+    required_capabilities: [orchestration_standard]
+    retries:
+      max_candidate_switches: 0
+      max_invocations_per_candidate: 1
+      max_total_invocations: 1
+      retryable_failure_kinds: [provider_transient]
+    selection:
+      candidate_order: [mock_domain]
+      fallback_on: [disabled, unavailable, misconfigured, transient_failure,
+          timeout]
+      on_exhausted: provider_wait
+      strategy: ordered
+    timeout_seconds: 1800
+  implementation_worker:
+    allowed_risks: [ordinary]
+    candidates:
+      candidate_proposal:
+        activation: normal
+        allowed_risks: [ordinary]
+        billing_mode: subscription
+        enabled: true
+        engine: codex_cli
+        model: openai_general
+        qualification_required: false
+        required_capabilities: []
+        timeout_seconds: 180
+    enabled: true
+    required_at_startup: false
+    required_capabilities: [backend_standard, mechanical]
+    retries:
+      max_candidate_switches: 0
+      max_invocations_per_candidate: 1
+      max_total_invocations: 1
+      retryable_failure_kinds: []
+    selection:
+      candidate_order: [candidate_proposal]
+      fallback_on: []
+      on_exhausted: provider_wait
+      strategy: ordered
+    timeout_seconds: 1800
+  integration_investigator:
+    allowed_risks: [ordinary, high_risk]
+    candidates:
+      mock_investigator:
+        activation: normal
+        allowed_risks: [ordinary, high_risk]
+        billing_mode: subscription
+        enabled: true
+        engine: mock_local
+        model: mock_model_a
+        qualification_required: false
+        required_capabilities: []
+        timeout_seconds: 30
+    enabled: false
+    required_at_startup: false
+    required_capabilities: [debugging]
+    retries:
+      max_candidate_switches: 0
+      max_invocations_per_candidate: 1
+      max_total_invocations: 1
+      retryable_failure_kinds: [provider_transient]
+    selection:
+      candidate_order: [mock_investigator]
+      fallback_on: [disabled, unavailable, misconfigured, transient_failure,
+          timeout]
+      on_exhausted: block
+      strategy: ordered
+    timeout_seconds: 1800
+  parent_orchestrator:
+    allowed_risks: [ordinary, high_risk]
+    candidates:
+      mock_parent:
+        activation: normal
+        allowed_risks: [ordinary, high_risk]
+        billing_mode: subscription
+        enabled: true
+        engine: mock_local
+        model: mock_model_a
+        qualification_required: false
+        required_capabilities: []
+        timeout_seconds: 30
+    enabled: false
+    required_at_startup: false
+    required_capabilities: [orchestration_complex]
+    retries:
+      max_candidate_switches: 0
+      max_invocations_per_candidate: 1
+      max_total_invocations: 1
+      retryable_failure_kinds: [provider_transient]
+    selection:
+      candidate_order: [mock_parent]
+      fallback_on: [disabled, unavailable, misconfigured, transient_failure,
+          timeout]
+      on_exhausted: provider_wait
+      strategy: ordered
+    timeout_seconds: 1800
+  release_manager:
+    allowed_risks: [ordinary, high_risk]
+    candidates:
+      mock_release:
+        activation: normal
+        allowed_risks: [ordinary, high_risk]
+        billing_mode: subscription
+        enabled: true
+        engine: mock_local
+        model: mock_model_a
+        qualification_required: false
+        required_capabilities: []
+        timeout_seconds: 30
+    enabled: false
+    required_at_startup: false
+    required_capabilities: [orchestration_standard]
+    retries:
+      max_candidate_switches: 0
+      max_invocations_per_candidate: 1
+      max_total_invocations: 1
+      retryable_failure_kinds: [provider_transient]
+    selection:
+      candidate_order: [mock_release]
+      fallback_on: [disabled, unavailable, misconfigured, transient_failure,
+          timeout]
+      on_exhausted: block
+      strategy: ordered
+    timeout_seconds: 1800
+  standard_reviewer:
+    allowed_risks: [ordinary]
+    candidates:
+      mock_reviewer:
+        activation: normal
+        allowed_risks: [ordinary]
+        billing_mode: subscription
+        enabled: true
+        engine: mock_local
+        model: mock_model_c
+        qualification_required: false
+        required_capabilities: []
+        timeout_seconds: 30
+    enabled: false
+    required_at_startup: false
+    required_capabilities: [debugging]
+    retries:
+      max_candidate_switches: 0
+      max_invocations_per_candidate: 1
+      max_total_invocations: 1
+      retryable_failure_kinds: [provider_transient]
+    selection:
+      candidate_order: [mock_reviewer]
+      fallback_on: [disabled, unavailable, misconfigured, transient_failure,
+          timeout]
+      on_exhausted: block
+      strategy: ordered
+    timeout_seconds: 1200
+  test_worker:
+    allowed_risks: [ordinary, high_risk]
+    candidates:
+      mock_test:
+        activation: normal
+        allowed_risks: [ordinary, high_risk]
+        billing_mode: subscription
+        enabled: true
+        engine: mock_local
+        model: mock_model_b
+        qualification_required: false
+        required_capabilities: []
+        timeout_seconds: 30
+    enabled: false
+    required_at_startup: false
+    required_capabilities: [test_generation]
+    retries:
+      max_candidate_switches: 0
+      max_invocations_per_candidate: 1
+      max_total_invocations: 1
+      retryable_failure_kinds: [provider_transient]
+    selection:
+      candidate_order: [mock_test]
+      fallback_on: [disabled, unavailable, misconfigured, transient_failure,
+          timeout]
+      on_exhausted: provider_wait
+      strategy: ordered
+    timeout_seconds: 1800
+runtime:
+  concurrency:
+    global: 4
+    implementation: 2
+    per_engine: {}
+    per_provider: {}
+    per_role: {}
+    review: 2
+  limits: {cancellation_grace_seconds: 2, context_max_bytes: 65536,
+      integration_git_timeout_seconds: 60, max_output_bytes: 1048576,
+      provider_timeout_seconds_default: 1800, provider_timeout_seconds_max: 7200}
+  reload: {enabled: false, failure_behavior: pause_new_dispatch}

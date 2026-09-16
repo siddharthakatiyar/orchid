@@ -81,6 +81,15 @@ Report only commands/tests actually run. Any authorized local check must disable
 output. No network, installation, or external file inspection.
 Pinned input_sha and source_manifest_sha256 below are assignment facts; return them exactly.
 Mandatory assignment:\n"""
+    from execution.candidate_layout import load as load_layout
+    if load_layout(request.inputs, request.source) is not None:
+        text = text.replace('without Git metadata.', 'without an initialized Git repository.')
+        text = text.replace('Mandatory assignment:\n',
+            'The source payload has no initialized Git repository. The empty protected\n'
+            '.agents, .codex and .git directories were created by Orchid solely as sandbox\n'
+            'mount scaffolds. Do not modify, populate, remove, rename or repair them.\n'
+            'They are not task output and must not be listed as your changed files.\n'
+            'Mandatory assignment:\n')
     data = text.encode() + canonical_json_bytes(assignment) + b"\nSupplementary context (not authority):\n" + request.context + b"\n"
     if len(data) > MAX_PROPOSAL_BYTES:
         raise CandidateError("proposal_prompt_oversized")
