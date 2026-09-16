@@ -21,9 +21,10 @@ from tests.providers.test_candidate_proposal import prepared, CHECKS
 from tools.probe_managed_proposal import fixture_evidence
 
 
-def run(root, transport_evidence, generated, case='good', *, layout_proof=None, retirement_proof=None):
+def run(root, transport_evidence, generated, case='good', *, layout_proof=None, retirement_proof=None,
+        prepared_operation=None):
     account = generated / 'home/.codex'
-    operation = prepared(root, None, mode='terminal-cancel' if case=='terminal-cancel' else 'good', qualify=False, timeout=90, managed=True, native_binary=NATIVE_BINARY,
+    operation = prepared_operation or prepared(root, None, mode='terminal-cancel' if case=='terminal-cancel' else 'good', qualify=False, timeout=90, managed=True, native_binary=NATIVE_BINARY,
         account_runtime=(generated/'home',account,generated/'status'),
         mount_scaffolds=layout_proof is not None, runtime_retirement_evidence=retirement_proof)
     if layout_proof is not None:

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
 
 from config import canonical_json_bytes, snapshot_to_primitive
@@ -177,6 +177,10 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
             "command_sha256": adapter.process_runner._command_sha256(command),
             "source_directory": source.directory, "scratch_directory": str(scratch.root),
             "parent_path": "/usr/bin:/bin"}
+        assignment = inputs.store.get_artifact(inputs._artifact_id(source.operation_id, 'assignment'))
+        if assignment is not None:
+            inputs.verify_record(source.operation_id, 'assignment', assignment['payload'])
+            intent['assignment_sha256'] = assignment['sha256']
         if getattr(adapter.process_runner, 'managed_required', False):
             intent['managed_required'] = True
             intent['runtime_binding'] = dict(adapter.process_runner.runtime_binding)
@@ -298,6 +302,11 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
             result_record['managed_evidence'] = {name: evidence_file(Path(job_binding['root']) / name)
                 for name in ('completion.json', 'transport.json', 'native-session.json')}
         inputs.persist(source.operation_id, "proposal-result", result_record)
+        transport = asdict(RawAdapterOutcome(AdapterStatus.COMPLETED, **common))
+        for key in ('stdout_artifact', 'stderr_artifact', 'structured_output_artifact', 'diagnostic_artifact'):
+            if transport[key] is not None:
+                transport[key]['path'] = str(transport[key]['path'])
+        inputs.persist(source.operation_id, "proposal-transport", transport)
         scratch.cleanup()
         scratch = None
         # COMPLETED denotes terminal transport only. This result never goes through

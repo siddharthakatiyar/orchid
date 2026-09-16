@@ -191,10 +191,35 @@ class CandidateFinalizer:
         self.inputs.verify_record(operation, stage, row["payload"])
         return row["payload"]
 
-    def _protected_matches(self, operation: str, candidate_ref: str, expected_hash: str) -> None:
+    def _protected_matches(self, operation: str, candidate_ref: str, expected_hash: str,
+                           handoff_intent_sha256: str | None = None) -> None:
         recorded = self._load_record(operation, "protected")
-        if (recorded is None or sha256_hex(canonical_json_bytes(recorded)) != expected_hash
-                or canonical_json_bytes(self._protected_state(candidate_ref)) != canonical_json_bytes(recorded)):
+        if recorded is None or sha256_hex(canonical_json_bytes(recorded)) != expected_hash:
+            raise CandidateError("candidate_protected_checkout_changed")
+        expected = recorded
+        if handoff_intent_sha256 is not None:
+            transition = self._load_record(operation, "handoff-intent")
+            assignment = self._load_record(operation, "assignment")
+            receipt = self._load_record(operation, "receipt")
+            if (transition is None or assignment is None or receipt is None
+                    or sha256_hex(canonical_json_bytes(transition)) != handoff_intent_sha256
+                    or transition['assignment_sha256'] != sha256_hex(canonical_json_bytes(assignment))
+                    or transition['candidate_ref'] != candidate_ref
+                    or transition['candidate_sha'] != receipt['commit_id']
+                    or transition['expected_old_sha'] != receipt['base_sha']
+                    or transition['branch'] != assignment['branch']
+                    or transition['branch'] != f"refs/heads/task/{self.inputs.task['task_id']}/{operation}"
+                    or transition['execution_id'] != operation
+                    or assignment['execution_id'] != operation
+                    or assignment['base_sha'] != receipt['base_sha']):
+                raise CandidateError('candidate_handoff_transition_invalid')
+            current = self._current_ref(transition['branch'])
+            old = [transition['branch'], transition['expected_old_sha'], '']
+            if old not in recorded['protected_refs'] or current not in {old[1], transition['candidate_sha']}:
+                raise CandidateError('candidate_handoff_transition_conflict')
+            expected = {**recorded, 'protected_refs': [
+                [item[0], current, ''] if item == old else item for item in recorded['protected_refs']]}
+        if canonical_json_bytes(self._protected_state(candidate_ref)) != canonical_json_bytes(expected):
             raise CandidateError("candidate_protected_checkout_changed")
 
     def _tree(self, view: SourceView, capture: CapturedCandidate, decision: AdmissionDecision,
@@ -333,7 +358,8 @@ class CandidateFinalizer:
         return receipt
 
     def verify(self, view: SourceView, capture: CapturedCandidate, decision: AdmissionDecision,
-               receipt: FinalizationReceipt, *, intent: FinalizationIntent | None = None) -> ObjectVerification:
+               receipt: FinalizationReceipt, *, intent: FinalizationIntent | None = None,
+               handoff_intent_sha256: str | None = None) -> ObjectVerification:
         self.inputs.admitted_bytes(view, capture, decision)
         stored = self._load_record(view.operation_id, "intent")
         if stored is None:
@@ -354,7 +380,8 @@ class CandidateFinalizer:
         expected_tree = receipt.tree_id
         if self._current_ref(receipt.candidate_ref) != receipt.commit_id:
             raise CandidateError("candidate_ref_conflict")
-        self._protected_matches(view.operation_id, receipt.candidate_ref, intent.protected_sha256)
+        self._protected_matches(view.operation_id, receipt.candidate_ref, intent.protected_sha256,
+                                handoff_intent_sha256)
         evidence = ObjectVerification(view.operation_id, receipt.commit_id, expected_tree, decision.sha256,
                                       actual_changes, ("exact_parent", "exact_tree", "source_blobs_and_modes",
                                       "owned_prohibited_and_unexposed_scope", "subject_and_trailers",

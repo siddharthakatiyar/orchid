@@ -25,12 +25,13 @@ class PreparedCandidateProposal:
     prepared: PreparedInvocation
     gateway: ProviderGateway
     adapter: CodexCliAdapter
+    service: ConfiguredExecutionService
 
 
 def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capabilities,
                                context=b'{}', process_environment=None, managed=False,
                                runtime_mode='fresh_private_v1', account_status_authority=None,
-                               runtime_retirement_evidence=None):
+                               runtime_retirement_evidence=None, execution_id=None):
     """Use the genuine loader result, resolver, environment builder and persisted snapshot.
 
     Only an explicit smoke-only config with one implementation target is accepted.
@@ -56,7 +57,7 @@ def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capab
         adapter_capabilities=adapters, composition=composition, store=inputs.store,
         clock=lambda: datetime.now(UTC), invocation_id_generator=lambda _: source.operation_id,
         credential_source=ExplicitEnvironmentCredentialSource(), process_environment=process_environment or {})
-    routing = service.routing_request(execution_id=f"exec-{source.operation_id}", project_id=source.project_id,
+    routing = service.routing_request(execution_id=execution_id or f"exec-{source.operation_id}", project_id=source.project_id,
                                      lifecycle_role="implement", risk=inputs.task["risk"])
     prepared = service.prepare_invocation(task_id=source.task_id, routing_request=routing)
     if (isinstance(prepared, RouteExhaustedDecision)
@@ -119,7 +120,7 @@ def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capab
     composition.registry.register(prepared.selected_target.provider_alias, adapter)
     request = ProposalRequest(inputs, source, prepared.snapshot, context)
     request.verify()
-    return PreparedCandidateProposal(request, prepared, composition.gateway, adapter)
+    return PreparedCandidateProposal(request, prepared, composition.gateway, adapter, service)
 
 
 def dry_run_candidate_proposal(operation):

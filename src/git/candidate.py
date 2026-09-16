@@ -113,6 +113,14 @@ class CandidateGit:
     def text(self, *args: str) -> str:
         return self.run(*args).stdout.decode("ascii").strip()
 
+    def text_with_index(self, index: Path, *args: str) -> str:
+        """Read plumbing results for an explicitly verified trusted worktree index."""
+        real_directory(index.parent)
+        info = index.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise CandidateGitError("candidate_index_aliased")
+        return self.run(*args, extra_environment={"GIT_INDEX_FILE": str(index)}).stdout.decode("ascii").strip()
+
     def valid_oid(self, value: str) -> bool:
         width = 40 if self.object_format == "sha1" else 64
         return isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{width}}}", value) is not None

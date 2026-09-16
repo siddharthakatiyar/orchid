@@ -122,6 +122,16 @@ class ProposalRequest:
             raise CandidateError("proposal_assignment_identity_mismatch")
         if len(self.context) > MAX_CONTEXT_BYTES or not isinstance(strict_json(self.context), dict):
             raise CandidateError("proposal_context_invalid")
+        assignment = self.inputs.store.get_artifact(self.inputs._artifact_id(self.source.operation_id, 'assignment'))
+        if assignment is not None:
+            from execution.candidate_completion import assignment_owner
+            value = assignment['payload']
+            self.inputs.verify_record(self.source.operation_id, 'assignment', value)
+            if (value['snapshot_id'] != self.snapshot.snapshot_id
+                    or value['execution_id'] != self.snapshot.execution_id
+                    or value['source_sha256'] != self.source.sha256):
+                raise CandidateError('proposal_recorded_assignment_mismatch')
+            assignment_owner(self.inputs, value)
         if self.authorization is not None:
             from .codex_trial_authorization import verify_request_authorization
             verify_request_authorization(self)

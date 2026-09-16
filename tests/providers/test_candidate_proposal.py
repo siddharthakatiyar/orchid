@@ -127,10 +127,12 @@ if mode == 'terminal-cancel': time.sleep(15)
 
 
 def prepared(tmp_path, monkeypatch, mode='good', *, qualify=True, timeout=3,
-             managed=False, native_binary=None, account_runtime=None, mount_scaffolds=False, runtime_retirement_evidence=None):
-    inputs, source = prepare_candidate_fixture(tmp_path / 'run', operation_id='proposal-test', mount_scaffolds=mount_scaffolds)
+             managed=False, native_binary=None, account_runtime=None, mount_scaffolds=False, runtime_retirement_evidence=None,
+             fixture=None, fixture_identity=False, execution_id=None):
+    inputs, source = fixture or prepare_candidate_fixture(tmp_path / 'run', operation_id='proposal-test', mount_scaffolds=mount_scaffolds)
     binary = inputs.authority / 'fake-codex'
-    binary.write_text(f'#!{sys.executable}\nmode={mode!r}\nmanaged_fixture={managed!r}\nmount_scaffolds={mount_scaffolds!r}\nimplementation={UPDATED_IMPLEMENTATION!r}\ntests={UPDATED_TEST!r}\n' + FAKE)
+    fake_source = FAKE.replace("'gpt-5.6-luna'", "'deterministic-greeting-fixture'") if fixture_identity else FAKE
+    binary.write_text(f'#!{sys.executable}\nmode={mode!r}\nmanaged_fixture={managed!r}\nmount_scaffolds={mount_scaffolds!r}\nimplementation={UPDATED_IMPLEMENTATION!r}\ntests={UPDATED_TEST!r}\n' + fake_source)
     binary.chmod(0o700)
     engine = _engine(binary)
     qualification = inputs.authority / 'fake-qualification.json'
@@ -162,14 +164,30 @@ def prepared(tmp_path, monkeypatch, mode='good', *, qualify=True, timeout=3,
     document['projects']['entries'][source.project_id] = {
         'provider_allowlist':['openai_primary'],
         'required_capabilities_by_role':{'implementation_worker':['mechanical']}}
+    model_id = 'gpt-5.6-luna'
+    if fixture_identity:
+        # Explicit simulated generator, never C4's provider/model identity.
+        from copy import deepcopy
+        provider = deepcopy(document['providers']['openai_primary'])
+        provider.update(family='local_mock', display_name='Offline proposal fixture',
+                        independence_group='fixture_generator_group', vendor_namespace=None)
+        document['providers']['fixture_generator'] = provider
+        document['models']['fixture_model'] = deepcopy(document['models']['openai_general'])
+        document['models']['fixture_model']['provider'] = 'fixture_generator'
+        model_id = 'deterministic-greeting-fixture'
+        document['models']['fixture_model']['native_model_id'] = model_id
+        role['candidates']['candidate_proposal']['model'] = 'fixture_model'
+        document['engines']['codex_cli']['supported_provider_families'] = ['local_mock']
+        document['projects']['entries'][source.project_id]['provider_allowlist'] = ['fixture_generator']
     config = inputs.authority / 'proposal-smoke.yaml'
     yaml.dump(document, config)
     loaded = load_configuration(config, environment={}, runtime_override_path=None)
     resolved = build_resolved_control_plane_config(loaded, reload_generation=0)
     operation = prepare_candidate_proposal(inputs=inputs, source=source, resolved=resolved, engine_config=engine,
-        capabilities=_capabilities(binary, available_model_ids=('gpt-5.6-luna',), supports_skip_git_repo_check=True,
+        capabilities=_capabilities(binary, available_model_ids=(model_id,), supports_skip_git_repo_check=True,
             **({'version':'codex-cli 0.153.4'} if native_binary is not None else {})), managed=managed,
         runtime_retirement_evidence=runtime_retirement_evidence,
+        execution_id=execution_id,
         **({'runtime_mode':'persistent_account_v1','account_status_authority':account_runtime[2]} if account_runtime is not None else {}))
     if qualify:
         # Only host/qualification observation is simulated. Actual CLI, snapshot,

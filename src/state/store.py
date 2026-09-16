@@ -503,6 +503,7 @@ class StateStore:
         started_at: str | None = None,
         finished_at: str | None = None,
         actor: str = "supervisor",
+        expected_claim_owner: str | None = None,
     ) -> dict[str, Any]:
         """Append a provider-neutral execution record to a task attempt."""
 
@@ -522,13 +523,19 @@ class StateStore:
                 self._require_non_empty(field_name, value)
 
         def operation(conn: sqlite3.Connection) -> dict[str, Any]:
-            self._task_row(conn, task_id)
+            task = self._task_row(conn, task_id)
             attempt = conn.execute(
                 "SELECT * FROM task_attempts WHERE id = ? AND task_id = ?",
                 (attempt_id, task_id),
             ).fetchone()
             if attempt is None:
                 raise NotFoundError(f"attempt {attempt_id} does not belong to task {task_id}")
+            if expected_claim_owner is not None:
+                mode = conn.execute("SELECT mode FROM control_state WHERE singleton = 1").fetchone()["mode"]
+                if (mode != 'RUNNING' or task['state'] != 'RUNNING'
+                        or task['claimed_by'] != expected_claim_owner
+                        or attempt['worker_id'] != expected_claim_owner or attempt['status'] != 'RUNNING'):
+                    raise ClaimUnavailableError('execution completion no longer owns the running claim')
             execution_number = conn.execute(
                 """
                 SELECT COALESCE(MAX(execution_number), 0) + 1 AS number

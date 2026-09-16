@@ -1418,6 +1418,7 @@ class TruthSliceSupervisor:
         snapshot: Any,
         snapshot_artifact: Mapping[str, Any],
         target: Any,
+        candidate_completion: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         service = self.configured_execution
         assert service is not None
@@ -1432,6 +1433,8 @@ class TruthSliceSupervisor:
             model=target.native_model_id,
             adapter_version=f"configured:{target.adapter_alias}",
         )
+        if candidate_completion is not None:
+            normalized['candidate_completion'] = dict(candidate_completion)
         result_path, result_hash = self._write_json_immutable(
             self._task_artifacts(task_id)
             / request.worker.execution_id
@@ -1478,6 +1481,7 @@ class TruthSliceSupervisor:
                 },
                 started_at=normalized["started_at"],
                 finished_at=normalized["finished_at"],
+                expected_claim_owner=request.worker.execution_id if candidate_completion is not None else None,
             )
         service.attach_verified_snapshot(execution["id"], snapshot, snapshot_artifact)
         return normalized, artifact

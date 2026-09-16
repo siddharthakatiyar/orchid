@@ -40,7 +40,8 @@ print("independent greeting cases passed:", len(names))
 ''', True)
 
 
-def prepare_candidate_fixture(root: Path, *, operation_id: str, mount_scaffolds: bool = False):
+def prepare_candidate_fixture(root: Path, *, operation_id: str, mount_scaffolds: bool = False,
+                              before_source=None, minimum_commits=1):
     """Shared pinned greeting task/source preparation for deterministic and native proposals."""
     if not root.is_absolute() or root.exists():
         raise ValueError("candidate fixture requires a fresh absolute disposable root")
@@ -67,10 +68,13 @@ def prepare_candidate_fixture(root: Path, *, operation_id: str, mount_scaffolds:
          "timeout_seconds": 10, "required": True}
         for check in (EDITABLE_UNIT, INDEPENDENT_GREETING)
     ]
+    task['required_commit']['minimum_count'] = minimum_commits
     store = StateStore(authority / "state.sqlite")
     store.create_project(task["project_id"], str(fixture.repo), "main")
     store.create_task(task["task_id"], task["project_id"], "Offline candidate greeting", fixture.base_sha, contract=task)
     inputs = CandidateInputs(task=task, store=store, git=CandidateGit(fixture.repo, authority), authority=authority)
+    if before_source is not None:
+        before_source(inputs)
     source = inputs.prepare(operation_id=operation_id, directory=root / "editable",
                             read_scope=("greeting.py", "test_greeting.py", "README.md"), mount_scaffolds=mount_scaffolds)
     return inputs, source
