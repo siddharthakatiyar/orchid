@@ -430,3 +430,13 @@ account-runtime completion; the retained unexpected source directories are an
 additional admission blocker. Cleanup is verified, and no invocation allowance
 remains. No retry, repair, push, assigned-branch publication, completed WorkerOutput,
 review, integration, DONE or next phase was performed.
+
+## 2026-09-16 — Separately authorized second trial, 180 seconds
+
+The [second-writer trial report](PHASE2B2_SECOND_WRITER_TRIAL_REPORT.md) records
+one dispatch under the independent `phase2b2-checkpoint-c-trial2-180s` approval.
+The native turn completed within budget, but account-runtime completion was
+rejected and protected directories remained in the final source. No candidate
+was accepted, finalized or tested through the trusted contained runner.
+The second allowance is consumed; the original family's consumed records and
+historical outcome above remain unchanged. No retry or repair followed.
