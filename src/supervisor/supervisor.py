@@ -40,7 +40,7 @@ from contracts import (
 from execution.process import LocalProcessRunner
 from git.worktree import WorktreeManager
 from providers import DeterministicMockProvider, ProviderGateway, ProviderRegistry
-from state import InvalidTransitionError, NotFoundError, StateStore, TaskState
+from state import ClaimUnavailableError, InvalidTransitionError, NotFoundError, StateStore, TaskState
 
 from .context import ContextBuilder
 from .configured_execution import (
@@ -200,7 +200,12 @@ class TruthSliceSupervisor:
                 raise SupervisorAlreadyRunning(
                     f"another supervisor is already driving {self.store.database_path}"
                 ) from exc
-            return self._run_owned(ticket)
+            try:
+                return self._run_owned(ticket)
+            except ClaimUnavailableError:
+                if self.store.get_control_mode()['mode'] != 'STOPPED':
+                    raise
+                return self._outcome(str(ticket['task_id']), reason='STOP_ALL')
         finally:
             os.close(descriptor)
 
@@ -834,6 +839,7 @@ class TruthSliceSupervisor:
             findings=findings,
             blocking_count=blocking_count,
             reviewer_org=normalized["provider_org"],
+            require_active=True,
         )
         review_path, review_hash = self._write_json_immutable(
             self._task_artifacts(task_id) / execution_id / "review.json",
@@ -1218,6 +1224,8 @@ class TruthSliceSupervisor:
             task_id, execution_id
         )
         while True:
+            if not self._checkpoint():
+                raise ClaimUnavailableError('provider dispatch stopped')
             routing_request = service.routing_request(
                 execution_id=execution_id,
                 project_id=str(task["project_id"]),
@@ -1285,6 +1293,8 @@ class TruthSliceSupervisor:
             token = CancellationToken()
             self._register_token(execution_id, token)
             try:
+                if token.cancelled:
+                    raise ClaimUnavailableError('provider dispatch stopped')
                 invoked = service.invoke_prepared(
                     prepared,
                     worker,
@@ -1400,6 +1410,7 @@ class TruthSliceSupervisor:
                 },
                 started_at=payload["started_at"],
                 finished_at=payload["finished_at"],
+                expected_state=('REVIEW' if role == 'review' else 'RUNNING') if payload['status'] == 'succeeded' else None,
             )
         snapshot_artifact = self.store.get_artifact(snapshot.snapshot_id)
         if snapshot_artifact is None:
@@ -1482,6 +1493,7 @@ class TruthSliceSupervisor:
                 started_at=normalized["started_at"],
                 finished_at=normalized["finished_at"],
                 expected_claim_owner=request.worker.execution_id if candidate_completion is not None else None,
+                expected_state=('REVIEW' if request.worker.role == 'review' else 'RUNNING') if normalized['status'] == 'succeeded' else None,
             )
         service.attach_verified_snapshot(execution["id"], snapshot, snapshot_artifact)
         return normalized, artifact
@@ -1585,12 +1597,16 @@ class TruthSliceSupervisor:
             evidence=[self._artifact_evidence(artifact, "execution_result")],
             details=payload,
         )
-        self.store.transition_task(
+        transitioned = self.store.transition_task(
             task_id,
             target,
             evidence=[self._artifact_evidence(artifact, "execution_result")],
             reason=reason,
+            unless_stopped=True,
         )
+        if transitioned['state'] != target.value:
+            self.store.finish_action(action['idempotency_key'], status='failed', details={'outcome': 'STOP_ALL'})
+            return 'STOP_ALL'
         self.store.finish_action(action["idempotency_key"])
         self._after_transition(target)
         return reason
@@ -1612,12 +1628,16 @@ class TruthSliceSupervisor:
             reason_code=reason,
             evidence=[self._artifact_evidence(artifact, "execution_result")],
         )
-        self.store.transition_task(
+        transitioned = self.store.transition_task(
             task_id,
             TaskState.ESCALATED,
             evidence=[self._artifact_evidence(artifact, "execution_result")],
             reason=reason,
+            unless_stopped=True,
         )
+        if transitioned['state'] != TaskState.ESCALATED.value:
+            self.store.finish_action(action['idempotency_key'], status='failed', details={'outcome': 'STOP_ALL'})
+            return 'STOP_ALL'
         self.store.finish_action(action["idempotency_key"])
         self._after_transition(TaskState.ESCALATED)
         return reason
@@ -1715,6 +1735,8 @@ class TruthSliceSupervisor:
             token = CancellationToken()
             self._register_token(request.worker.execution_id, token)
             try:
+                if token.cancelled:
+                    raise ClaimUnavailableError('provider dispatch stopped')
                 raw = self.gateway.invoke(request, token)
             finally:
                 self._unregister_token(request.worker.execution_id)
@@ -1756,6 +1778,7 @@ class TruthSliceSupervisor:
                 },
                 started_at=normalized["started_at"],
                 finished_at=normalized["finished_at"],
+                expected_state=('REVIEW' if request.worker.role == 'review' else 'RUNNING') if normalized['status'] == 'succeeded' else None,
             )
         return normalized, output, artifact
 
@@ -1901,12 +1924,15 @@ class TruthSliceSupervisor:
         if durable["state"] == TaskState.CANCELLED.value:
             return "STOP_ALL"
         if durable["retry_count"] < durable["max_retries"]:
-            self.store.transition_task(
+            transitioned = self.store.transition_task(
                 str(task["task_id"]),
                 TaskState.RETRYABLE,
                 evidence=evidence,
                 reason=reason,
+                unless_stopped=True,
             )
+            if transitioned["state"] != TaskState.RETRYABLE.value:
+                return "STOP_ALL"
             self._after_transition(TaskState.RETRYABLE)
             return reason
         return self._block(task, evidence=evidence, reason=f"retry_exhausted:{reason}")
@@ -1919,6 +1945,8 @@ class TruthSliceSupervisor:
         reason: str,
     ) -> str:
         state = self.store.get_task(str(task["task_id"]))["state"]
+        if state in {TaskState.CANCELLED.value, TaskState.DONE.value}:
+            return "STOP_ALL"
         action = self._plan_action(
             str(task["task_id"]),
             kind="BLOCK_TASK",
@@ -1928,12 +1956,16 @@ class TruthSliceSupervisor:
             reason_code=reason,
             evidence=evidence,
         )
-        self.store.transition_task(
+        transitioned = self.store.transition_task(
             str(task["task_id"]),
             TaskState.BLOCKED,
             evidence=evidence,
             reason=reason,
+            unless_stopped=True,
         )
+        if transitioned["state"] != TaskState.BLOCKED.value:
+            self.store.finish_action(action["idempotency_key"], status="failed", details={"outcome": "STOP_ALL"})
+            return "STOP_ALL"
         self.store.finish_action(action["idempotency_key"])
         self._after_transition(TaskState.BLOCKED)
         return reason
@@ -2032,6 +2064,8 @@ class TruthSliceSupervisor:
     def _register_token(self, execution_id: str, token: CancellationToken) -> None:
         with self._token_lock:
             self._active_tokens[execution_id] = token
+            if self.store.get_control_mode()['mode'] == 'STOPPED':
+                token.cancel()
 
     def _unregister_token(self, execution_id: str) -> None:
         with self._token_lock:

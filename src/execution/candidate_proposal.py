@@ -16,7 +16,7 @@ from providers import ProviderGateway, build_mock_composition
 from providers.codex_cli import CodexCliAdapter
 from providers.outcome import AdapterStatus
 from providers.proposal import ProposalRequest
-from supervisor.configured_execution import ConfiguredExecutionService, PreparedInvocation
+from supervisor.configured_execution import ConfiguredExecutionService, PreparedInvocation, selected_target_from_snapshot
 
 
 @dataclass(frozen=True)
@@ -31,10 +31,13 @@ class PreparedCandidateProposal:
 def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capabilities,
                                context=b'{}', process_environment=None, managed=False,
                                runtime_mode='fresh_private_v1', account_status_authority=None,
-                               runtime_retirement_evidence=None, execution_id=None):
+                               runtime_retirement_evidence=None, execution_id=None,
+                               selected_operation=None, configured_service=None):
     """Use the genuine loader result, resolver, environment builder and persisted snapshot.
 
-    Only an explicit smoke-only config with one implementation target is accepted.
+    Standalone preparation requires the existing implementation-only smoke config.
+    Trusted offline composition may instead pass its already selected local_mock
+    operation and service, preserving reviewer policy and the original snapshot.
     Production routing and the ordinary completed-worker invocation remain untouched.
     """
     from providers.codex_account_runtime import ACCOUNT_MODE, FRESH_MODE
@@ -42,24 +45,41 @@ def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capab
             or (runtime_retirement_evidence is not None and runtime_mode != ACCOUNT_MODE)):
         raise CandidateError('proposal_runtime_mode_invalid')
     active = [(key, role) for key, role in resolved.config.roles.items() if role.enabled]
-    if len(active) != 1 or active[0][0] is not LogicalRole.IMPLEMENTATION_WORKER:
+    if selected_operation is None and (len(active) != 1 or active[0][0] is not LogicalRole.IMPLEMENTATION_WORKER):
         raise CandidateError("proposal_smoke_config_required")
-    role = active[0][1]
+    role = resolved.config.roles[LogicalRole.IMPLEMENTATION_WORKER]
     if (len(role.selection.candidate_order) != 1 or role.selection.fallback_on
             or role.retries.max_invocations_per_candidate != 1
             or role.retries.max_total_invocations != 1 or role.retries.max_candidate_switches != 0
             or role.retries.retryable_failure_kinds):
         raise CandidateError("proposal_single_invocation_required")
-    adapters = AdapterCapabilityView(frozenset({"codex_cli_v1"}))
-    availability = build_ready_availability_view(resolved.config, adapters)
-    composition = build_mock_composition(resolved, adapter_factories={}, mock_plans={})
-    service = ConfiguredExecutionService(resolved=resolved, availability=availability,
-        adapter_capabilities=adapters, composition=composition, store=inputs.store,
-        clock=lambda: datetime.now(UTC), invocation_id_generator=lambda _: source.operation_id,
-        credential_source=ExplicitEnvironmentCredentialSource(), process_environment=process_environment or {})
-    routing = service.routing_request(execution_id=execution_id or f"exec-{source.operation_id}", project_id=source.project_id,
-                                     lifecycle_role="implement", risk=inputs.task["risk"])
-    prepared = service.prepare_invocation(task_id=source.task_id, routing_request=routing)
+    if selected_operation is None:
+        if configured_service is not None:
+            raise CandidateError('proposal_selected_operation_required')
+        adapters = AdapterCapabilityView(frozenset({"codex_cli_v1"}))
+        availability = build_ready_availability_view(resolved.config, adapters)
+        composition = build_mock_composition(resolved, adapter_factories={}, mock_plans={})
+        service = ConfiguredExecutionService(resolved=resolved, availability=availability,
+            adapter_capabilities=adapters, composition=composition, store=inputs.store,
+            clock=lambda: datetime.now(UTC), invocation_id_generator=lambda _: source.operation_id,
+            credential_source=ExplicitEnvironmentCredentialSource(), process_environment=process_environment or {})
+        routing = service.routing_request(execution_id=execution_id or f"exec-{source.operation_id}", project_id=source.project_id,
+                                         lifecycle_role="implement", risk=inputs.task["risk"])
+        prepared = service.prepare_invocation(task_id=source.task_id, routing_request=routing)
+    else:
+        service, prepared = configured_service, selected_operation
+        if (not isinstance(prepared, PreparedInvocation) or service is None
+                or service.store is not inputs.store or service.resolved is not resolved
+                or prepared.routing_request.lifecycle_role.value != 'implement'
+                or prepared.snapshot.execution_id != source.operation_id
+                or prepared.snapshot.invocation_id != source.operation_id
+                or prepared.snapshot.project_id != source.project_id
+                or prepared.snapshot.selection['provider_family'] != 'local_mock'
+                or prepared.selected_target != selected_target_from_snapshot(prepared.snapshot)
+                or inputs.store.get_artifact(prepared.snapshot.snapshot_id)['task_id'] != source.task_id
+                or service.load_verified_snapshot(prepared.snapshot.snapshot_id) != prepared.snapshot):
+            raise CandidateError('proposal_selected_operation_mismatch')
+        composition = service.composition
     if (isinstance(prepared, RouteExhaustedDecision)
             or prepared.selected_target.adapter_alias != "codex_cli_v1"
             or prepared.selected_target.billing_mode.value != "subscription"

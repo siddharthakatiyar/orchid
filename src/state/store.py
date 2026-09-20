@@ -414,6 +414,7 @@ class StateStore:
         evidence: Iterable[Mapping[str, Any]],
         actor: str = "supervisor",
         reason: str | None = None,
+        unless_stopped: bool = False,
     ) -> dict[str, Any]:
         """Apply one validated state transition and append its immutable event."""
 
@@ -427,6 +428,14 @@ class StateStore:
         def operation(conn: sqlite3.Connection) -> dict[str, Any]:
             task = self._task_row(conn, task_id)
             source = self._parse_state(task["state"])
+            if unless_stopped and (
+                source in {TaskState.CANCELLED, TaskState.DONE}
+                or conn.execute("SELECT mode FROM control_state WHERE singleton = 1").fetchone()["mode"] == "STOPPED"
+            ):
+                self._append_event(conn, task_id=task_id, event_type="late_transition_suppressed",
+                    from_state=None, to_state=None, actor=actor, evidence=validated_evidence,
+                    details={"requested_state": target.value, "reason": reason})
+                return self._task_from_row(task)
             if target not in ALLOWED_TRANSITIONS[source]:
                 raise InvalidTransitionError(f"cannot transition {source.value} -> {target.value}")
             if source is TaskState.READY and target is TaskState.RUNNING:
@@ -504,6 +513,7 @@ class StateStore:
         finished_at: str | None = None,
         actor: str = "supervisor",
         expected_claim_owner: str | None = None,
+        expected_state: str | None = None,
     ) -> dict[str, Any]:
         """Append a provider-neutral execution record to a task attempt."""
 
@@ -530,6 +540,9 @@ class StateStore:
             ).fetchone()
             if attempt is None:
                 raise NotFoundError(f"attempt {attempt_id} does not belong to task {task_id}")
+            if expected_state is not None and (task['state'] != expected_state or
+                    conn.execute("SELECT mode FROM control_state WHERE singleton = 1").fetchone()['mode'] == 'STOPPED'):
+                raise ClaimUnavailableError('execution completion no longer owns its active stage')
             if expected_claim_owner is not None:
                 mode = conn.execute("SELECT mode FROM control_state WHERE singleton = 1").fetchone()["mode"]
                 if (mode != 'RUNNING' or task['state'] != 'RUNNING'
@@ -606,6 +619,7 @@ class StateStore:
         blocking_count: int | None = None,
         reviewer_org: str | None = None,
         actor: str = "supervisor",
+        require_active: bool = False,
     ) -> dict[str, Any]:
         """Persist review evidence without binding it to a provider implementation."""
 
@@ -640,6 +654,9 @@ class StateStore:
 
         def operation(conn: sqlite3.Connection) -> dict[str, Any]:
             task = self._task_row(conn, task_id)
+            if require_active and (task['state'] != 'REVIEW' or
+                    conn.execute("SELECT mode FROM control_state WHERE singleton = 1").fetchone()['mode'] == 'STOPPED'):
+                raise ClaimUnavailableError('review completion no longer owns an active review')
             if execution_id is None:
                 raise ValidationError("a review must cite its persisted review execution")
             execution = conn.execute(
