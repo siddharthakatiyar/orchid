@@ -197,3 +197,9 @@ Final HEAD is the single commit containing this report, resolvable with
 `git log -1 --format=%H -- docs/PHASE2C2_SUPERVISOR_CANDIDATE_TRUTH_SLICE_REPORT.md`.
 Its actual hash is returned in the completion message. Finish on
 `integration/mvp-foundation` with a clean tree and no push.
+
+## Subsequent maintenance review
+
+The [Bubblewrap requalification report](PHASE2C2_BUBBLEWRAP_REQUALIFICATION_REPORT.md)
+records the later authenticated package review and security prerequisite stop.
+The failed full-suite outcome and partial C2 status above remain historical facts.
