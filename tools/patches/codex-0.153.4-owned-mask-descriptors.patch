@@ -1,0 +1,243 @@
+diff --git a/codex-rs/linux-sandbox/src/bwrap.rs b/codex-rs/linux-sandbox/src/bwrap.rs
+index 11e8e61..0625d18 100644
+--- a/codex-rs/linux-sandbox/src/bwrap.rs
++++ b/codex-rs/linux-sandbox/src/bwrap.rs
+@@ -1075,6 +1075,6 @@ fn append_read_only_subpath_args(
+ fn append_empty_file_bind_data_args(bwrap_args: &mut BwrapArgs, path: &Path) -> Result<()> {
+-    if bwrap_args.preserved_files.is_empty() {
+-        bwrap_args.preserved_files.push(File::open("/dev/null")?);
+-    }
+-    let null_fd = bwrap_args.preserved_files[0].as_raw_fd().to_string();
++    // Each --ro-bind-data operation consumes its descriptor in bubblewrap.
++    let null_file = File::open("/dev/null")?;
++    let null_fd = null_file.as_raw_fd().to_string();
++    bwrap_args.preserved_files.push(null_file);
+     bwrap_args.args.push("--ro-bind-data".to_string());
+@@ -2766 +2766,5 @@ mod tests {
+ }
++
++#[cfg(test)]
++#[path = "bwrap_descriptor_tests.rs"]
++mod descriptor_tests;
+--- /dev/null
++++ b/codex-rs/linux-sandbox/src/bwrap_descriptor_tests.rs
+@@ -0,0 +1,219 @@
++use super::*;
++use codex_protocol::protocol::FileSystemSandboxEntry;
++use pretty_assertions::assert_eq;
++use std::io::Read;
++use tempfile::TempDir;
++use test_case::test_case;
++
++fn empty_args() -> BwrapArgs {
++    BwrapArgs {
++        args: Vec::new(),
++        preserved_files: Vec::new(),
++        synthetic_mount_targets: Vec::new(),
++        protected_create_targets: Vec::new(),
++    }
++}
++
++fn descriptor_list(args: &BwrapArgs) -> Vec<i32> {
++    args.args
++        .windows(3)
++        .filter(|w| w[0] == "--ro-bind-data")
++        .map(|w| w[1].parse().expect("descriptor integer"))
++        .collect()
++}
++
++#[test_case(0; "zero")]
++#[test_case(1; "one")]
++#[test_case(2; "two")]
++#[test_case(3; "three")]
++#[test_case(64; "bounded_larger_set")]
++fn descriptor_ownership_denied_files(count: usize) {
++    let temp = TempDir::new().unwrap();
++    let paths: Vec<_> = (0..count)
++        .map(|i| temp.path().join(format!("denied-{i:03}")))
++        .collect();
++    let mut entries = vec![FileSystemSandboxEntry {
++        path: FileSystemPath::Special {
++            value: FileSystemSpecialPath::Root,
++        },
++        access: FileSystemAccessMode::Read,
++        missing_path_behavior: None,
++    }];
++    for path in &paths {
++        fs::write(path, "generated secret").unwrap();
++        entries.push(FileSystemSandboxEntry {
++            path: AbsolutePathBuf::try_from(path.clone()).unwrap().into(),
++            access: FileSystemAccessMode::Deny,
++            missing_path_behavior: None,
++        });
++    }
++    let policy = FileSystemSandboxPolicy::restricted(entries);
++    let args = create_filesystem_args(&policy, temp.path(), None).unwrap();
++    let fds = descriptor_list(&args);
++    assert_eq!(fds.len(), count);
++    assert_eq!(fds.iter().collect::<HashSet<_>>().len(), count);
++    assert_eq!(
++        fds,
++        args.preserved_files
++            .iter()
++            .map(AsRawFd::as_raw_fd)
++            .collect::<Vec<_>>()
++    );
++    let actual: Vec<_> = args
++        .args
++        .windows(5)
++        .filter(|w| w[2] == "--ro-bind-data")
++        .map(|w| (w[0].clone(), w[1].clone(), w[4].clone()))
++        .collect();
++    assert_eq!(
++        actual,
++        paths
++            .iter()
++            .map(|p| ("--perms".into(), "000".into(), path_to_string(p)))
++            .collect::<Vec<_>>()
++    );
++    for file in &args.preserved_files {
++        let mut byte = [0];
++        assert_eq!((&*file).read(&mut byte).unwrap(), 0);
++        // SAFETY: F_GETFD only inspects this still-owned descriptor.
++        assert_ne!(
++            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
++            0
++        );
++    }
++}
++
++#[test]
++fn descriptor_ownership_mixed_masks_and_preexisting_file() {
++    let temp = TempDir::new().unwrap();
++    let denied = temp.path().join("denied");
++    let missing = temp.path().join("missing");
++    let existing = temp.path().join("existing-empty");
++    fs::write(&denied, "generated secret").unwrap();
++    fs::write(&existing, "").unwrap();
++    let mut args = empty_args();
++    args.preserved_files.push(File::open(&denied).unwrap());
++    let unrelated_fd = args.preserved_files[0].as_raw_fd();
++    append_existing_unreadable_path_args(&mut args, &denied, &[]).unwrap();
++    append_missing_empty_file_bind_data_args(&mut args, &missing).unwrap();
++    append_existing_empty_file_bind_data_args(
++        &mut args,
++        &existing,
++        &fs::metadata(&existing).unwrap(),
++    )
++    .unwrap();
++    let fds = descriptor_list(&args);
++    assert_eq!(fds.len(), 3);
++    assert_eq!(fds.iter().collect::<HashSet<_>>().len(), 3);
++    assert!(!fds.contains(&unrelated_fd));
++    assert_eq!(
++        fds,
++        args.preserved_files[1..]
++            .iter()
++            .map(AsRawFd::as_raw_fd)
++            .collect::<Vec<_>>()
++    );
++    assert_eq!(
++        args.args,
++        vec![
++            "--perms".into(),
++            "000".into(),
++            "--ro-bind-data".into(),
++            fds[0].to_string(),
++            path_to_string(&denied),
++            "--ro-bind-data".into(),
++            fds[1].to_string(),
++            path_to_string(&missing),
++            "--ro-bind-data".into(),
++            fds[2].to_string(),
++            path_to_string(&existing)
++        ]
++    );
++    assert_eq!(args.synthetic_mount_targets.len(), 2);
++    for file in &args.preserved_files[1..] {
++        assert_eq!((&*file).read(&mut [0]).unwrap(), 0);
++    }
++}
++
++#[test]
++fn descriptor_ownership_drop_and_allocation_failure() {
++    const CHILD: &str = "ORCHID_DESCRIPTOR_TEST_CHILD";
++    if std::env::var_os(CHILD).is_none() {
++        let output = Command::new(std::env::current_exe().unwrap())
++            .args([
++                "--exact",
++                "bwrap::descriptor_tests::descriptor_ownership_drop_and_allocation_failure",
++                "--test-threads=1",
++                "--nocapture",
++            ])
++            .env(CHILD, "1")
++            .output()
++            .unwrap();
++        assert!(
++            output.status.success(),
++            "{}\n{}",
++            String::from_utf8_lossy(&output.stdout),
++            String::from_utf8_lossy(&output.stderr)
++        );
++        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
++        return;
++    }
++    // This dedicated single-test child owns the limit and avoids FD reuse races.
++    let mut args = empty_args();
++    for i in 0..3 {
++        append_empty_file_bind_data_args(&mut args, &PathBuf::from(format!("/generated-{i}")))
++            .unwrap();
++    }
++    let fds = descriptor_list(&args);
++    drop(args);
++    for fd in fds {
++        // SAFETY: F_GETFD accepts even a closed descriptor and changes no state.
++        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
++        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
++    }
++    let temp = TempDir::new().unwrap();
++    let mut entries = vec![FileSystemSandboxEntry {
++        path: FileSystemPath::Special {
++            value: FileSystemSpecialPath::Root,
++        },
++        access: FileSystemAccessMode::Read,
++        missing_path_behavior: None,
++    }];
++    for i in 0..2 {
++        let path = temp.path().join(format!("denied-{i}"));
++        fs::write(&path, "generated").unwrap();
++        entries.push(FileSystemSandboxEntry {
++            path: AbsolutePathBuf::try_from(path).unwrap().into(),
++            access: FileSystemAccessMode::Deny,
++            missing_path_behavior: None,
++        });
++    }
++    let policy = FileSystemSandboxPolicy::restricted(entries);
++    let limit = libc::rlimit {
++        rlim_cur: 64,
++        rlim_max: 64,
++    };
++    // SAFETY: restricts only this disposable test child, never the test controller.
++    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
++    let mut held = Vec::new();
++    loop {
++        match File::open("/dev/null") {
++            Ok(file) => held.push(file),
++            Err(error) => {
++                assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
++                break;
++            }
++        }
++    }
++    let mut partial = empty_args();
++    assert!(append_empty_file_bind_data_args(&mut partial, Path::new("/generated")).is_err());
++    assert!(partial.args.is_empty());
++    assert!(partial.preserved_files.is_empty());
++    drop(held.pop()); // One allocation can succeed; the second mask must fail.
++    let result = create_filesystem_args(&policy, temp.path(), None);
++    assert!(
++        result.is_err(),
++        "never return an executable partial filesystem policy"
++    );
++    drop(held);
++}
