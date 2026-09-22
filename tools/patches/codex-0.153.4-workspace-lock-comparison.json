@@ -1,0 +1,1064 @@
+{
+  "accepted": true,
+  "candidate_graph_sha256": "25eb6ecc30d50c91bd7b09070f7ac1bdaf3f1614f9c26130588ba244b6faffed",
+  "cargo_command": [
+    "cargo",
+    "update",
+    "--workspace",
+    "--offline"
+  ],
+  "corrected_lock_sha256": "a2cb91dfb2e8112bc81d05158fa00b9698e2df8cc1ae0547b5dc5606a44904d3",
+  "dependency_edge_count": 6626,
+  "descriptor_patch_sha256": "3cf353d076b5a8e55f44128947e4ec2b635dbc37404b2add57dc6c28859b3e35",
+  "differences": [],
+  "external_package_count": 1232,
+  "local_mapping": [
+    {
+      "manifest": "app-server/tests/common/Cargo.toml",
+      "manifest_sha256": "1e9ea660efae38a8d557c0e786ebde31b4aaa544101eea14d26465a4aa2c225f",
+      "name": "app_test_support",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ext/agent/Cargo.toml",
+      "manifest_sha256": "684fe7c7a41900dd8c394b6cee6d1fcfd206a44c661811f356c846dcc07d51db",
+      "name": "codex-agent-extension",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "agent-graph-store/Cargo.toml",
+      "manifest_sha256": "6d13bbf262fa180b318e43ff1295a7db31f4939bc5f174c1fc1f63c46b2ea568",
+      "name": "codex-agent-graph-store",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "agent-identity/Cargo.toml",
+      "manifest_sha256": "6abd72371d8289b9a216491aee14eef2dde7627e42bf3dc4c4aa05979c0901b8",
+      "name": "codex-agent-identity",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "agent-roles/Cargo.toml",
+      "manifest_sha256": "3af8b9b54fb46748eccf7ffa346d3ab6151e3d340840d52b0cdbf5bc4b748882",
+      "name": "codex-agent-roles",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "analytics/Cargo.toml",
+      "manifest_sha256": "a019cd9deaefe8036bc8c7489db6f6e4c3ccd00841731719e0edbe870fb49955",
+      "name": "codex-analytics",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ansi-escape/Cargo.toml",
+      "manifest_sha256": "39fa775403ba399e193eb9e986dbc98bc519db77f20052fdf5668f7ae075a860",
+      "name": "codex-ansi-escape",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "codex-api/Cargo.toml",
+      "manifest_sha256": "9aa729c8814dbef1b447e8df9604eb135c99b3e43be1300201a2d39084ea3612",
+      "name": "codex-api",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "app-server/Cargo.toml",
+      "manifest_sha256": "687db2b91d42c568dddb09adc5958eff6998008c733af5186e8a6a340ccfa301",
+      "name": "codex-app-server",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "app-server-client/Cargo.toml",
+      "manifest_sha256": "74fd9123b3697f600e1913c2665c4f235ca1c9999756b109361de41636e288c7",
+      "name": "codex-app-server-client",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "app-server-daemon/Cargo.toml",
+      "manifest_sha256": "6f0b22549eddaf7f15525eb8ed4b89b6ee125698a92b43e32bf837057e5544e7",
+      "name": "codex-app-server-daemon",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "app-server-protocol/Cargo.toml",
+      "manifest_sha256": "eed16bab0bada46556378b378820cc51c73f09db677802e9de14c652ef13b92d",
+      "name": "codex-app-server-protocol",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "app-server-protocol-noop-macros/Cargo.toml",
+      "manifest_sha256": "86cca540f740f40a7dd58b1d2d62f518517b54c14915c0f3f2171df9223c0226",
+      "name": "codex-app-server-protocol-noop-macros",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "app-server-test-client/Cargo.toml",
+      "manifest_sha256": "1929e157ff492633b4dd806ef5627e1c53ccf9241e72dd73944ff5f489483080",
+      "name": "codex-app-server-test-client",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "app-server-transport/Cargo.toml",
+      "manifest_sha256": "ce5a9c000ff0fe2f419a99c689f2715492a4d34b49e06ada52da633e8bf33ca5",
+      "name": "codex-app-server-transport",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "apply-patch/Cargo.toml",
+      "manifest_sha256": "388b18e13d8e3f8aa419e30385e33fe58748b2bd972df32eb66aa1484ab3d54a",
+      "name": "codex-apply-patch",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "arg0/Cargo.toml",
+      "manifest_sha256": "138080b63dabc13506ea0ce3b61225c699f9fded423b0903964ec69df90e432d",
+      "name": "codex-arg0",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "async-utils/Cargo.toml",
+      "manifest_sha256": "719b0705bd3b6530c146da4b91d1decb08f12167d328053eea7884283de4e5f2",
+      "name": "codex-async-utils",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "aws-auth/Cargo.toml",
+      "manifest_sha256": "ce128527d725beb04658974b8f1588baba2735779f24dcb0de8e0e8fa0d35ae8",
+      "name": "codex-aws-auth",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "backend-client/Cargo.toml",
+      "manifest_sha256": "7abd63982e59f75c5290acdccb94d2e55b6fa545c633ab9e477f4d968d7fb750",
+      "name": "codex-backend-client",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "codex-backend-openapi-models/Cargo.toml",
+      "manifest_sha256": "f1357552f32833762da0fe2730c65a542da56314ed07371a98fa420fceb45da4",
+      "name": "codex-backend-openapi-models",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "build-info/Cargo.toml",
+      "manifest_sha256": "7fbe94be99313b2a432050b7e67ff1934032a5efd7f75c666b5b2e9284b5a137",
+      "name": "codex-build-info",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "bwrap/Cargo.toml",
+      "manifest_sha256": "5b524ac2c30f4029cae77721c026d3487a6628473b042d26f354ab6075ec4a7c",
+      "name": "codex-bwrap",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "chatgpt/Cargo.toml",
+      "manifest_sha256": "ed8da55f97753db776cbcc798e5deb68bc8da3089fa376004be29f0d8a579435",
+      "name": "codex-chatgpt",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "cli/Cargo.toml",
+      "manifest_sha256": "e2c944b3d04278ef9c25e1a9e1e81e374a4e22c286d739dfc2e65320e53717a3",
+      "name": "codex-cli",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "codex-client/Cargo.toml",
+      "manifest_sha256": "8551b9182bd6c2c448710a887d4e82fdca2117663775ea08c4ff3baab184a333",
+      "name": "codex-client",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "cloud-config/Cargo.toml",
+      "manifest_sha256": "a408eb39a0a960e3b94186718723629ed2be3bb21d3e88b649f2b1b38f75f934",
+      "name": "codex-cloud-config",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "cloud-tasks/Cargo.toml",
+      "manifest_sha256": "5f06b8116e9f3f2486953e3776d256946c4faaab9f3c26c2e4001b9d14a95faf",
+      "name": "codex-cloud-tasks",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "cloud-tasks-client/Cargo.toml",
+      "manifest_sha256": "713fe5694a802106a72bdb245ed973ce80dd1bd977abfde5f308a14bf3180028",
+      "name": "codex-cloud-tasks-client",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "cloud-tasks-mock-client/Cargo.toml",
+      "manifest_sha256": "c00ebb5e69c81d6d15793069773c1a84a521cc4d71a2a27b06854c71557f24d4",
+      "name": "codex-cloud-tasks-mock-client",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "code-mode/Cargo.toml",
+      "manifest_sha256": "2646402e31d512209a03e1568ae81b5b5d85405f7f762d8aa169b3f0ac14959b",
+      "name": "codex-code-mode",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "code-mode-host/Cargo.toml",
+      "manifest_sha256": "7c3bee58748bad92129466fa7c4d8ce25b03beabbb636ee20b4b453f6d2e6f9a",
+      "name": "codex-code-mode-host",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "code-mode-protocol/Cargo.toml",
+      "manifest_sha256": "2ac9af96867f5babb423d9865e1e1277329e6e1fb10a069d0cb9e380beef2b70",
+      "name": "codex-code-mode-protocol",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "code-mode-runtime/Cargo.toml",
+      "manifest_sha256": "593ded78596279c8e6ce85f2d9708d549c44b3fe693cbbab9341aeb57e3ea923",
+      "name": "codex-code-mode-runtime",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "collaboration-mode-templates/Cargo.toml",
+      "manifest_sha256": "52aa162c5ba6085b0eead685bd21a15043150789fcd08000465c95db0044fef4",
+      "name": "codex-collaboration-mode-templates",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "config/Cargo.toml",
+      "manifest_sha256": "51fc171c46ddb1f5fec07edf13949b65fa427974efcb2ab54dcdc64bbb1e7814",
+      "name": "codex-config",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "config-schema/Cargo.toml",
+      "manifest_sha256": "070bac9380f4f7140aee21972c9f52e7eb5816be2c306ee00201177cebce5ec9",
+      "name": "codex-config-schema",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "connectors/Cargo.toml",
+      "manifest_sha256": "20515657b4ab715652a6be25d3b2ff408f36d8b53e0d1dddc1ea014910f95ea0",
+      "name": "codex-connectors",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ext/connectors/Cargo.toml",
+      "manifest_sha256": "d0dd96da7c42189b2e5a3c6976a54b565b02441bd2f4979652e3192b30b279a8",
+      "name": "codex-connectors-extension",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "context-fragments/Cargo.toml",
+      "manifest_sha256": "db10276a50d5844fe1f4855d3a4baad50915ddb890c59fcb21e2529ee48da254",
+      "name": "codex-context-fragments",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "core/Cargo.toml",
+      "manifest_sha256": "235be4c950d332bfbc56e924deb3690ef5969d1e635d67b1ff7dd8548bf850fc",
+      "name": "codex-core",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "core-api/Cargo.toml",
+      "manifest_sha256": "64d89566ae6c63d3dbd6c655fe9f5277dd93765330611be3f05ebf09e15dd015",
+      "name": "codex-core-api",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "core-plugins/Cargo.toml",
+      "manifest_sha256": "d691c34a799cd2751e7b03a2eb9aef3c6f2abb085e8cd91ef5bb61e07146ca11",
+      "name": "codex-core-plugins",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "diagnostics/Cargo.toml",
+      "manifest_sha256": "11974d3cc33cfe81cc15a3def4cdaace9eae05d4ac3b22af0af2e35e12ef6d66",
+      "name": "codex-diagnostics",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "exec/Cargo.toml",
+      "manifest_sha256": "70e5dd95cb8fa43ba25204b9a0ecf92f84033e9521349d2fba06431940379e0b",
+      "name": "codex-exec",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "exec-server/Cargo.toml",
+      "manifest_sha256": "b8641cebd95d435df3ea56bc85b3efbf237260e7f29a1c0beacf9f295c83d366",
+      "name": "codex-exec-server",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "exec-server-protocol/Cargo.toml",
+      "manifest_sha256": "0ac3a4812639166ce28348c30f68efa1e220b0ca6a4211f74a26d7e905dd8819",
+      "name": "codex-exec-server-protocol",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "exec-server/tests/support/Cargo.toml",
+      "manifest_sha256": "9bec1539cc8fc173c4691863ca16386b3b0f683402160219bea89d2ef0db9048",
+      "name": "codex-exec-server-test-support",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "execpolicy/Cargo.toml",
+      "manifest_sha256": "a30850d1134be2b9a37a15d383d1cf7a3df72c81c3a4b970bcfac8bf15528e94",
+      "name": "codex-execpolicy",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "codex-experimental-api-macros/Cargo.toml",
+      "manifest_sha256": "b8fcf3a548dfb052195e49969073aa22d8a2e0948d46732598cbeaaf9826f10b",
+      "name": "codex-experimental-api-macros",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ext/extension-api/Cargo.toml",
+      "manifest_sha256": "39f81dc7f64efedecb10f005525ec323943b249c00e87778825a4fdf260c9a51",
+      "name": "codex-extension-api",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ext/items/Cargo.toml",
+      "manifest_sha256": "bbb3630e5a2dd711a1ff6d118e095a062606afaa5ca970316d668114d45d7df5",
+      "name": "codex-extension-items",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "external-agent-migration/Cargo.toml",
+      "manifest_sha256": "1c69a91e9df522d46902c89444afd4a478f2b38d6d62cf3056142bef3220621c",
+      "name": "codex-external-agent-migration",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "features/Cargo.toml",
+      "manifest_sha256": "0e4149f8c444e2ae175677bbb02784de1f1e999620cc963d8e34a3de47fb6b07",
+      "name": "codex-features",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "feedback/Cargo.toml",
+      "manifest_sha256": "291bc9160cf4f7f7c79f944bafe44afe527e84d16d8264a7ed04e30cc3dbb014",
+      "name": "codex-feedback",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "file-search/Cargo.toml",
+      "manifest_sha256": "ac012c6347e727e2a7a9cb927eec9fe4ece2c17a38474f7efa0563d3adbc98d4",
+      "name": "codex-file-search",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "file-system/Cargo.toml",
+      "manifest_sha256": "158866b3e775b98e57d73003f46143c07fde852d70d8d2014aae41e5c94de8ab",
+      "name": "codex-file-system",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "file-watcher/Cargo.toml",
+      "manifest_sha256": "901925f6f2141e4f9e70e4ad1850bab4f26826a232b3dbca7a15666716b8a535",
+      "name": "codex-file-watcher",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ext/git-attribution/Cargo.toml",
+      "manifest_sha256": "15e8f2143ff99c657b40045c9b0609dd93f89b55cc37a95039b9aed89f5e6687",
+      "name": "codex-git-attribution",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "git-utils/Cargo.toml",
+      "manifest_sha256": "1b812bba7cc7dfa5339ab3ddb5e499e35fcafe42a6489e1e7a43208b291a816d",
+      "name": "codex-git-utils",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ext/goal/Cargo.toml",
+      "manifest_sha256": "c4045cfc2e059809a1edce82f0664dbdd38bd5d03440af3c4d3628a9ab8eae01",
+      "name": "codex-goal-extension",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "guardian-context/Cargo.toml",
+      "manifest_sha256": "ad7ea4b999213c90370faa398488ab2bbd79668e3f2943813c7bf49e18196026",
+      "name": "codex-guardian-context",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ext/guardian-v2/Cargo.toml",
+      "manifest_sha256": "80a4202e180a7107cec7f61d7442cc8898b3d8a4f49df28f3a538cd48f5603e7",
+      "name": "codex-guardian-v2",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "history/Cargo.toml",
+      "manifest_sha256": "63a825cb082a89af4ec9905093e4c7641514baa52f0d13d9ec6f81b99762fdd6",
+      "name": "codex-history",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ext/history-notes/Cargo.toml",
+      "manifest_sha256": "8d52a4e68abcda2093b985fa9cea3492bf574fa86a580bb077e5d4a01d36af45",
+      "name": "codex-history-notes-extension",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "codex-home/Cargo.toml",
+      "manifest_sha256": "b2f25e572ade8acec3345403624c26d77b032a6a954a57726561d5f08ba08cec",
+      "name": "codex-home",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "hooks/Cargo.toml",
+      "manifest_sha256": "03d55888127bb1b7ab683696e11080046f0b9bade863bd4a81e1d746123f7e08",
+      "name": "codex-hooks",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "http-client/Cargo.toml",
+      "manifest_sha256": "f3916be92b33343ee886930865b40be390da62981b5dc45977cda854a5a96d75",
+      "name": "codex-http-client",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ext/image-generation/Cargo.toml",
+      "manifest_sha256": "4fb2f0a257c85f38a8b0ccd9f15493e2af00ef66274bd960485356465c654177",
+      "name": "codex-image-generation-extension",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "install-context/Cargo.toml",
+      "manifest_sha256": "f3889e33551bedcf564069d27568c5f1ea01e9e696cf122e4b8f99a7292fbff8",
+      "name": "codex-install-context",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "keyring-store/Cargo.toml",
+      "manifest_sha256": "f2cbc150f0ccb0dd3108ecf7603d1854d16a4c252535ec0b84414a67651c313e",
+      "name": "codex-keyring-store",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "linux-sandbox/Cargo.toml",
+      "manifest_sha256": "b27a7c7236ba41c98bed35ca3e4bf86a883f71b49dc7a93dc321acb205066846",
+      "name": "codex-linux-sandbox",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "lmstudio/Cargo.toml",
+      "manifest_sha256": "f90889e3a31ae28b860e6a86da3d1fb9941f5b2232f82d42e178a777432cac48",
+      "name": "codex-lmstudio",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "login/Cargo.toml",
+      "manifest_sha256": "0c762d109c77508556e0d61badaba96a9e9a43ddd5dc1273113d2a8684e76593",
+      "name": "codex-login",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "codex-mcp/Cargo.toml",
+      "manifest_sha256": "eeec98bce70e10462c99b324958f4c8b48212a575c76d74115b10035ae5f298a",
+      "name": "codex-mcp",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ext/mcp/Cargo.toml",
+      "manifest_sha256": "56ef2bb3c4561f3dcf5b0b38364e258a26daa84bd247e3325b8c973dd58b700c",
+      "name": "codex-mcp-extension",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "mcp-server/Cargo.toml",
+      "manifest_sha256": "b7f4144878be77bf1c34bbfe9612daa907447acf860a294d57a9f050488979b6",
+      "name": "codex-mcp-server",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ext/memories/Cargo.toml",
+      "manifest_sha256": "0438581c45b559741c9d35860c5f1b8ae7750cfa30460846c29aba5312221112",
+      "name": "codex-memories-extension",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "memories/read/Cargo.toml",
+      "manifest_sha256": "e51d8384f3a844f0687b9ea4864e19286b3fec7edfee69bd365cd02fd42886b5",
+      "name": "codex-memories-read",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "memories/write/Cargo.toml",
+      "manifest_sha256": "2ce09ca433559076a62b478f42c5a820a531c79811834bc2084b48e12f1276c1",
+      "name": "codex-memories-write",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "message-history/Cargo.toml",
+      "manifest_sha256": "adb2d2b3f7c7a6068b87deb69cb2dcd4afcbe45ad86e9b0a41bc4b5dce724722",
+      "name": "codex-message-history",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "model-provider/Cargo.toml",
+      "manifest_sha256": "a6f5831bd0e02987592afa4d6bfb6fcafb286cd32b37558b4581f1cd7cedf642",
+      "name": "codex-model-provider",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "model-provider-info/Cargo.toml",
+      "manifest_sha256": "0491e26d931688444482529ebbccaaca6e8ce118faea389384b763a1686c91ec",
+      "name": "codex-model-provider-info",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "models-manager/Cargo.toml",
+      "manifest_sha256": "76ba6621d1ae87904dd7a7d79b31ff80d519c632b5df377f2f3f587f3fea44b5",
+      "name": "codex-models-manager",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "network-proxy/Cargo.toml",
+      "manifest_sha256": "7b92255cf910a16b341a6c1682900bf3669288a7a1961a06bb7dc9d90aa11332",
+      "name": "codex-network-proxy",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ollama/Cargo.toml",
+      "manifest_sha256": "4acd659c88671e6be1ce2be7b2920977c221461245b198c81c195197789ce2eb",
+      "name": "codex-ollama",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "otel/Cargo.toml",
+      "manifest_sha256": "013fdd3948fdeec49c7cc94b61088a470ca9db9a472e927d5bfd5adaccc44cb3",
+      "name": "codex-otel",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "otel-trace-websocket/Cargo.toml",
+      "manifest_sha256": "61b323decc2b50de473480971f498a580e3c89574530743bef685f33febde7bf",
+      "name": "codex-otel-trace-websocket",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "plugin/Cargo.toml",
+      "manifest_sha256": "40dbb825220d510cf44035c53a92f138e3e987b2710630d64684093b8993a88c",
+      "name": "codex-plugin",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "process-hardening/Cargo.toml",
+      "manifest_sha256": "93c8131ae5485a66d16cff10dd254bf56bd49fd33235399cd5f59ccf0d75396d",
+      "name": "codex-process-hardening",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "prompts/Cargo.toml",
+      "manifest_sha256": "26596093e97c979bc466f7a85a22ccacc5980d3cb9a53ffee30b361346f5c857",
+      "name": "codex-prompts",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "protocol/Cargo.toml",
+      "manifest_sha256": "c6b7a7e413d69daedd7c50f79c80ae9fd366b70b49f1cb365bbe2baf7691aa2b",
+      "name": "codex-protocol",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ext/queue/Cargo.toml",
+      "manifest_sha256": "d7553e62f33e7cf4feb38f5f21b5e0c628773584340479dfa8155fca8886639e",
+      "name": "codex-queue-extension",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "realtime-webrtc/Cargo.toml",
+      "manifest_sha256": "5efc5a4aa92de011ed2d037a249f0f05c9be693cf225d6fa955085540df4dc0a",
+      "name": "codex-realtime-webrtc",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "response-debug-context/Cargo.toml",
+      "manifest_sha256": "a6075edb089d3c6ab4588c5cf17604e15827821d67320508344e0af5a9c49070",
+      "name": "codex-response-debug-context",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "responses-api-proxy/Cargo.toml",
+      "manifest_sha256": "b1d9acb9187527fd7dad5110f0a0e3755a728e8f79f67969304cd8777cfab305",
+      "name": "codex-responses-api-proxy",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "rmcp-client/Cargo.toml",
+      "manifest_sha256": "b78fa6b9bb30c4675929bd4a6056f7935c48637296a346b0a9e595296c76339a",
+      "name": "codex-rmcp-client",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "rollout/Cargo.toml",
+      "manifest_sha256": "f01de658fcc48810495562069af132c828625bd8e6fa2b2c897c410c7b36b657",
+      "name": "codex-rollout",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "rollout-trace/Cargo.toml",
+      "manifest_sha256": "1945dfdbca622a193f680d98cc0a733eec58510e9d3bc3a6efe0e3db153f4c62",
+      "name": "codex-rollout-trace",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "sandboxing/Cargo.toml",
+      "manifest_sha256": "a1bb37c3a0617dac7a57a3668e075814f9835c5e15043676b813e3b626f5ac65",
+      "name": "codex-sandboxing",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "secrets/Cargo.toml",
+      "manifest_sha256": "99d0a0c6bb4972d0ee5336949870ce0b2bc4b05c22bfe34f47edfb3655602150",
+      "name": "codex-secrets",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "shell-command/Cargo.toml",
+      "manifest_sha256": "6967abe322f82037b6c57f3e6bbe6425030c4ed0a388915527a59dea7317b856",
+      "name": "codex-shell-command",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "shell-escalation/Cargo.toml",
+      "manifest_sha256": "154cd9240a02ee6c9075d5ab9543ff98a54768babb91d00e190c590ad3237dc2",
+      "name": "codex-shell-escalation",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "skills/Cargo.toml",
+      "manifest_sha256": "099f2da853fa6853df18b7923ccd55b6bd1374af7741fd6156ec84b7765ae086",
+      "name": "codex-skills",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ext/skills/Cargo.toml",
+      "manifest_sha256": "035ce1c540f1e596b975deb0c0804d42fd2d7121ff7e5e4ca218704eadbeb714",
+      "name": "codex-skills-extension",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "state/Cargo.toml",
+      "manifest_sha256": "2989a4c982fb4e1ebc121c9f71fb4b437d2664c8f804c6d47b6864ead678e8d3",
+      "name": "codex-state",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "stdio-to-uds/Cargo.toml",
+      "manifest_sha256": "86bc7744cb3455915a0dca21bdf9b95b1f446c03eee70dccda8ade7497ee1510",
+      "name": "codex-stdio-to-uds",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "terminal-detection/Cargo.toml",
+      "manifest_sha256": "d6afc64a36ea33610d0fb4506f9b9fe809105ccde228bfa41c8ed24497dc4546",
+      "name": "codex-terminal-detection",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "test-binary-support/Cargo.toml",
+      "manifest_sha256": "72707d0f0238886c11269f3a9bf28fab63107120c13477e4e34b798add3dc9c5",
+      "name": "codex-test-binary-support",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "thread-manager-sample/Cargo.toml",
+      "manifest_sha256": "502a50a536c149f205579a25ba8175d0ba35a657810ff7a9a85dfb3af21dfd9a",
+      "name": "codex-thread-manager-sample",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "thread-store/Cargo.toml",
+      "manifest_sha256": "5d161a8eae465cc25be0800519e2cc418b8864313e29d132f71489b40c26ed4d",
+      "name": "codex-thread-store",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "tools/Cargo.toml",
+      "manifest_sha256": "3b15cd90e6cfb2184e09da47eee87c5a1cf893522dd7d99fb3e917974763a52f",
+      "name": "codex-tools",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "tui/Cargo.toml",
+      "manifest_sha256": "1fbdd66bd2077262cb6bcd5f0dba3dcedd3a972376ca731108e76c273d733edc",
+      "name": "codex-tui",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "uds/Cargo.toml",
+      "manifest_sha256": "7f4087f6078469c318ec5992560f072f45f246ed7ae0d7b48b71ffed7eb5f0b0",
+      "name": "codex-uds",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/absolute-path/Cargo.toml",
+      "manifest_sha256": "ad98dc1a75333700db00f6bde0685ce7a3e0f5558b0520e7a09e9bbcc6576736",
+      "name": "codex-utils-absolute-path",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/approval-presets/Cargo.toml",
+      "manifest_sha256": "a8a1723c8fc4fef9815fa02f426b1bee8b1e16f43e9382b5fb878c9a603cdaff",
+      "name": "codex-utils-approval-presets",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/audio/Cargo.toml",
+      "manifest_sha256": "a8bd5661a23ac093df6f9a307dc9e440201e7bf7995044dbfc632869f62914c0",
+      "name": "codex-utils-audio",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/cache/Cargo.toml",
+      "manifest_sha256": "79bf902f30726d663ca11ab7dad4bcd617de94b36baaeb33016d188ec06ebe89",
+      "name": "codex-utils-cache",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/cargo-bin/Cargo.toml",
+      "manifest_sha256": "eecb409357a98472df8a81d9fd1a25902b967433f4df3403cf213f07e68f8786",
+      "name": "codex-utils-cargo-bin",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/cli/Cargo.toml",
+      "manifest_sha256": "144258eae359f1b20753dcedff9d8c60a5947e261cec4ad97514b1daf1b35ca8",
+      "name": "codex-utils-cli",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/elapsed/Cargo.toml",
+      "manifest_sha256": "998e972175e47355bcc0f14b326e5c71955bd670a12ab3200890d9168855ff40",
+      "name": "codex-utils-elapsed",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/fuzzy-match/Cargo.toml",
+      "manifest_sha256": "d233d52afa20bbf405df269a31a76aeb7fe45de5e6e6bcc872dd331668996fbb",
+      "name": "codex-utils-fuzzy-match",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/git-discovery/Cargo.toml",
+      "manifest_sha256": "79bb0d98647a830492dda425dca98b6a5f89a62841db9824a339502dbcd2cb51",
+      "name": "codex-utils-git-discovery",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/home-dir/Cargo.toml",
+      "manifest_sha256": "9b81719e70c693dc156d90fb43a8d71b328e650ef566816b7bcc8014c4bd8e50",
+      "name": "codex-utils-home-dir",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/image/Cargo.toml",
+      "manifest_sha256": "1a84e5e2fb4251a62044be94b8e36db7a2143abe87d24a96b0f442e1b562142f",
+      "name": "codex-utils-image",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/json-to-toml/Cargo.toml",
+      "manifest_sha256": "aa9e8d0262bbc8e021f32488083d6d003a83c2bca10186da2d2b17f764bb77f9",
+      "name": "codex-utils-json-to-toml",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/oss/Cargo.toml",
+      "manifest_sha256": "204e3ba8509541c37b2088dd6c8e596286f502a8990d2655e861c6babcac9b19",
+      "name": "codex-utils-oss",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/output-truncation/Cargo.toml",
+      "manifest_sha256": "f6687530aec9b4c6db64237ab845ffc9ea4a5156c9b5dd1557ae6b1c35e5cd31",
+      "name": "codex-utils-output-truncation",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/path-utils/Cargo.toml",
+      "manifest_sha256": "884536586b88583e7f330b2d32c6815cfd8ee1e3493fd676ce1b62c97a409ba4",
+      "name": "codex-utils-path",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/path-uri/Cargo.toml",
+      "manifest_sha256": "d45031c71d6dbcf8c7770ce1feebabbc2f3224841c5eb770d9e2dc70d19d9d20",
+      "name": "codex-utils-path-uri",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/plugins/Cargo.toml",
+      "manifest_sha256": "2aa0eb685dc9595b71c33740108080bea0f448e3439afee76c75e0701d275a28",
+      "name": "codex-utils-plugins",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/pty/Cargo.toml",
+      "manifest_sha256": "3333e26a50a65111ea1c961fa0eec59661196a88e1b2bf51ab647b8cc50ab08f",
+      "name": "codex-utils-pty",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/readiness/Cargo.toml",
+      "manifest_sha256": "fae1bb2669768af1ef70d76bc3b124977110f1969c1a977ea65926cdbb0d5353",
+      "name": "codex-utils-readiness",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/redacted-string/Cargo.toml",
+      "manifest_sha256": "b4db650414f5dff6c4823eeb5e05be5adb9bbf6bfaf87c5763a475379528d81d",
+      "name": "codex-utils-redacted-string",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/rustls-provider/Cargo.toml",
+      "manifest_sha256": "21fda73b6ea661f3626372e94b16bce766c5278e6c695c92fc490274d4582f33",
+      "name": "codex-utils-rustls-provider",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/sandbox-summary/Cargo.toml",
+      "manifest_sha256": "7d2c0b41517e95ebe9015d4e7789b17bcd12e5c40c6d4db2de6fd4dec9aba074",
+      "name": "codex-utils-sandbox-summary",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/sleep-inhibitor/Cargo.toml",
+      "manifest_sha256": "6ff5b93c06e9721e935e5e7798de9c799e41139fdc042f50d1501bebff14235f",
+      "name": "codex-utils-sleep-inhibitor",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/stream-parser/Cargo.toml",
+      "manifest_sha256": "d48dda6b4337f17002ae1698fa9a0aeb38df8fd6f35193980396f722afe09fe5",
+      "name": "codex-utils-stream-parser",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/string/Cargo.toml",
+      "manifest_sha256": "3d4f0131321ca76f08410c8a3278d1d2373c8a43118fafa5add9bd8fbb8672ff",
+      "name": "codex-utils-string",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "utils/template/Cargo.toml",
+      "manifest_sha256": "5785b0365d1f99f5d719c8d6b16586fcaadedc373f4342c92aa28a52eb778368",
+      "name": "codex-utils-template",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "v8-poc/Cargo.toml",
+      "manifest_sha256": "e98d307ee1683087debb02cf5fba46cc1a23177a25cd6b03f74f1539239312c9",
+      "name": "codex-v8-poc",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "voice-host/Cargo.toml",
+      "manifest_sha256": "a0f35b2194d0bfb58c2af75c38bc99288efdeff6a437ccd4f7517f7e92e67157",
+      "name": "codex-voice-host",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "ext/web-search/Cargo.toml",
+      "manifest_sha256": "968f6e7ac1222da951402687c4f884c745830f8f205c9222e3b13e5c570b3afb",
+      "name": "codex-web-search-extension",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "websocket-client/Cargo.toml",
+      "manifest_sha256": "7575122d37c47bbb011945d68541422dc0122ab7be1374c9bc9c78ec56a74231",
+      "name": "codex-websocket-client",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "windows-sandbox-rs/Cargo.toml",
+      "manifest_sha256": "183a3691be018640668dfb766f29651d8fd75ab08f7fd526f3d378ae2a86469d",
+      "name": "codex-windows-sandbox",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "workload-identity/Cargo.toml",
+      "manifest_sha256": "347f3a72058b81058498c83529b69d01a1055384ce6021112038193853a0d0fb",
+      "name": "codex-workload-identity",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "worktree/Cargo.toml",
+      "manifest_sha256": "e09e7075cedae008ac62ab4bbafb029dd1597e984013fbd84ed697aa95b3d062",
+      "name": "codex-worktree",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "core/tests/common/Cargo.toml",
+      "manifest_sha256": "f96f988488fa3b982ae33ab11365b534a1d4d542d5b0cb1140eb3a43e3d4e5ef",
+      "name": "core_test_support",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    },
+    {
+      "manifest": "mcp-server/tests/common/Cargo.toml",
+      "manifest_sha256": "358c6c3f48f89eb28ef5602fe2b504b3bdacef24c79643d82e6f3967fff167a1",
+      "name": "mcp_test_support",
+      "new_version": "0.153.4",
+      "old_version": "0.0.0"
+    }
+  ],
+  "mapped_original_graph_sha256": "25eb6ecc30d50c91bd7b09070f7ac1bdaf3f1614f9c26130588ba244b6faffed",
+  "original_lock_sha256": "3494b8a78d0f643556a83a9cc184e912bcab9f4c5640288952f4223452ba5dc8",
+  "package_count": 1381,
+  "source_commit": "3d2ee51ca2d5db578f328aa75e20aa22c0197c9a"
+}

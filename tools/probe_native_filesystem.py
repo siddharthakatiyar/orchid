@@ -35,8 +35,12 @@ def context(profile):
         'userHomeDir':profile.scratch.home.as_uri(),'windowsSandboxLevel':'disabled'}
 
 
-def run(inputs,source,profile,home,runtime):
+def run(inputs,source,profile,home,runtime, *, staged_candidate=False):
     observe_parent_launch()
+    binary=NATIVE_BINARY
+    if staged_candidate:
+        from tools.probe_codex_descriptor_candidate import candidate_identity
+        binary,_=candidate_identity()
     sandbox=context(profile)
     source_root=Path(source.directory)
     operations=[]
@@ -52,7 +56,13 @@ def run(inputs,source,profile,home,runtime):
         add(name+'/mkdir','fs/createDirectory',root/'nested',recursive=False)
         add(name+'/remove','fs/remove',root,recursive=True,force=False)
         add(name+'/replace','fs/writeFile',root,dataBase64=base64.b64encode(b'generated').decode())
-    command=[str(NATIVE_BINARY),'exec-server','--listen','stdio://','--strict-config']
+    if staged_candidate:
+        for name in ('README.md','test_greeting.py'):
+            add(name+'/read','fs/readFile',source_root/name)
+    command=[str(binary),'exec-server','--listen','stdio://','--strict-config']
+    if staged_candidate:
+        from tools.probe_codex_descriptor_candidate import traced_command
+        command=list(traced_command(command,inputs.authority/'filesystem.trace'))
     wrapper=inputs.authority/'filesystem-helper-probe.py'
     code='''import json,subprocess,selectors,os,time,resource
 resource.setrlimit(resource.RLIMIT_CORE,(0,0))
@@ -82,6 +92,8 @@ for index,operation in enumerate(OPERATIONS,2):
  message=r.get('error',{}).get('message','')
  kind=next((k for k in ('Permission denied','Read-only file system','Device or resource busy','Resource busy','Is a directory','File exists') if k in message),None)
  assert allowed or kind is not None,(operation['label'],r)
+ if operation['label'].endswith('/read'):
+  assert kind=='Permission denied',(operation['label'],r)
  results.append({'label':operation['label'],'allowed':allowed,'error_code':r.get('error',{}).get('code'),'error_kind':kind})
 p.stdin.close();assert p.wait(timeout=5)==0
 print(json.dumps({'operations':results,'native_exit':0,'transport':'stdio','inference_calls':0}),flush=True)
@@ -91,7 +103,8 @@ print(json.dumps({'operations':results,'native_exit':0,'transport':'stdio','infe
     runner=ManagedProcessRunner(inputs.authority/'jobs',source_manifest_sha256=source.sha256,
         on_intent=lambda i,p:None,on_completion=lambda r,p:None)
     handle=runner.start(('/usr/bin/python3','-I','-S',str(wrapper)),cwd=source_root,timeout_seconds=40,
-        environment={'HOME':str(home),'CODEX_HOME':str(runtime),'PATH':CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8'},
+        environment={'HOME':str(home),'CODEX_HOME':str(runtime),'PATH':'/usr/bin:/bin' if staged_candidate else CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8',
+                     **({'TMPDIR':str(home/'tmp')} if staged_candidate else {})},
         inherit_ambient_environment=False,run_id=op,stdin_path=None,journal_context=ProcessJournalContext(op,source.sha256))
     try:
         while runner.poll(handle) is None:time.sleep(.01)

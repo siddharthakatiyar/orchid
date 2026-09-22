@@ -223,3 +223,7 @@ alone is insufficient. No upstream issue/PR was submitted.
 No sudo, host package/security change, model/API invocation, grant/retry/reset,
 historical candidate repair, supervisor-to-DONE implementation or push occurred.
 This checkpoint stops at the exact dependency failure.
+
+Subsequent explicitly authorized work is recorded in the
+[workspace lock reconciliation and staged CLI build report](PHASE2C2_CODEX_LOCK_RECONCILIATION_BUILD_REPORT.md).
+That later operation does not change this checkpoint's original blocked outcome.
