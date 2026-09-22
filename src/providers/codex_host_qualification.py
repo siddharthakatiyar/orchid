@@ -30,6 +30,8 @@ def _write(path: Path, value: str) -> None:
 
 
 def _sandbox_command(binary: Path, profile: Any, command: Sequence[str]) -> tuple[str, ...]:
+    from .codex_permissions import validate_temp_profile
+    validate_temp_profile(profile)
     observe_parent_launch()
     argv = [str(binary), 'sandbox', '-C', str(profile.worktree_path)]
     for override in profile.config_overrides:

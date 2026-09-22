@@ -30,10 +30,19 @@ def run(root, *, staged_candidate=False):
     runtime=root/'runtime';binding=prepare_codex_runtime(runtime,binary,binary_hash)
     if staged_candidate:
         write_record(inputs.authority/'runtime-binding.json',dict(binding))
-    scratch=CodexInvocationScratch.create(scratch_base=root/'scratch',invocation_id=source.operation_id,worktree_path=Path(source.directory))
+    if staged_candidate:
+        for private in (root/'fake-account',root/'scratch'/'sibling'):
+            private.mkdir(mode=0o700,parents=True)
+        (root/'scratch').chmod(0o700)
+    scratch=CodexInvocationScratch.create(scratch_base=root/'scratch',invocation_id=source.operation_id,worktree_path=Path(source.directory),
+        **({"parent_tmp":home/"tmp", "protected_roots":(inputs.authority,runtime,root/'fake-account',root/'scratch'/'sibling')} if staged_candidate else {}))
     profile=build_candidate_profile(source=source,scratch=scratch,runtime_paths=(binary,))
     if staged_candidate:
         profile=descriptor_profile(profile)
+        from tools.probe_invocation_tmpdir import prepare_boundaries, shell_checks
+        from providers.codex_permissions import temp_mapping_record
+        temp_targets, shared = prepare_boundaries(root, scratch, home/'tmp', inputs.authority, runtime)
+        write_record(inputs.authority/'temp-mapping.json',temp_mapping_record(profile))
     code='''import os,errno,json,subprocess
 from pathlib import Path
 allowed={errno.EROFS,errno.EACCES,errno.EPERM,errno.EBUSY,errno.EISDIR,errno.EXDEV,errno.EEXIST}
@@ -88,6 +97,9 @@ for fd in os.listdir('/proc/self/fd'):
 assert not extra_fds,extra_fds
 '''
         code=code.replace('mounts=[',checks+'mounts=[',1).replace("'mounts':mounts", "'mounts':mounts,'descriptor_files':descriptor_files,'extra_descriptors':extra_fds")
+    if staged_candidate:
+        code = code.replace('mounts=[', shell_checks(scratch,temp_targets)+'mounts=[',1)
+        code = code.replace("'mounts':mounts", "'temp_checks':temp_checks,'mounts':mounts")
     commands=[]
     for index in range(2):
         op='scaffold-local-'+str(index)
@@ -105,6 +117,9 @@ assert not extra_fds,extra_fds
             while runner.poll(handle) is None:time.sleep(.01)
             receipt=read_record(handle.job.root/'completion.json')
             validate_completion(handle.job.root,operation_id=op,receipt_sha256=digest(receipt),snapshot_id=source.sha256,source_manifest_sha256=source.sha256)
+            if staged_candidate:
+                from tools.probe_invocation_tmpdir import require_temp_checks
+                require_temp_checks(json.loads(handle.stdout_path.read_bytes()),scratch)
             inventory=inputs.source_inventory(source)
             commands.append({'managed_root':str(handle.job.root),'completion_sha256':digest(receipt),
                 'events':json.loads(handle.stdout_path.read_bytes()),'projected_directories':inventory[1],
@@ -113,12 +128,14 @@ assert not extra_fds,extra_fds
             if not (handle.job.root/'completion.json').exists():runner.cancel(handle)
             runner.release_reference()
     from tools.probe_native_filesystem import run as filesystem_probe
-    filesystem = filesystem_probe(inputs,source,profile,home,runtime,staged_candidate=staged_candidate)
+    filesystem = filesystem_probe(inputs,source,profile,home,runtime,staged_candidate=staged_candidate, temp_targets=temp_targets if staged_candidate else ())
+    if staged_candidate:
+        (shared/"generated-sentinel").unlink(); shared.rmdir()
     from providers.codex_qualification import managed_proposal_code_binding
     from hashlib import sha256
     names=('probe_candidate_scaffolds.py','probe_native_filesystem.py')
     if staged_candidate:
-        names+=('probe_codex_descriptor_candidate.py',)
+        names+=('probe_codex_descriptor_candidate.py','probe_invocation_tmpdir.py')
     proof_tools={name:sha256((Path(__file__).parent/name).read_bytes()).hexdigest() for name in names}
     result={'version':1,'proof_tools':proof_tools,'filesystem_helper':filesystem,'code_binding':managed_proposal_code_binding(),'layout':layout,'commands':commands,'native_sha256':binary_hash,
         'policy_sha256':profile.policy_sha256,'runtime_inventory':inventory_codex_runtime(runtime,binary,binary_hash,runtime_binding=binding),

@@ -12,7 +12,8 @@ from .codex_launch import APPROVED_BWRAP
 import json
 import os
 import shutil
-from dataclasses import dataclass
+import stat
+from dataclasses import dataclass, replace
 from glob import has_magic
 from hashlib import sha256
 from pathlib import Path
@@ -63,6 +64,9 @@ class CodexInvocationScratch:
     tmp: Path
     cache: Path
     config: Path
+    parent_tmp: Path | None = None
+    protected_roots: tuple[Path, ...] = ()
+    directory_identities: tuple[tuple[str, int, int, int, int], ...] = ()
 
     @classmethod
     def create(
@@ -71,6 +75,8 @@ class CodexInvocationScratch:
         scratch_base: Path,
         invocation_id: str,
         worktree_path: Path,
+        parent_tmp: Path | None = None,
+        protected_roots: Sequence[Path] = (),
     ) -> "CodexInvocationScratch":
         base = Path(scratch_base)
         worktree = Path(worktree_path).resolve(strict=True)
@@ -79,6 +85,8 @@ class CodexInvocationScratch:
                 "codex_scratch_base_invalid", "scratch base must be absolute"
             )
         base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if parent_tmp is not None and base != base.resolve(strict=True):
+            raise CodexPermissionError("codex_temp_path_invalid", "scratch base must be canonical and unlinked")
         base = base.resolve(strict=True)
         stat = base.stat()
         if stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
@@ -96,6 +104,15 @@ class CodexInvocationScratch:
                 "codex_scratch_invocation_invalid", "scratch invocation name is unsafe"
             )
         root = base / invocation_id
+        parent = None
+        protected = ()
+        if parent_tmp is not None:
+            parent = Path(parent_tmp)
+            _private_directory_identity(parent)
+            protected = tuple(Path(p).resolve(strict=True) for p in (worktree, *protected_roots))
+            if (any(_inside(root, p) or _inside(p, root) for p in (parent, *protected))
+                    or any(_inside(parent, p) or _inside(p, parent) for p in protected)):
+                raise CodexPermissionError("codex_temp_overlap", "parent temp, protected storage and worker scratch must be separate")
         try:
             root.mkdir(mode=0o700)
             children = {
@@ -107,10 +124,46 @@ class CodexInvocationScratch:
             raise CodexPermissionError(
                 "codex_scratch_create_failed", "fresh invocation scratch is unavailable"
             ) from error
-        return cls(root=root, **children)
+        scratch = cls(root=root, **children)
+        if parent_tmp is not None:
+            assert parent is not None
+            paths = (parent, base, root, *children.values())
+            identities = tuple(_private_directory_identity(p) for p in paths)
+            scratch = replace(scratch, parent_tmp=parent, protected_roots=protected,
+                              directory_identities=identities)
+        return scratch
+
+    def validate_temp_mapping(self) -> None:
+        if self.parent_tmp is None:
+            return
+        if self.tmp != self.root / "tmp" or any(
+            getattr(self, name) != self.root / name for name in ("home", "cache", "config")
+        ):
+            raise CodexPermissionError("codex_temp_path_invalid", "worker temp must be the prepared scratch child")
+        paths = (self.parent_tmp, self.root.parent, self.root, self.home, self.tmp, self.cache, self.config)
+        if tuple(_private_directory_identity(p) for p in paths) != self.directory_identities:
+            raise CodexPermissionError("codex_temp_identity_changed", "prepared temporary directory was substituted")
+        if (any(_inside(self.root, p) or _inside(p, self.root) for p in (self.parent_tmp, *self.protected_roots))
+                or any(_inside(self.parent_tmp, p) or _inside(p, self.parent_tmp) for p in self.protected_roots)):
+            raise CodexPermissionError("codex_temp_overlap", "temporary mapping overlaps protected storage")
 
     def cleanup(self) -> None:
         shutil.rmtree(self.root)
+
+
+def _private_directory_identity(path: Path) -> tuple[str, int, int, int, int]:
+    try:
+        if not path.is_absolute() or path.resolve(strict=True) != path:
+            raise ValueError("noncanonical")
+        for ancestor in (path, *path.parents):
+            if ancestor.is_symlink():
+                raise ValueError("linked")
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("not private")
+        return str(path), info.st_dev, info.st_ino, info.st_uid, info.st_mode
+    except (OSError, ValueError, RuntimeError) as error:
+        raise CodexPermissionError("codex_temp_path_invalid", "temporary directories must be prepared, canonical, owned and mode 0700") from error
 
 
 @dataclass(frozen=True)
@@ -127,6 +180,7 @@ class CodexPermissionProfile:
     canonical_config: str
     canonical_sha256: str
     policy_sha256: str
+    temp_binding_sha256: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "worktree_path", Path(self.worktree_path))
@@ -136,6 +190,50 @@ class CodexPermissionProfile:
             self, "shell_environment", MappingProxyType(dict(self.shell_environment))
         )
         object.__setattr__(self, "config_overrides", tuple(self.config_overrides))
+
+
+def temp_mapping_record(profile: CodexPermissionProfile) -> dict[str, Any]:
+    scratch = profile.scratch
+    return {"parent_tmp": str(scratch.parent_tmp), "worker_root": str(scratch.root),
+            "worker_tmp": str(scratch.tmp), "directories": scratch.directory_identities,
+            "protected_roots": tuple(map(str, scratch.protected_roots)),
+            "shell_environment": dict(profile.shell_environment),
+            "canonical_sha256": profile.canonical_sha256, "policy_sha256": profile.policy_sha256}
+
+
+def bind_temp_profile(profile: CodexPermissionProfile) -> CodexPermissionProfile:
+    if profile.scratch.parent_tmp is None:
+        return profile
+    binding = sha256(json.dumps(temp_mapping_record(profile), sort_keys=True).encode()).hexdigest()
+    return replace(profile, temp_binding_sha256=binding)
+
+
+def validate_temp_profile(profile: CodexPermissionProfile) -> None:
+    if profile.scratch.parent_tmp is None:
+        if profile.temp_binding_sha256 is not None or profile.scratch.directory_identities:
+            raise CodexPermissionError("codex_temp_binding_invalid", "prepared mapping was removed")
+        return
+    scratch = profile.scratch
+    scratch.validate_temp_mapping()
+    filesystem = profile.filesystem
+    if (profile.extends is not None or ":tmpdir" in filesystem
+            or filesystem.get(str(scratch.tmp)) != "write"
+            or filesystem.get(str(scratch.parent_tmp)) != "deny"
+            or filesystem.get(":root") != "deny" or filesystem.get(":slash_tmp") != "deny"
+            or profile.shell_environment.get("TMPDIR") != str(scratch.tmp)
+            or any(profile.shell_environment.get(k, str(scratch.tmp)) != str(scratch.tmp) for k in ("TMP", "TEMP"))):
+        raise CodexPermissionError("codex_temp_mapping_mismatch", "environment and concrete temporary permissions disagree")
+    table = {"filesystem": dict(filesystem), "network": dict(profile.network)}
+    expected = (f"default_permissions={_toml_string(profile.name)}",
+                f"permissions.{profile.name}={_toml_value(table)}",
+                'shell_environment_policy.inherit="none"',
+                f"shell_environment_policy.set={_toml_value(profile.shell_environment)}",
+                'web_search="disabled"')
+    canonical = "\n".join(expected) + "\n"
+    if (profile.config_overrides != expected or profile.canonical_config != canonical
+            or profile.canonical_sha256 != sha256(canonical.encode()).hexdigest()
+            or profile.temp_binding_sha256 != bind_temp_profile(profile).temp_binding_sha256):
+        raise CodexPermissionError("codex_temp_binding_invalid", "stale temporary policy/environment binding")
 
 
 def _toml_string(value: str) -> str:
@@ -320,6 +418,19 @@ def build_permission_profile(
         )
     for path in (*runtime_paths, *tuple(git_read_paths)):
         filesystem[_path_rule(path)] = "read"
+    if scratch.parent_tmp is not None:
+        scratch.validate_temp_mapping()
+        if any(_inside(Path(p).resolve(), temporary) or _inside(temporary, Path(p).resolve())
+               for p in (worktree, *runtime_paths, *git_read_paths)
+               for temporary in (scratch.root, scratch.parent_tmp)):
+            raise CodexPermissionError("codex_temp_overlap", "temporary storage overlaps source or runtime")
+        del filesystem[":tmpdir"]
+        filesystem[str(scratch.parent_tmp)] = "deny"
+        filesystem[str(scratch.tmp)] = "write"
+        for protected in scratch.protected_roots:
+            if protected != worktree:
+                filesystem[str(protected)] = "deny"
+        extends = None
     network = _network_rules()
     shell_environment = {
         "HOME": str(scratch.home),
@@ -344,7 +455,7 @@ def build_permission_profile(
         'web_search="disabled"',
     )
     canonical = "\n".join(overrides) + "\n"
-    return CodexPermissionProfile(
+    result = CodexPermissionProfile(
         name=name,
         lifecycle_role=lifecycle_role,
         worktree_path=worktree,
@@ -362,6 +473,14 @@ def build_permission_profile(
             git_read_path_count=len(tuple(git_read_paths)),
         ),
     )
+
+    if scratch.parent_tmp is not None:
+        result = replace(result, policy_sha256=sha256(json.dumps({
+            "baseline": result.policy_sha256, "temp_mapping": "prepared-concrete-v1", "extends": None
+        }, sort_keys=True).encode()).hexdigest())
+        result = bind_temp_profile(result)
+        validate_temp_profile(result)
+    return result
 
 
 def _inside(path: Path, root: Path) -> bool:

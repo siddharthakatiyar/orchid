@@ -673,6 +673,8 @@ def build_codex_command(
     profile_mode = permission_profile is not None
     if profile_mode:
         assert permission_profile is not None
+        from .codex_permissions import validate_temp_profile
+        validate_temp_profile(permission_profile)
         expected_profile = "orchid_candidate_edits_v1" if proposal_mode else (
             ORCHID_READ_ONLY_PROFILE
             if lifecycle_role == "review"

@@ -50,12 +50,15 @@ def build_candidate_profile(*, source, scratch, runtime_paths):
     overrides = (f'default_permissions={_toml_string(CANDIDATE_PROFILE)}',
                  f'permissions.{CANDIDATE_PROFILE}={_toml_value(profile)}', *base.config_overrides[2:])
     canonical = "\n".join(overrides) + "\n"
-    return replace(base, name=CANDIDATE_PROFILE, lifecycle_role="implement", filesystem=filesystem,
+    result = replace(base, name=CANDIDATE_PROFILE, lifecycle_role="implement", filesystem=filesystem,
                    config_overrides=overrides, canonical_config=canonical,
                    canonical_sha256=sha256_hex(canonical.encode()),
                    policy_sha256=sha256_hex(canonical_json_bytes({
                        "version": CANDIDATE_PROFILE, "baseline_policy": base.policy_sha256,
                        "source_root": "write", "git_roots": [], "extends": None})))
+
+    from providers.codex_permissions import bind_temp_profile
+    return bind_temp_profile(result)
 
 
 def build_proposal_prompt(request) -> bytes:

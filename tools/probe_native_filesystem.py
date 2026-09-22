@@ -17,6 +17,8 @@ from providers.codex_status_wrapper import NATIVE_BINARY
 
 
 def context(profile):
+    from providers.codex_permissions import validate_temp_profile
+    validate_temp_profile(profile)
     entries=[]
     special={':root':'root',':minimal':'minimal',':tmpdir':'tmpdir',':slash_tmp':'slash_tmp'}
     for name,value in profile.filesystem.items():
@@ -35,13 +37,17 @@ def context(profile):
         'userHomeDir':profile.scratch.home.as_uri(),'windowsSandboxLevel':'disabled'}
 
 
-def run(inputs,source,profile,home,runtime, *, staged_candidate=False):
+def run(inputs,source,profile,home,runtime, *, staged_candidate=False, temp_targets=()):
     observe_parent_launch()
     binary=NATIVE_BINARY
     if staged_candidate:
         from tools.probe_codex_descriptor_candidate import candidate_identity
         binary,_=candidate_identity()
     sandbox=context(profile)
+    from providers.codex_permissions import temp_mapping_record
+    if profile.scratch.parent_tmp is not None:
+        assert profile.scratch.parent_tmp == home/'tmp'
+        write_record(inputs.authority/'filesystem-temp-mapping.json',temp_mapping_record(profile))
     source_root=Path(source.directory)
     operations=[]
     def add(label,method,path,**params):
@@ -59,6 +65,21 @@ def run(inputs,source,profile,home,runtime, *, staged_candidate=False):
     if staged_candidate:
         for name in ('README.md','test_greeting.py'):
             add(name+'/read','fs/readFile',source_root/name)
+    if profile.scratch.parent_tmp is not None:
+        tmp = profile.scratch.tmp
+        payload = base64.b64encode(b'generated-temp').decode()
+        add('positive-temp-write','fs/writeFile',tmp/'direct',dataBase64=payload)
+        add('positive-temp-read','fs/readFile',tmp/'direct')
+        add('positive-temp-mkdir','fs/createDirectory',tmp/'nested',recursive=False)
+        add('positive-temp-nested','fs/createDirectory',tmp/'nested'/'child',recursive=False)
+        # This pinned protocol has copy and remove, but no rename method.
+        operations.append({'label':'positive-temp-copy','method':'fs/copy','params':{
+            'sourcePath':(tmp/'direct').as_uri(),'destinationPath':(tmp/'copied').as_uri(),'recursive':False,'sandbox':sandbox}})
+        add('positive-temp-copy-read','fs/readFile',tmp/'copied')
+        for name in ('direct','copied','nested/child','nested'):
+            add('positive-temp-remove-'+name,'fs/remove',tmp/name,recursive=False,force=False)
+        for index,target in enumerate(temp_targets):
+            add('temp-boundary-'+str(index)+'/read','fs/readFile',Path(target))
     command=[str(binary),'exec-server','--listen','stdio://','--strict-config']
     if staged_candidate:
         from tools.probe_codex_descriptor_candidate import traced_command
@@ -94,6 +115,8 @@ for index,operation in enumerate(OPERATIONS,2):
  assert allowed or kind is not None,(operation['label'],r)
  if operation['label'].endswith('/read'):
   assert kind=='Permission denied',(operation['label'],r)
+ if operation['label'] in ('positive-temp-read','positive-temp-copy-read'):
+  assert r['result']['dataBase64']=='Z2VuZXJhdGVkLXRlbXA=',r
  results.append({'label':operation['label'],'allowed':allowed,'error_code':r.get('error',{}).get('code'),'error_kind':kind})
 p.stdin.close();assert p.wait(timeout=5)==0
 print(json.dumps({'operations':results,'native_exit':0,'transport':'stdio','inference_calls':0}),flush=True)

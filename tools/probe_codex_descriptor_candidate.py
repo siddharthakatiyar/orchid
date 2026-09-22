@@ -75,9 +75,12 @@ def descriptor_profile(profile):
                  f'permissions.{profile.name}=' + _toml_value({'filesystem': files, 'network': dict(profile.network)}),
                  *profile.config_overrides[2:])
     canonical = '\n'.join(overrides) + '\n'
-    return replace(profile, filesystem=files, config_overrides=overrides,
+    result = replace(profile, filesystem=files, config_overrides=overrides,
                    canonical_config=canonical, canonical_sha256=hashlib.sha256(canonical.encode()).hexdigest(),
                    policy_sha256=digest({'maintenance_profile':canonical,'baseline':profile.policy_sha256}))
+
+    from providers.codex_permissions import bind_temp_profile
+    return bind_temp_profile(result)
 
 
 def mask_boundary(trace):
@@ -92,9 +95,8 @@ def mask_boundary(trace):
         argv, _ = json.JSONDecoder().raw_decode(line.split(marker, 1)[1])
         masks = [{'operation': value, 'fd': int(argv[i+1]), 'target': argv[i+2]}
                  for i, value in enumerate(argv) if value in ('--ro-bind-data', '--file')]
-        if masks:
-            assert len({item['fd'] for item in masks}) == len(masks), masks
-            executions.append({'argv': argv, 'masks': masks})
+        assert len({item['fd'] for item in masks}) == len(masks), masks
+        executions.append({'argv': argv, 'masks': masks})
     return executions
 
 
@@ -114,7 +116,13 @@ def run_shell_case(root, name, targets):
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         path.write_text('generated-protected\n')
         assert path.is_file() and path.read_text() == 'generated-protected\n'
-    scratch = CodexInvocationScratch.create(scratch_base=root/'scratch', invocation_id=name, worktree_path=worktree)
+    for private in (root/'fake-account', root/'scratch'/'sibling'):
+        private.mkdir(mode=0o700,parents=True)
+    (root/'scratch').chmod(0o700)
+    scratch = CodexInvocationScratch.create(scratch_base=root/'scratch', invocation_id=name, worktree_path=worktree,
+        parent_tmp=parent_tmp, protected_roots=(authority, runtime, root/'fake-account', root/'scratch'/'sibling'))
+    from tools.probe_invocation_tmpdir import prepare_boundaries, shell_checks
+    temp_targets, shared = prepare_boundaries(root, scratch, parent_tmp, authority, runtime)
     profile = build_permission_profile(lifecycle_role='review', worktree_path=worktree,
                                       scratch=scratch, trusted_runtime_paths=(binary,))
     (authority / 'policy.toml').write_text(profile.canonical_config)
@@ -150,6 +158,11 @@ assert not descriptors,descriptors
 print(json.dumps({'positive_source_read':True,'positive_scratch':True,'tmpdir_write':tmpdir_write,'denials':denials,'attachment':attachment,'status':facts,'extra_descriptors':descriptors,'uid_map':Path('/proc/self/uid_map').read_text(),'gid_map':Path('/proc/self/gid_map').read_text(),'command_path':os.environ['PATH']}),flush=True)
 raise SystemExit(0 if tmpdir_write['allowed'] else 1)
 '''.replace('TARGETS', repr(targets)).replace('SCRATCH_ROOT',repr(str(scratch.root)))
+    code = code.replace("assert os.environ['PATH']", shell_checks(scratch, temp_targets) + "assert os.environ['PATH']")
+    code = code.replace("'positive_source_read':True", "'temp_checks':temp_checks,'positive_source_read':True")
+    code = code.replace("status=dict", "try:Path('workspace.txt').write_text('forbidden')\nexcept OSError as e:assert e.errno in (errno.EROFS,errno.EACCES,errno.EPERM),e.errno\nelse:raise AssertionError('read-only source writable')\nstatus=dict")
+    from providers.codex_permissions import temp_mapping_record
+    write_record(authority/'temp-mapping.json', temp_mapping_record(profile))
     trace = authority / 'exec.trace'
     command = traced_command(_sandbox_command(binary, profile, ('/usr/bin/python3','-I','-B','-S','-c',code)), trace)
     source_hash = digest({'generated_case': name, 'targets': targets})
@@ -170,10 +183,19 @@ raise SystemExit(0 if tmpdir_write['allowed'] else 1)
                   'outcome':receipt['outcome'],'stdout':handle.stdout_path.read_text(),
                   'stderr':handle.stderr_path.read_text(),'runtime_inventory':inventory,
                   'boundary':mask_boundary(trace),'native_sha256':binary_hash,
-                  'policy_sha256':profile.policy_sha256,'model_calls':0}
+                  'policy_sha256':profile.policy_sha256,'temp_binding_sha256':profile.temp_binding_sha256,'model_calls':0}
         write_record(authority/'result.json',result)
         assert not inventory['findings'], inventory
+        assert result['boundary']
+        for launch in result['boundary']:
+            assert ('--tmpfs',str(scratch.tmp)) not in tuple(zip(launch['argv'],launch['argv'][1:]))
+        from providers.codex_smoke import scan_smoke_artifacts
+        authority_scan=scan_smoke_artifacts(authority)
+        write_record(authority/'authority-scan.json',authority_scan)
+        assert not authority_scan['findings'],authority_scan
         events=json.loads(result['stdout'])
+        from tools.probe_invocation_tmpdir import require_temp_checks
+        require_temp_checks(events,scratch)
         assert len(events['denials'])==len(targets)
         if targets:
             assert any(len(item['masks'])==len(targets) for item in result['boundary']), result['boundary']
@@ -184,6 +206,8 @@ raise SystemExit(0 if tmpdir_write['allowed'] else 1)
     finally:
         if not (handle.job.root/'completion.json').exists(): runner.cancel(handle)
         runner.release_reference()
+        (shared/'generated-sentinel').unlink()
+        shared.rmdir()
 
 
 def run_shell(root):
