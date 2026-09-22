@@ -19,6 +19,7 @@ from pathlib import Path
 
 from execution.process.runner import LocalProcessRunner
 from .codex_cli import CONTROL_PLANE_DISABLED_CODEX_FEATURES
+from .codex_launch import CODEX_PARENT_PATH, observe_parent_launch
 from .codex_host_qualification import _sandbox_command
 from .codex_permissions import CodexInvocationScratch, build_permission_profile
 
@@ -104,6 +105,7 @@ def safe_stderr(value: str) -> str:
 
 
 def initialize_only(binary: Path, profile, environment: dict[str, str], *, trace_exec: bool = False) -> dict:
+    observe_parent_launch(environment.get('PATH', ''))
     command = [str(binary), 'app-server', '--stdio', '--strict-config']
     for override in profile.config_overrides:
         command.extend(('-c', override))
@@ -115,7 +117,7 @@ def initialize_only(binary: Path, profile, environment: dict[str, str], *, trace
     messages = initialization_messages(profile.worktree_path)
     process = subprocess.Popen(command, cwd=profile.worktree_path, env=environment,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, start_new_session=True)
+                               stderr=subprocess.PIPE, start_new_session=True, umask=0o077)
     selector = selectors.DefaultSelector()
     selector.register(process.stdout, selectors.EVENT_READ, 'stdout')
     selector.register(process.stderr, selectors.EVENT_READ, 'stderr')
@@ -236,7 +238,7 @@ def run_diagnostic(root: Path) -> dict:
               'apparmor_restrict_unprivileged_userns': _read(Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')),
               'binary': str(PINNED_BINARY), 'binary_sha256': PINNED_SHA256,
               'policy_sha256': profile.policy_sha256, 'cases': {}}
-    for name, path in (('no_parent_path', None), ('explicit_parent_path', '/usr/bin:/bin')):
+    for name, path in (('reviewed_parent_path', CODEX_PARENT_PATH),):
         environment = {'HOME': str(home), 'CODEX_HOME': str(home)}
         if path is not None:
             environment['PATH'] = path

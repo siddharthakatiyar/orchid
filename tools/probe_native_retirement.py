@@ -2,6 +2,7 @@
 import json
 import fcntl
 import os
+from providers.codex_launch import CODEX_PARENT_PATH, observe_parent_launch
 from pathlib import Path
 import time
 
@@ -68,6 +69,7 @@ print(json.dumps({'orderly_stdio_eof':True,'native_exit':0}),flush=True)
 
 
 def run(root, *, idle_thread=False):
+    observe_parent_launch()
     root.mkdir(mode=0o700)
     home = root/'home'; home.mkdir(mode=0o700)
     account = home/'.codex'; account.mkdir(mode=0o700)
@@ -109,7 +111,7 @@ def run(root, *, idle_thread=False):
         on_intent=lambda intent,path:inputs.persist(source.operation_id,'managed-job-intent',{'root':str(path),'intent_sha256':digest(intent)}),
         on_observation=observe,on_completion=complete)
     handle=runner.start(('/usr/bin/python3','-I','-S',str(wrapper)),cwd=Path(source.directory),timeout_seconds=40,
-        environment={'HOME':str(home),'CODEX_HOME':str(account),'PATH':'/usr/bin:/bin','LC_ALL':'C.UTF-8'},
+        environment={'HOME':str(home),'CODEX_HOME':str(account),'PATH':CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8'},
         inherit_ambient_environment=False,run_id=source.operation_id,stdin_path=None,
         journal_context=ProcessJournalContext(source.operation_id,source.sha256))
     try:

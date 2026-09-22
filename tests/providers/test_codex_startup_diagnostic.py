@@ -94,7 +94,7 @@ with open({str(log)!r}, 'w') as log:
 ''')
     binary.chmod(0o700)
     profile = SimpleNamespace(config_overrides=(), worktree_path=tmp_path)
-    result = diagnostic.initialize_only(binary, profile, {'HOME': str(tmp_path), 'CODEX_HOME': str(tmp_path)})
+    result = diagnostic.initialize_only(binary, profile, {'HOME': str(tmp_path), 'CODEX_HOME': str(tmp_path), 'PATH': diagnostic.CODEX_PARENT_PATH})
     messages = [json.loads(line) for line in log.read_text().splitlines()]
     assert messages == list(diagnostic.initialization_messages(tmp_path))
     assert result['sent_methods'] == ['initialize', 'initialized', 'thread/start']

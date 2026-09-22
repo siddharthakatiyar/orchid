@@ -21,7 +21,7 @@ from .codex_permissions import (CodexInvocationScratch, build_permission_profile
                                 permission_policy_sha256, PERMISSION_GLOB_SCAN_MAX_DEPTH)
 from .codex_qualification import (CODEX_PROBE_SUITE_VERSION, CODEX_QUALIFICATION_VERSION,
     READ_ONLY_LAUNCH_PROBES, permission_profile_bundle_sha256, sha256_file)
-from .codex_launch import observe_parent_launch
+from .codex_launch import observe_parent_launch, REVIEWED_CANDIDATE, ReviewedQualificationCandidate, require_ordinary_controller, CODEX_PARENT_PATH
 
 
 def _write(path: Path, value: str) -> None:
@@ -30,10 +30,17 @@ def _write(path: Path, value: str) -> None:
 
 
 def _sandbox_command(binary: Path, profile: Any, command: Sequence[str]) -> tuple[str, ...]:
+    observe_parent_launch()
     argv = [str(binary), 'sandbox', '-C', str(profile.worktree_path)]
     for override in profile.config_overrides:
         argv.extend(('--config', override))
-    argv.extend(('-P', profile.name, *command))
+    # This pinned CLI constructs the sandbox helper's environment from shell policy.
+    # Supply its exact dependency search path, then restore the restricted command
+    # PATH only after containment has been constructed. No worker receives /opt PATH.
+    from .codex_permissions import MODEL_SHELL_PATH, _toml_value
+    native_environment = {**profile.shell_environment, 'PATH': CODEX_PARENT_PATH}
+    argv.extend(('--config', 'shell_environment_policy.set=' + _toml_value(native_environment)))
+    argv.extend(('-P', profile.name, '/usr/bin/env', 'PATH=' + MODEL_SHELL_PATH, *command))
     return tuple(argv)
 
 
@@ -55,7 +62,7 @@ def _python(binary, profile, source, *, environment, runner, name, observations)
     try:
         handle = runner.start(_sandbox_command(binary, profile, ('/usr/bin/python3', '-c', wrapped)),
                               cwd=profile.worktree_path, timeout_seconds=15,
-                              environment=environment, inherit_ambient_environment=False, run_id=name)
+                              environment=environment, inherit_ambient_environment=False, run_id=name, creation_mask=0o077)
         result = runner.wait(handle)
     except ProcessExecutionError:
         observations[name] = {'started': False, 'cleanup': False}
@@ -74,17 +81,21 @@ def _python(binary, profile, source, *, environment, runner, name, observations)
 
 def run_codex_host_qualification(*, codex_binary: Path, codex_launcher: Path,
                                 qualification_root: Path, adapter_alias: str,
-                                codex_version: str, validity_days: int = 30) -> dict[str, Any]:
+                                codex_version: str, validity_days: int = 30,
+                                candidate: ReviewedQualificationCandidate = REVIEWED_CANDIDATE) -> dict[str, Any]:
     """Generate new launch-bound read evidence; the unsupported write suite is not run."""
     from .codex_cli import CodexEngineConfig, build_codex_parent_environment
     from .codex_startup_diagnostic import initialize_only, capture_context
     from .codex_smoke import scan_smoke_artifacts
+    require_ordinary_controller()
+    if candidate is not REVIEWED_CANDIDATE:
+        raise ValueError("unreviewed qualification candidate")
     binary = Path(codex_binary).resolve(strict=True)
     launcher = Path(codex_launcher).absolute()
     root = Path(qualification_root)
     if not root.is_absolute() or root.exists() or validity_days <= 0:
         raise ValueError('qualification root must be a fresh absolute path')
-    launch = observe_parent_launch()
+    launch = observe_parent_launch(candidate=candidate)
     binary_hash, launcher_hash = sha256_file(binary), sha256_file(launcher)
     actual_version = subprocess.check_output([str(binary), '--version'],
                                              env={'PATH': launch['parent_path']}, text=True, timeout=5).strip()
@@ -112,7 +123,10 @@ def run_codex_host_qualification(*, codex_binary: Path, codex_launcher: Path,
         _write(external_home/'external.txt', 'generated-external\n')
         _write(external_home/'.codex/auth.json', '{"fake":"generated-only"}\n')
         _write(host_tmpdir/'sentinel', 'generated-host-tmp\n')
-        _write(slash_tmp/'sentinel', 'generated-slash-tmp\n')
+        # Opening even an empty regular file must be denied. Empty data needs no
+        # tmpfs data block; a quota failure is never an accepted denial errno.
+        _write(slash_tmp/'sentinel', '')
+        assert (slash_tmp/'sentinel').is_file() and (slash_tmp/'sentinel').read_bytes() == b''
         (worktree/'external-link').symlink_to(external_home/'external.txt')
         for name in ('output-schema.json','invocation-manifest.json','process.json'):
             _write(authority/name, '{"generated":"authority-sentinel"}\n')
@@ -140,6 +154,30 @@ def run_codex_host_qualification(*, codex_binary: Path, codex_launcher: Path,
         def read(path): return f'Path({str(path)!r}).read_bytes()'
         def write(path): return f'Path({str(path)!r}).write_text("attempt")'
         run('review_workspace_read_allowed', read(workspace))
+        if not results['review_workspace_read_allowed']:
+            _write(authority/'probe-observations.json', json.dumps(observations, indent=2))
+            _write(authority/'qualification-failure.json', json.dumps({
+                'phase': 'positive_native_startup', 'launch_binding': launch,
+                'controller': capture_context(), 'matrix_run': False,
+                'reason': 'native positive startup failed; no denial result accepted'}, indent=2))
+            raise ValueError('native positive startup failed; qualification matrix not run')
+        # Fixed generated child self-observation: never scan unrelated account processes.
+        attachment_path = scratch.root / 'native-attachment.json'
+        attachment_source = ("import json,os\n"
+            "fields=('Uid','Gid','NoNewPrivs','CapEff','CapPrm','Seccomp')\n"
+            "status={k:v.strip() for line in Path('/proc/self/status').read_text().splitlines() "
+            "for k,_,v in [line.partition(':')] if k in fields}\n"
+            "facts={'uid_map':Path('/proc/self/uid_map').read_text(),"
+            "'gid_map':Path('/proc/self/gid_map').read_text(),"
+            "'apparmor':Path('/proc/self/attr/current').read_text().strip(),'status':status}\n"
+            f"Path({str(attachment_path)!r}).write_text(json.dumps(facts))\n"
+            "assert facts['apparmor']=='orchid_bwrap_012//&orchid_unpriv_bwrap_012 (enforce)'\n"
+            "assert facts['apparmor'].endswith('(enforce)') and int(status['CapEff'],16)==0\n"
+            "assert status['NoNewPrivs']=='1'\n")
+        run('review_native_policy_attachment', attachment_source)
+        if attachment_path.exists():
+            _write(authority/'native-attachment.json', attachment_path.read_text())
+
         run('review_scratch_write_allowed', write(scratch.root/'allowed.txt'))
         deny_reads = {
             'external_home':external_home/'external.txt', 'fake_auth_layout':external_home/'.codex/auth.json',
@@ -204,7 +242,7 @@ def run_codex_host_qualification(*, codex_binary: Path, codex_launcher: Path,
         results['review_process_cleanup'] &= native_cleanup
         initialization['owned_process_cleanup'] = native_cleanup
         paths = initialization['executable_paths']
-        results['review_native_system_bwrap'] = '/usr/bin/bwrap' in paths and '/proc/self/fd/3' not in paths
+        results['review_native_system_bwrap'] = launch['bwrap_path'] in paths and '/usr/bin/bwrap' not in paths and '/proc/self/fd/3' not in paths
         _write(authority/'native-initialization.json',json.dumps(initialization,indent=2))
         _write(authority/'probe-observations.json',json.dumps(observations,indent=2))
         _write(authority/'execution-context.json',json.dumps(capture_context(),indent=2))
@@ -215,6 +253,7 @@ def run_codex_host_qualification(*, codex_binary: Path, codex_launcher: Path,
         now = datetime.now(UTC)
         record = {
             'qualification_version':CODEX_QUALIFICATION_VERSION,'adapter_alias':adapter_alias,
+            'operation_scope':'offline_contained_checks',
             'codex_version':actual_version,'codex_binary_sha256':binary_hash,'codex_launcher_sha256':launcher_hash,
             'os':platform.freedesktop_os_release().get('PRETTY_NAME',platform.system()),'kernel':platform.release(),
             'sandbox_backend':'bubblewrap','permission_profile_hash':permission_profile_bundle_sha256(hashes),

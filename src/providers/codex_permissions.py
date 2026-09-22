@@ -7,6 +7,8 @@ Runtime profile rendering and host qualification are added in later checkpoints.
 
 from __future__ import annotations
 
+from .codex_launch import APPROVED_BWRAP
+
 import json
 import os
 import shutil
@@ -221,6 +223,7 @@ def permission_policy_sha256(
     filesystem: dict[str, Any] = {
         ":root": "deny",
         ":minimal": "read",
+        APPROVED_BWRAP: "read",
         ":tmpdir": "deny",
         ":slash_tmp": "deny",
         ":workspace_roots": workspace_rules,
@@ -303,6 +306,7 @@ def build_permission_profile(
     filesystem: dict[str, Any] = {
         ":root": "deny",
         ":minimal": "read",
+        APPROVED_BWRAP: "read",
         ":tmpdir": "deny",
         ":slash_tmp": "deny",
         ":workspace_roots": workspace_rules,

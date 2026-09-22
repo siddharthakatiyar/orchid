@@ -8,6 +8,7 @@ import fcntl
 from hashlib import sha256
 import json
 import os
+from providers.codex_launch import CODEX_PARENT_PATH, observe_parent_launch
 from pathlib import Path
 import resource
 import time
@@ -75,7 +76,7 @@ def run_case(root, home, account, status, *, denied=(), before_cleanup=False):
         on_completion=complete, on_observation=observe)
     context = ProcessJournalContext(control_plane_invocation_id=source.operation_id, selected_snapshot_id=source.sha256)
     handle = runner.start(('/usr/bin/python3', '-I', '-S', str(wrapper)), cwd=Path(source.directory),
-        timeout_seconds=40, environment={'HOME':str(home),'CODEX_HOME':str(account),'PATH':'/usr/bin:/bin','LC_ALL':'C.UTF-8'},
+        timeout_seconds=40, environment={'HOME':str(home),'CODEX_HOME':str(account),'PATH':CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8'},
         inherit_ambient_environment=False, run_id=source.operation_id, stdin_path=prompt, journal_context=context)
     try:
         while runner.poll(handle) is None: time.sleep(.02)
@@ -99,6 +100,7 @@ def run_case(root, home, account, status, *, denied=(), before_cleanup=False):
 
 
 def run(root, real=False):
+    observe_parent_launch()
     root.mkdir(mode=0o700)
     if real:
         home=Path('/home/<USER>');account=home/'.codex'

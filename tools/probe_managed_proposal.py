@@ -8,6 +8,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import json
+from providers.codex_launch import CURRENT_OFFLINE_QUALIFICATION
 from pathlib import Path
 import platform
 import sqlite3
@@ -85,7 +86,7 @@ def native_trial_evidence(operation, evidence_root):
 
 
 def run(root, evidence_root, case):
-    qualification = Path('docs/phase2a3d_codex_containment_qualification.json').resolve()
+    qualification = CURRENT_OFFLINE_QUALIFICATION.resolve()
     native_evidence = json.loads(qualification.read_text())
     native = Path(native_evidence['launch_binding']['codex_binary_path'])
     operation = prepared(root, None, mode=case, qualify=False, timeout=90, managed=True, native_binary=native)

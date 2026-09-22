@@ -10,13 +10,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
-from .codex_launch import observe_parent_launch
+from .codex_launch import observe_parent_launch, HISTORICAL_LAUNCH_FIELDS, CURRENT_LAUNCH_FIELDS
 from types import MappingProxyType
 from typing import Any, Mapping
 
 
 CODEX_QUALIFICATION_VERSION = 1
-CODEX_PROBE_SUITE_VERSION = "phase2a3d-parent-launch-v3"
+CODEX_PROBE_SUITE_VERSION = "phase2c2-reviewed-helper-v4"
 
 MANAGED_PROPOSAL_PROBE_SUITE = 'phase2b2-b3-managed-transport-v1'
 
@@ -24,7 +24,7 @@ MANAGED_PROPOSAL_PROBE_SUITE = 'phase2b2-b3-managed-transport-v1'
 def managed_proposal_code_binding():
     """Bind the exercised transport/launcher/parser/runtime implementations."""
     root = Path(__file__).parents[1]
-    names = ('execution/process/managed.py', 'execution/process/managed_launcher.py',
+    names = ('providers/codex_launch.py', 'providers/codex_host_qualification.py', 'execution/process/managed.py', 'execution/process/managed_launcher.py',
              'execution/process/managed_transport.py', 'providers/codex_cli.py',
              'providers/codex_proposal.py', 'providers/codex_failure_diagnostics.py', 'providers/codex_smoke.py',
              'providers/codex_account_runtime.py', 'providers/codex_runtime_retirement.py',
@@ -294,7 +294,7 @@ READ_ONLY_LAUNCH_PROBES = READ_ONLY_REQUIRED_PROBES + (
     "review_protected_path_creation_denied",
     "review_inherited_fake_credential_absent", "review_parent_process_credential_unavailable",
     "review_agent_environment_absent", "review_process_cleanup",
-    "review_native_initialization", "review_native_system_bwrap",
+    "review_native_initialization", "review_native_system_bwrap", "review_native_policy_attachment",
 )
 
 
@@ -345,12 +345,15 @@ class CodexContainmentQualification:
     real_auth_store_opened: bool
     credential_values_inspected: bool
     launch_binding: Mapping[str, str] | None = None
+    operation_scope: str = "historical"
 
     def __post_init__(self) -> None:
+        if self.operation_scope not in {"historical", "offline_contained_checks"}:
+            raise ValueError("qualification operation scope invalid")
         if self.launch_binding is not None:
-            fields = {"parent_path", "bwrap_path", "bwrap_version", "bwrap_sha256",
-                      "codex_binary_path", "codex_launcher_path"}
-            if (not isinstance(self.launch_binding, Mapping) or set(self.launch_binding) != fields
+            fields = HISTORICAL_LAUNCH_FIELDS | {"codex_binary_path", "codex_launcher_path"}
+            current_fields = CURRENT_LAUNCH_FIELDS | {"codex_binary_path", "codex_launcher_path"}
+            if (not isinstance(self.launch_binding, Mapping) or set(self.launch_binding) not in (fields, current_fields)
                     or any(not isinstance(v, str) or not v for v in self.launch_binding.values())):
                 raise ValueError("launch binding is malformed")
             object.__setattr__(self, "launch_binding", MappingProxyType(dict(self.launch_binding)))
@@ -438,7 +441,7 @@ class CodexContainmentQualification:
             "real_auth_store_opened",
             "credential_values_inspected",
         }
-        if set(value) not in (required, required | {"launch_binding"}):
+        if set(value) not in (required, required | {"launch_binding"}, required | {"launch_binding", "operation_scope"}):
             raise ValueError("qualification evidence fields are not exact")
         profile_hashes = value["permission_profile_hashes"]
         probe_results = value["probe_results"]
@@ -480,6 +483,10 @@ class CodexContainmentQualification:
     def probes_consistent(self) -> bool:
         write = all(self.probe_results.get(name) is True for name in WORKSPACE_REQUIRED_PROBES)
         required_read = READ_ONLY_LAUNCH_PROBES if self.launch_binding is not None else READ_ONLY_REQUIRED_PROBES
+        if self.launch_binding is not None and self.probe_suite_version == 'phase2a3d-parent-launch-v3':
+            # Interpret its original probe set, but current evaluation still rejects
+            # the old suite/launch bindings. Never retrofit new probes into old receipts.
+            required_read = tuple(n for n in READ_ONLY_LAUNCH_PROBES if n != 'review_native_policy_attachment')
         read = all(self.probe_results.get(name) is True for name in required_read)
         return all(
             (
@@ -504,9 +511,9 @@ class CodexQualificationFacts:
 
     def __post_init__(self) -> None:
         if self.launch_binding is not None:
-            fields = {"parent_path", "bwrap_path", "bwrap_version", "bwrap_sha256",
-                      "codex_binary_path", "codex_launcher_path"}
-            if (not isinstance(self.launch_binding, Mapping) or set(self.launch_binding) != fields
+            fields = HISTORICAL_LAUNCH_FIELDS | {"codex_binary_path", "codex_launcher_path"}
+            current_fields = CURRENT_LAUNCH_FIELDS | {"codex_binary_path", "codex_launcher_path"}
+            if (not isinstance(self.launch_binding, Mapping) or set(self.launch_binding) not in (fields, current_fields)
                     or any(not isinstance(v, str) or not v for v in self.launch_binding.values())):
                 raise ValueError("launch binding is malformed")
             object.__setattr__(self, "launch_binding", MappingProxyType(dict(self.launch_binding)))
@@ -550,9 +557,12 @@ def evaluate_qualification(
     billing_mode: str,
     permission_profile: str,
     now: datetime | None = None,
+    operation_scope: str = "model_dispatch",
 ) -> tuple[bool, str | None]:
     """Bind readiness to exact current host, profile, role, and billing facts."""
 
+    if evidence.operation_scope == "offline_contained_checks" and operation_scope != "offline_contained_checks":
+        return False, "codex_qualification_offline_only"
     if billing_mode != "subscription":
         return False, "codex_api_execution_disabled"
     checks = (

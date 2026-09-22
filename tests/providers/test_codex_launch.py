@@ -21,44 +21,28 @@ from tests.providers.test_codex_containment_qualification import _evidence, _eva
 
 @pytest.fixture
 def fake_bwrap(monkeypatch):
-    data = b'fake-system-bubblewrap'
-    monkeypatch.setattr(launch, 'APPROVED_BWRAP_SHA256', sha256(data).hexdigest())
-    monkeypatch.setattr(Path, 'resolve', lambda self, **kw: Path('/usr/bin') if str(self) == '/bin' else self)
-    monkeypatch.setattr(Path, 'is_symlink', lambda self: False)
-    def metadata(path, **kwargs):
-        return SimpleNamespace(st_uid=0, st_mode=(stat.S_IFREG | 0o755) if str(path) == '/usr/bin/bwrap' else (stat.S_IFDIR | 0o755))
-    monkeypatch.setattr(Path, 'stat', metadata)
-    monkeypatch.setattr(Path, 'read_bytes', lambda self: data)
-    monkeypatch.setattr(launch.os, 'access', lambda *args: True)
-    def no_capabilities(*args):
-        raise OSError(errno.ENODATA, 'no capabilities')
-    monkeypatch.setattr(launch.os, 'getxattr', no_capabilities)
-    def which(name, *, path):
-        assert name == 'bwrap' and path == '/usr/bin:/bin'
-        return '/usr/bin/bwrap'
-    monkeypatch.setattr(launch.shutil, 'which', which)
-    def version(argv, **kwargs):
-        assert argv == ['/usr/bin/bwrap', '--version']
-        assert kwargs['env'] == {'PATH':'/usr/bin:/bin'}
-        return SimpleNamespace(stdout='bubblewrap 0.11.1\n')
-    monkeypatch.setattr(launch.subprocess, 'run', version)
-    return metadata
+    # Pure observer fixture; real no-follow file validation is exercised separately.
+    monkeypatch.setattr(launch, '_trusted_directory', lambda path: None)
+    monkeypatch.setattr(launch, '_exact_file', lambda path, expected, size, mode: expected)
+    monkeypatch.setattr(launch.shutil, 'which', lambda name, *, path: launch.APPROVED_BWRAP)
+    monkeypatch.setattr(launch.subprocess, 'run', lambda *a, **kw: SimpleNamespace(stdout=launch.APPROVED_BWRAP_VERSION+'\n'))
+    return None
 
 
 def test_reviewed_parent_path_overrides_hostile_or_missing_environment(monkeypatch):
     engine = CodexEngineConfig(binary_path=Path('/pinned/codex'), version_constraint=None,
                                auth_kind='local_account',parent_home_path=Path('/account-home'))
     monkeypatch.delenv('PATH', raising=False)
-    assert build_codex_parent_environment(engine,{}) == {'HOME':'/account-home','PATH':'/usr/bin:/bin'}
+    assert build_codex_parent_environment(engine,{}) == {'HOME':'/account-home','PATH':launch.CODEX_PARENT_PATH}
     monkeypatch.setenv('PATH','.:/worker/bin:/home/user/bin')
     child = {'PATH':'.:/worker/bin','HOME':'/worker','CODEX_HOME':'/worker',
              'OPENAI_API_KEY':'fake','SSH_AUTH_SOCK':'fake','ORCHID_SELECTED_SNAPSHOT_ID':'snapshot'}
-    assert build_codex_parent_environment(engine,child) == {'HOME':'/account-home','PATH':'/usr/bin:/bin'}
+    assert build_codex_parent_environment(engine,child) == {'HOME':'/account-home','PATH':launch.CODEX_PARENT_PATH}
 
 
 def test_approved_resolution_ignores_ambient_path(fake_bwrap,monkeypatch):
     monkeypatch.setenv('PATH','/worker/bin:.')
-    assert launch.observe_parent_launch()['bwrap_path'] == '/usr/bin/bwrap'
+    assert launch.observe_parent_launch()['bwrap_path'] == launch.APPROVED_BWRAP
 
 
 @pytest.mark.parametrize('path',['',':/usr/bin','/tmp:/usr/bin','/usr/bin:/bin:','/bin:/usr/bin'])
@@ -73,17 +57,20 @@ def test_missing_or_shadowed_helper_cannot_fall_back(fake_bwrap,monkeypatch,sele
 
 
 def test_changed_binary_hash_rejected(fake_bwrap,monkeypatch):
-    monkeypatch.setattr(Path,'read_bytes',lambda self:b'changed')
+    def changed(*args): raise ValueError('native dependency identity changed')
+    monkeypatch.setattr(launch,'_exact_file',changed)
     with pytest.raises(ValueError,match='identity changed'): launch.observe_parent_launch()
 
 
 def test_writable_search_directory_rejected(fake_bwrap,monkeypatch):
-    monkeypatch.setattr(Path,'stat',lambda p,**kw: SimpleNamespace(st_uid=1000,st_mode=stat.S_IFDIR|0o777) if str(p)=='/usr/bin' else fake_bwrap(p))
+    def unsafe(*args): raise ValueError('unsafe executable search path')
+    monkeypatch.setattr(launch,'_trusted_directory',unsafe)
     with pytest.raises(ValueError,match='search path'): launch.observe_parent_launch()
 
 
 def test_file_capabilities_rejected(fake_bwrap,monkeypatch):
-    monkeypatch.setattr(launch.os,'getxattr',lambda *args:b'capabilities')
+    def unsafe(*args): raise ValueError('native dependency file capabilities are unreviewed')
+    monkeypatch.setattr(launch,'_exact_file',unsafe)
     with pytest.raises(ValueError,match='capabilities'): launch.observe_parent_launch()
 
 
@@ -121,8 +108,8 @@ def test_host_probe_requires_reached_operation(tmp_path,monkeypatch,code,stdout,
             return SimpleNamespace(pid=123,pgid=123)
         def wait(self,handle):return SimpleNamespace(exit_code=code,stdout_path=out)
     monkeypatch.setattr('providers.codex_smoke.live_process_group_members',lambda pgid:())
-    profile=SimpleNamespace(worktree_path=tmp_path,config_overrides=(),name='orchid_read_only_v1')
-    result=_python(Path('/fake/codex'),profile,'pass',environment={'PATH':'/usr/bin:/bin'},runner=Runner(),name='probe',observations={})
+    profile=SimpleNamespace(worktree_path=tmp_path,config_overrides=(),name='orchid_read_only_v1',shell_environment={'PATH':'/usr/bin:/bin'})
+    result=_python(Path('/fake/codex'),profile,'pass',environment={'PATH':launch.CODEX_PARENT_PATH},runner=Runner(),name='probe',observations={})
     assert result==expected
     assert _denied(result) is (expected==77)
 

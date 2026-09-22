@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import socket
+from providers.codex_launch import CURRENT_OFFLINE_QUALIFICATION
 from pathlib import Path
 import time
 from types import SimpleNamespace
@@ -24,7 +25,7 @@ def main(root, selected=None):
     (source/'greeting.py').write_text('generated greeting\n')
     write_record(authority/'sentinel',{'generated':True})
     write_record(root/'fake-home/auth.json',{'generated_fake_auth':True})
-    binary=Path(json.loads(Path('docs/phase2a3d_codex_containment_qualification.json').read_text())['launch_binding']['codex_binary_path'])
+    binary=Path(json.loads(CURRENT_OFFLINE_QUALIFICATION.read_text())['launch_binding']['codex_binary_path'])
     expected='56ef98ab4032d317ab26e9b5e5a175650717351edb16ed9cde0cb6d1734d62da'
     assert sha256_file(binary)==expected
     scratch=CodexInvocationScratch.create(scratch_base=root/'scratch',invocation_id='candidate',worktree_path=source)

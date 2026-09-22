@@ -1,4 +1,5 @@
 """Installed non-generation command and apply-patch containment over bound scaffolds."""
+from providers.codex_launch import CODEX_PARENT_PATH, observe_parent_launch
 from pathlib import Path
 import json
 import time
@@ -16,6 +17,7 @@ from providers.codex_status_wrapper import NATIVE_BINARY,NATIVE_SHA256
 
 
 def run(root):
+    observe_parent_launch()
     inputs,source=prepare_candidate_fixture(root,operation_id='scaffold-probe',mount_scaffolds=True)
     layout=load(inputs,source,required=True)
     home=root/'home';home.mkdir(mode=0o700)
@@ -60,7 +62,7 @@ print(json.dumps({'denials':results,'native_edit_positive':True,'mounts':mounts}
         runner=ManagedProcessRunner(inputs.authority/'jobs',source_manifest_sha256=source.sha256,
             on_intent=lambda i,p:None,on_completion=lambda r,p:None)
         handle=runner.start(command,cwd=Path(source.directory),timeout_seconds=30,
-            environment={'HOME':str(home),'CODEX_HOME':str(runtime),'PATH':'/usr/bin:/bin','LC_ALL':'C.UTF-8'},
+            environment={'HOME':str(home),'CODEX_HOME':str(runtime),'PATH':CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8'},
             inherit_ambient_environment=False,run_id=op,stdin_path=None,journal_context=ProcessJournalContext(op,source.sha256))
         try:
             while runner.poll(handle) is None:time.sleep(.01)

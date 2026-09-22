@@ -50,7 +50,7 @@ if mount_scaffolds:
     assert all(Path(n).is_dir() and not list(Path(n).iterdir()) for n in ('.git','.agents','.codex'))
 else:
     assert not Path('.git').exists()
-assert os.environ['PATH'] == '/usr/bin:/bin'
+assert os.environ['PATH'] == '/opt/orchid/bubblewrap/0.12.0/bin:/usr/bin:/bin'
 final = Path(option('--output-last-message'))
 intent_path = next((final.parents[2] / 'manifests').glob('*-proposal-intent.json'))
 intent = json.loads(intent_path.read_text())

@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 import os
+from providers.codex_launch import CURRENT_OFFLINE_QUALIFICATION
 from pathlib import Path
 import time
 
@@ -27,7 +28,7 @@ from supervisor.demo import UPDATED_IMPLEMENTATION
 def run(root, *, native=False, case='good'):
     inputs, source = prepare_candidate_fixture(root, operation_id='transport-' + case)
     authority = inputs.authority
-    native_binary = Path(json.loads(Path('docs/phase2a3d_codex_containment_qualification.json').read_text())['launch_binding']['codex_binary_path'])
+    native_binary = Path(json.loads(CURRENT_OFFLINE_QUALIFICATION.read_text())['launch_binding']['codex_binary_path'])
     pinned = '56ef98ab4032d317ab26e9b5e5a175650717351edb16ed9cde0cb6d1734d62da'
     runtime = Path(source.directory).parent / 'runtime'
     binding = prepare_codex_runtime(runtime, native_binary, pinned)

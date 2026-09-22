@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+from providers.codex_launch import CURRENT_OFFLINE_QUALIFICATION
 from pathlib import Path
 import stat
 import time
@@ -35,7 +36,7 @@ def objects(root):
 def main(root, cases):
     root.mkdir(mode=0o700)
     controller_mask=mask();summary={}
-    binary=Path(json.loads(Path('docs/phase2a3d_codex_containment_qualification.json').read_text())['launch_binding']['codex_binary_path'])
+    binary=Path(json.loads(CURRENT_OFFLINE_QUALIFICATION.read_text())['launch_binding']['codex_binary_path'])
     expected='56ef98ab4032d317ab26e9b5e5a175650717351edb16ed9cde0cb6d1734d62da'
     for case in cases:
         inputs,source=prepare_candidate_fixture(root/case,operation_id='runtime-'+case)

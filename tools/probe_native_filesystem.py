@@ -6,6 +6,7 @@ is Orchid's existing ManagedProcessRunner; no new execution service is installed
 """
 import base64
 import json
+from providers.codex_launch import CODEX_PARENT_PATH, observe_parent_launch
 from pathlib import Path
 import time
 
@@ -35,6 +36,7 @@ def context(profile):
 
 
 def run(inputs,source,profile,home,runtime):
+    observe_parent_launch()
     sandbox=context(profile)
     source_root=Path(source.directory)
     operations=[]
@@ -89,7 +91,7 @@ print(json.dumps({'operations':results,'native_exit':0,'transport':'stdio','infe
     runner=ManagedProcessRunner(inputs.authority/'jobs',source_manifest_sha256=source.sha256,
         on_intent=lambda i,p:None,on_completion=lambda r,p:None)
     handle=runner.start(('/usr/bin/python3','-I','-S',str(wrapper)),cwd=source_root,timeout_seconds=40,
-        environment={'HOME':str(home),'CODEX_HOME':str(runtime),'PATH':'/usr/bin:/bin','LC_ALL':'C.UTF-8'},
+        environment={'HOME':str(home),'CODEX_HOME':str(runtime),'PATH':CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8'},
         inherit_ambient_environment=False,run_id=op,stdin_path=None,journal_context=ProcessJournalContext(op,source.sha256))
     try:
         while runner.poll(handle) is None:time.sleep(.01)

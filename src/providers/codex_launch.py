@@ -1,59 +1,119 @@
-"""Reviewed Codex parent executable search policy for the qualified Linux route."""
+"""Exact reviewed native dependency; observation never grants workload readiness.
+
+The maintenance enum is accepted only by fixed non-generation qualification.
+Normal operations still require their applicable, current qualification record.
+Historical launch bindings are data, not alternate executable selections.
+"""
 from __future__ import annotations
 
+from enum import Enum
 import hashlib
-import errno
+import json
 import os
+from pathlib import Path
 import shutil
 import stat
 import subprocess
-from pathlib import Path
-
-CODEX_PARENT_PATH = '/usr/bin:/bin'
-APPROVED_BWRAP = '/usr/bin/bwrap'
-APPROVED_BWRAP_SHA256 = '0abea81db798ebf6b4742ac0664802d97521547a353c2a0dbdc21d76cbbfd2c0'
-APPROVED_BWRAP_VERSION = 'bubblewrap 0.11.1'
 
 
-def observe_parent_launch(parent_path: str = CODEX_PARENT_PATH) -> dict[str, str]:
-    """Non-privileged, fail-closed observation; never fall back to bundled Bubblewrap."""
+class ReviewedQualificationCandidate(Enum):
+    BUBBLEWRAP_012 = 'orchid-bubblewrap-0.12.0'
+
+
+REVIEWED_CANDIDATE = ReviewedQualificationCandidate.BUBBLEWRAP_012
+CODEX_PARENT_PATH = '/opt/orchid/bubblewrap/0.12.0/bin:/usr/bin:/bin'
+APPROVED_BWRAP = '/opt/orchid/bubblewrap/0.12.0/bin/bwrap'
+APPROVED_BWRAP_SHA256 = '4d53f83968b8af3e6385dd9f734d136496d9e7907a9a45a5a8897450b5cca9c0'
+APPROVED_BWRAP_VERSION = 'bubblewrap 0.12.0'
+APPROVED_POLICY = '/etc/apparmor.d/orchid-bwrap-012'
+APPROVED_POLICY_SHA256 = 'c88b1d59760d55e168e88c41b55537dded7a546f5a9795b2e6a60597140519a4'
+CURRENT_OFFLINE_QUALIFICATION = Path(__file__).resolve().parents[2] / 'docs/phase2c2_installed_helper_qualification.json'
+HISTORICAL_LAUNCH_FIELDS = frozenset({'parent_path', 'bwrap_path', 'bwrap_version', 'bwrap_sha256'})
+CURRENT_LAUNCH_FIELDS = HISTORICAL_LAUNCH_FIELDS | {'bwrap_policy_path', 'bwrap_policy_sha256', 'launch_policy_sha256', 'launch_implementation_sha256'}
+
+
+def require_ordinary_controller():
+    if os.getuid() != 1000 or os.geteuid() != 1000 or os.getgid() != 1000 or os.getegid() != 1000:
+        raise ValueError('native controller requires ordinary Orchid UID/GID 1000')
+
+
+def launch_policy_sha256():
+    return hashlib.sha256(json.dumps({'version': 'orchid-native-selection/v1',
+        'candidate': REVIEWED_CANDIDATE.value, 'path': APPROVED_BWRAP,
+        'sha256': APPROVED_BWRAP_SHA256, 'policy': APPROVED_POLICY,
+        'policy_sha256': APPROVED_POLICY_SHA256, 'parent_path': CODEX_PARENT_PATH,
+        'host_uid': 1000, 'host_gid': 1000, 'fallback': False,
+        'normal_authority': 'applicable_current_qualification'}, sort_keys=True).encode()).hexdigest()
+
+
+def launch_implementation_sha256():
+    root = Path(__file__).parents[1]
+    names = ('providers/codex_launch.py', 'providers/codex_cli.py',
+             'providers/codex_permissions.py', 'providers/codex_host_qualification.py',
+             'providers/codex_qualification.py', 'providers/codex_startup_diagnostic.py',
+             'execution/candidate_contained.py', 'execution/process/runner.py')
+    return hashlib.sha256(json.dumps({n: hashlib.sha256((root/n).read_bytes()).hexdigest()
+                                     for n in names}, sort_keys=True).encode()).hexdigest()
+
+
+def _trusted_directory(path):
+    for p in (path, *path.parents):
+        info = p.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or info.st_mode & 0o6022):
+            raise ValueError('unsafe executable search path')
+
+
+def _exact_file(path, expected, size, mode):
+    path = Path(path)
+    _trusted_directory(path.parent)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                or stat.S_IMODE(info.st_mode) != mode or info.st_size != size or info.st_nlink != 1):
+            raise ValueError('unsafe native dependency identity')
+        if 'security.capability' in os.listxattr(fd):
+            raise ValueError('native dependency file capabilities are unreviewed')
+        with os.fdopen(os.dup(fd), 'rb') as stream:
+            data = stream.read(size + 1)
+        after = os.fstat(fd)
+        fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns', 'st_mode', 'st_uid', 'st_gid')
+        if (any(getattr(info,k) != getattr(after,k) for k in fields)
+                or (path.lstat().st_dev, path.lstat().st_ino) != (info.st_dev, info.st_ino)
+                or hashlib.sha256(data).hexdigest() != expected):
+            raise ValueError('native dependency identity changed')
+        return hashlib.sha256(data).hexdigest()
+    finally:
+        os.close(fd)
+
+
+def observe_parent_launch(parent_path: str = CODEX_PARENT_PATH, *,
+                          candidate: ReviewedQualificationCandidate | None = None) -> dict[str, str]:
+    """Observe the exact reviewed selection, not qualification or model permission."""
+    require_ordinary_controller()
+    if candidate is not None and candidate is not REVIEWED_CANDIDATE:
+        raise ValueError('unreviewed qualification candidate')
     if parent_path != CODEX_PARENT_PATH:
         raise ValueError('unreviewed Codex parent PATH')
     for location in parent_path.split(':'):
         original = Path(location)
-        if original.is_symlink() and original.lstat().st_uid != 0:
-            raise ValueError('untrusted search path link')
-        resolved = original.resolve(strict=True)
-        for directory in (resolved, *resolved.parents):
-            metadata = directory.stat()
-            if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022:
-                raise ValueError('writable executable search path')
-    selected = shutil.which('bwrap', path=parent_path)
-    if selected is None or str(Path(selected).resolve(strict=True)) != APPROVED_BWRAP:
-        raise ValueError('approved Bubblewrap unavailable')
-    path = Path(selected)
-    metadata = path.stat()
-    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0
-            or metadata.st_mode & 0o6022 or not os.access(path, os.X_OK)):
-        raise ValueError('unsafe Bubblewrap executable')
-    try:
-        capabilities = os.getxattr(path, 'security.capability')
-    except OSError as error:
-        if error.errno not in {errno.ENODATA, errno.ENOTSUP}:
-            raise ValueError('Bubblewrap capabilities unavailable') from error
-    else:
-        if capabilities:
-            raise ValueError('Bubblewrap file capabilities are unreviewed')
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    if digest != APPROVED_BWRAP_SHA256:
-        raise ValueError('Bubblewrap identity changed')
-    try:
-        completed = subprocess.run([str(path), '--version'], env={'PATH': parent_path},
-                                   capture_output=True, text=True, timeout=5, check=True)
-    except subprocess.SubprocessError as error:
-        raise ValueError('Bubblewrap version unavailable') from error
-    version = completed.stdout.strip()
-    if version != APPROVED_BWRAP_VERSION:
+        # Ubuntu's root-owned /bin -> usr/bin is the only reviewed search alias.
+        if original.is_symlink():
+            if str(original) != '/bin' or original.lstat().st_uid != 0 or original.resolve(strict=True) != Path('/usr/bin'):
+                raise ValueError('untrusted search path link')
+            original = Path('/usr/bin')
+        _trusted_directory(original)
+    digest = _exact_file(APPROVED_BWRAP, APPROVED_BWRAP_SHA256, 97568, 0o755)
+    policy_digest = _exact_file(APPROVED_POLICY, APPROVED_POLICY_SHA256, 3223, 0o644)
+    if shutil.which('bwrap', path=parent_path) != APPROVED_BWRAP:
+        raise ValueError('approved Bubblewrap unavailable; fallback prohibited')
+    completed = subprocess.run([APPROVED_BWRAP, '--version'], env={'PATH': parent_path},
+                               capture_output=True, text=True, timeout=5, check=True)
+    if completed.stdout.strip() != APPROVED_BWRAP_VERSION:
         raise ValueError('Bubblewrap version changed')
     return {'parent_path': parent_path, 'bwrap_path': APPROVED_BWRAP,
-            'bwrap_sha256': digest, 'bwrap_version': version}
+            'bwrap_sha256': digest, 'bwrap_version': completed.stdout.strip(),
+            'bwrap_policy_path': APPROVED_POLICY, 'bwrap_policy_sha256': policy_digest,
+            'launch_policy_sha256': launch_policy_sha256(),
+            'launch_implementation_sha256': launch_implementation_sha256()}

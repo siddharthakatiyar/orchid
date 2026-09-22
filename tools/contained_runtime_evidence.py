@@ -1,4 +1,5 @@
 """Reopen current, controller-owned offline check evidence before live issuance."""
+from providers.codex_launch import CURRENT_OFFLINE_QUALIFICATION
 from pathlib import Path
 
 from execution.candidate import CandidateFile, CandidateInputs
@@ -109,7 +110,7 @@ def build_offline_proof(root, transport, *, layout_proof=None, retirement_proof=
     from tools.probe_safe_account_status import fixture_toml
     root = Path(root)
     root.mkdir(mode=0o700)
-    qualification = Path('docs/phase2a3d_codex_containment_qualification.json').resolve()
+    qualification = CURRENT_OFFLINE_QUALIFICATION.resolve()
     qualified = read_record(qualification)
     native = Path(qualified['launch_binding']['codex_binary_path'])
     launcher = Path(qualified['launch_binding']['codex_launcher_path'])

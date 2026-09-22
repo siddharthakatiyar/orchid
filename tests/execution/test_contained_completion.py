@@ -2,6 +2,7 @@
 from dataclasses import replace
 import json
 import os
+from providers.codex_launch import CURRENT_OFFLINE_QUALIFICATION
 from pathlib import Path
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from execution.candidate_test_completion import load_stage, verify_contained_com
 from execution.process import LocalProcessRunner
 from providers.codex_smoke import inventory_codex_runtime
 
-QUALIFICATION = Path('docs/phase2a3d_codex_containment_qualification.json').resolve()
+QUALIFICATION = CURRENT_OFFLINE_QUALIFICATION.resolve()
 
 
 @pytest.fixture

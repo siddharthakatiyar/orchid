@@ -1,6 +1,8 @@
 """Codex proposal execution with qualified, explicitly scoped native activation."""
 from __future__ import annotations
 
+from .codex_launch import CODEX_PARENT_PATH
+
 import os
 import time
 from dataclasses import asdict, replace
@@ -176,7 +178,7 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
             "final_output_path": str(native_path), "command": list(command),
             "command_sha256": adapter.process_runner._command_sha256(command),
             "source_directory": source.directory, "scratch_directory": str(scratch.root),
-            "parent_path": "/usr/bin:/bin"}
+            "parent_path": CODEX_PARENT_PATH}
         assignment = inputs.store.get_artifact(inputs._artifact_id(source.operation_id, 'assignment'))
         if assignment is not None:
             inputs.verify_record(source.operation_id, 'assignment', assignment['payload'])

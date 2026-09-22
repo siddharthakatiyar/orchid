@@ -4,6 +4,7 @@ Uses the installed sandbox entrypoint and existing managed runner. It never
 invokes exec/generation, modifies retained trials, or treats observations as
 candidate admission. All fixtures, sentinels and runtime roots are generated.
 """
+from providers.codex_launch import CODEX_PARENT_PATH, observe_parent_launch
 from pathlib import Path
 from types import SimpleNamespace
 import errno
@@ -42,6 +43,7 @@ def metadata(source):
 
 
 def run(root, case, *, resist_term=False):
+    observe_parent_launch()
     assert case in ('prepared', 'normal', 'timeout', 'cancel')
     assert sha256_file(NATIVE_BINARY) == PINNED
     root = Path(root).resolve(); root.mkdir(mode=0o700)
@@ -87,7 +89,7 @@ assert Path('workspace.txt').read_text() == 'generated sentinel\\n'
         handle = None
         try:
             handle = runner.start(command,cwd=source,timeout_seconds=20 if case=='timeout' else 30,
-                environment={'HOME':str(home),'CODEX_HOME':str(runtime),'PATH':'/usr/bin:/bin','LC_ALL':'C.UTF-8'},
+                environment={'HOME':str(home),'CODEX_HOME':str(runtime),'PATH':CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8'},
                 inherit_ambient_environment=False,run_id='metadata-'+case,stdin_path=None,
                 journal_context=ProcessJournalContext('metadata-'+case,'generated-metadata'))
             seen = False

@@ -1,5 +1,6 @@
 """Prospectively claimed offline worker handoffs; never provider generation."""
 import json
+from providers.codex_launch import CURRENT_OFFLINE_QUALIFICATION
 from pathlib import Path
 import tempfile
 from contextlib import contextmanager
@@ -20,7 +21,7 @@ from execution.candidate_proposal import run_candidate_proposal
 from supervisor.supervisor import TruthSliceSupervisor
 from tests.providers.test_candidate_proposal import prepared, CHECKS
 
-QUALIFICATION = Path('docs/phase2a3d_codex_containment_qualification.json').resolve()
+QUALIFICATION = CURRENT_OFFLINE_QUALIFICATION.resolve()
 EXECUTION = 'exec-TS-0001-1'
 
 

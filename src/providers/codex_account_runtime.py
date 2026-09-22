@@ -138,7 +138,7 @@ def validate_job_binding(binding, intent):
             or launch['cwd'] != binding['topology']['source']
             or environment.get('HOME') != binding['home']
             or environment.get('CODEX_HOME') != binding['root']
-            or environment.get('PATH') != '/usr/bin:/bin'
+            or environment.get('PATH') != binding['parent_launch']['parent_path']
             or set(environment) - {'HOME', 'CODEX_HOME', 'PATH', 'LC_ALL'}):
         raise ValueError('account_runtime_managed_launch_mismatch')
 

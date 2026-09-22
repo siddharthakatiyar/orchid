@@ -34,7 +34,7 @@ from execution.process import (
 )
 
 from .base import PreflightResult
-from .codex_launch import CODEX_PARENT_PATH
+from .codex_launch import CODEX_PARENT_PATH, require_ordinary_controller
 from .codex_permissions import (
     CodexInvocationScratch,
     CodexPermissionError,
@@ -1454,6 +1454,7 @@ class CodexCliAdapter:
     def _execute_cli_transport(self, *, command, cwd, timeout_seconds, invocation_id,
                      snapshot_id, prompt_path, child_environment, cancellation):
         """Shared native CLI transport; callers own operation-specific validation."""
+        require_ordinary_controller()
         environment = self._isolated_environment(child_environment)
         redaction_values = tuple(
             child_environment.get(name, "")
@@ -1678,7 +1679,7 @@ def build_codex_parent_environment(
     selected = set(engine_config.credential_env_refs)
     environment: dict[str, str] = {}
     for name, value in child_environment.items():
-        if name == "ORCHID_SELECTED_SNAPSHOT_ID":
+        if name == "ORCHID_SELECTED_SNAPSHOT_ID" or name.startswith(("CODEX_", "SANDBOX_")):
             continue
         if _SECRET_NAME.search(name) and name not in selected:
             continue

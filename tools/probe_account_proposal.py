@@ -5,6 +5,7 @@ and existing qualified contained checks. No native generation command is run.
 """
 import argparse
 from dataclasses import asdict, replace
+from providers.codex_launch import CURRENT_OFFLINE_QUALIFICATION, CODEX_PARENT_PATH
 from pathlib import Path
 import json
 
@@ -50,7 +51,7 @@ def run(root, transport_evidence, generated, case='good', *, layout_proof=None, 
     original = adapter.engine_config.binary_path.read_text()
     old = "Path('greeting.py').write_text(implementation)\nPath('test_greeting.py').write_text(tests)"
     new = ('import resource\nresource.setrlimit(resource.RLIMIT_CORE,(0,0))\n'
-        +f'assert subprocess.run({command!r},stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,timeout=35,env={{"HOME":os.environ["HOME"],"CODEX_HOME":os.environ["CODEX_HOME"],"PATH":"/usr/bin:/bin","LC_ALL":"C.UTF-8"}}).returncode==0')
+        +f'assert subprocess.run({command!r},stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,timeout=35,env={{"HOME":os.environ["HOME"],"CODEX_HOME":os.environ["CODEX_HOME"],"PATH":{CODEX_PARENT_PATH!r},"LC_ALL":"C.UTF-8"}}).returncode==0')
     assert old in original
     if retirement_proof is not None and case != 'no-native':
         from tools.probe_native_retirement import initialization_command, initialization_driver
@@ -84,7 +85,7 @@ def run(root, transport_evidence, generated, case='good', *, layout_proof=None, 
         adapter.process_runner.on_completion=complete
     evidence,decision=fixture_evidence(operation,transport_evidence)
     assert decision.status=='ready',decision
-    qualification=Path('docs/phase2a3d_codex_containment_qualification.json').resolve()
+    qualification=CURRENT_OFFLINE_QUALIFICATION.resolve()
     native_evidence=json.loads(qualification.read_text())
     checks=QualifiedFixtureRunner(inputs,qualification_path=qualification,binary=NATIVE_BINARY,
         launcher=Path(native_evidence['launch_binding']['codex_launcher_path']))

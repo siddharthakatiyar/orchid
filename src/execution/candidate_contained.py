@@ -64,7 +64,7 @@ class QualifiedFixtureRunner:
                                                codex_binary_path=self.binary, codex_launcher_path=self.launcher,
                                                permission_profile_hashes=hashes)
             ready, reason = evaluate_qualification(evidence, facts, lifecycle_role="review",
-                                                   billing_mode="subscription", permission_profile="orchid_read_only_v1")
+                                                   billing_mode="subscription", permission_profile="orchid_read_only_v1", operation_scope="offline_contained_checks")
             if not ready:
                 return CheckObservation(view.candidate_sha, view.sha256, check.sha256, "not_run", "not_run", reason)
             scratch = CodexInvocationScratch.create(scratch_base=runtime / "scratch",
@@ -100,7 +100,7 @@ class QualifiedFixtureRunner:
                                                   permission_profile_hashes=hashes)
             if (current != facts or read_trusted_file(self.qualification_path, 65536) != qualification_bytes
                     or not evaluate_qualification(evidence, current, lifecycle_role="review", billing_mode="subscription",
-                                                  permission_profile=profile.name)[0]):
+                                                  permission_profile=profile.name, operation_scope="offline_contained_checks")[0]):
                 raise ValueError("fixture_qualification_changed")
         except (ValueError, OSError, subprocess.SubprocessError):
             return CheckObservation(view.candidate_sha, view.sha256, check.sha256,
