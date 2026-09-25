@@ -39,10 +39,12 @@ def context(profile):
 
 def run(inputs,source,profile,home,runtime, *, staged_candidate=False, temp_targets=()):
     observe_parent_launch()
-    binary=NATIVE_BINARY
     if staged_candidate:
         from tools.probe_codex_descriptor_candidate import candidate_identity
         binary,_=candidate_identity()
+    else:
+        from providers.codex_launch import qualified_offline_native
+        binary,_=qualified_offline_native()
     sandbox=context(profile)
     from providers.codex_permissions import temp_mapping_record
     if profile.scratch.parent_tmp is not None:
@@ -127,7 +129,7 @@ print(json.dumps({'operations':results,'native_exit':0,'transport':'stdio','infe
         on_intent=lambda i,p:None,on_completion=lambda r,p:None)
     handle=runner.start(('/usr/bin/python3','-I','-S',str(wrapper)),cwd=source_root,timeout_seconds=40,
         environment={'HOME':str(home),'CODEX_HOME':str(runtime),'PATH':'/usr/bin:/bin' if staged_candidate else CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8',
-                     **({'TMPDIR':str(home/'tmp')} if staged_candidate else {})},
+                     'TMPDIR':str(profile.scratch.parent_tmp)},
         inherit_ambient_environment=False,run_id=op,stdin_path=None,journal_context=ProcessJournalContext(op,source.sha256))
     try:
         while runner.poll(handle) is None:time.sleep(.01)

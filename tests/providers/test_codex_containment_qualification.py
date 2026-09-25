@@ -9,7 +9,7 @@ import pytest
 
 from providers.codex_qualification import (
     CODEX_PROBE_SUITE_VERSION,
-    READ_ONLY_LAUNCH_PROBES as READ_ONLY_REQUIRED_PROBES,
+    COMBINED_OFFLINE_PROBES as READ_ONLY_REQUIRED_PROBES,
     WORKSPACE_REQUIRED_PROBES,
     CodexContainmentQualification,
     CodexQualificationFacts,

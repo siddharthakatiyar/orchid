@@ -1,6 +1,7 @@
 """Non-generation regression for the pinned standalone native metadata lifecycle."""
 from pathlib import Path
 import tempfile
+import os
 
 import pytest
 
@@ -9,9 +10,9 @@ from tools.probe_writer_metadata import run
 
 @pytest.mark.parametrize('case',['normal','timeout'])
 def test_native_protected_mounts_clean_after_managed_completion(case):
-    # Installed native bootstrap requires a private owner-home runtime. Keep failed
-    # fixtures available for inspection; never repair their directories or modes.
-    parent=Path(tempfile.mkdtemp(prefix='.orchid-metadata-regression-',dir=Path.home()))
+    # Keep failed fixtures available for inspection on the explicitly selected
+    # test filesystem (owner-home by default); never repair their modes or paths.
+    parent=Path(tempfile.mkdtemp(prefix='.orchid-metadata-regression-',dir=Path(os.environ.get("ORCHID_NATIVE_TEST_ROOT", str(Path.home())))))
     proof=run(parent/'probe',case)
     inside=proof['inside_events'][0]
     assert inside['python3']=='/usr/bin/python3' and inside['python_on_path'] is None

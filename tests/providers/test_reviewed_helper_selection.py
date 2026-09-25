@@ -163,6 +163,7 @@ def test_v3_record_retains_original_probe_interpretation():
 def test_failed_positive_startup_stops_matrix(tmp_path,monkeypatch):
     from providers import codex_host_qualification as host
     native=tmp_path/'native';native.write_bytes(b'fixture')
+    monkeypatch.setattr(host,'reviewed_offline_identity',lambda candidate:(native,sha256(native.read_bytes()).hexdigest()))
     monkeypatch.setattr(host,'observe_parent_launch',lambda **kw:{'parent_path':launch.CODEX_PARENT_PATH})
     monkeypatch.setattr(host.subprocess,'check_output',lambda *a,**kw:'codex-cli fixture\n')
     calls=[]
@@ -174,7 +175,7 @@ def test_failed_positive_startup_stops_matrix(tmp_path,monkeypatch):
     root=tmp_path/'qualification'
     with pytest.raises(ValueError,match='positive startup failed'):
         host.run_codex_host_qualification(codex_binary=native,codex_launcher=native,
-            qualification_root=root,adapter_alias='fixture',codex_version='codex-cli fixture',candidate=launch.REVIEWED_CANDIDATE)
+            qualification_root=root,adapter_alias='fixture',codex_version='codex-cli fixture',candidate=launch.REVIEWED_OFFLINE_CANDIDATE)
     assert calls==['review_workspace_read_allowed']
     assert not (root/'authority/qualification.json').exists()
     assert json.loads((root/'authority/qualification-failure.json').read_text())['matrix_run'] is False

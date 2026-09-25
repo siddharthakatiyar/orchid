@@ -108,8 +108,14 @@ def test_host_probe_requires_reached_operation(tmp_path,monkeypatch,code,stdout,
             return SimpleNamespace(pid=123,pgid=123)
         def wait(self,handle):return SimpleNamespace(exit_code=code,stdout_path=out)
     monkeypatch.setattr('providers.codex_smoke.live_process_group_members',lambda pgid:())
-    profile=SimpleNamespace(worktree_path=tmp_path,config_overrides=(),name='orchid_read_only_v1',shell_environment={'PATH':'/usr/bin:/bin'})
-    result=_python(Path('/fake/codex'),profile,'pass',environment={'PATH':launch.CODEX_PARENT_PATH},runner=Runner(),name='probe',observations={})
+    from providers.codex_permissions import CodexInvocationScratch, build_permission_profile
+    worktree = tmp_path/'worktree'; worktree.mkdir()
+    scratch = CodexInvocationScratch.create(scratch_base=tmp_path/'scratch',
+        invocation_id='probe', worktree_path=worktree)
+    binary = tmp_path/'codex'; binary.write_text('simulated probe runner')
+    profile = build_permission_profile(lifecycle_role='review', worktree_path=worktree,
+        scratch=scratch, trusted_runtime_paths=(binary,))
+    result=_python(binary,profile,'pass',environment={'PATH':launch.CODEX_PARENT_PATH},runner=Runner(),name='probe',observations={})
     assert result==expected
     assert _denied(result) is (expected==77)
 

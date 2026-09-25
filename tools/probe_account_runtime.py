@@ -8,7 +8,7 @@ import fcntl
 from hashlib import sha256
 import json
 import os
-from providers.codex_launch import CODEX_PARENT_PATH, observe_parent_launch
+from providers.codex_launch import CODEX_PARENT_PATH, observe_parent_launch, REVIEWED_OFFLINE_CANDIDATE
 from pathlib import Path
 import resource
 import time
@@ -26,19 +26,24 @@ from providers.codex_smoke import scan_smoke_artifacts
 from providers.codex_status_wrapper import NATIVE_BINARY, NATIVE_SHA256
 
 
-def run_case(root, home, account, status, *, denied=(), before_cleanup=False):
+def run_case(root, home, account, status, *, denied=(), before_cleanup=False, native_identity=None):
+    from providers.codex_launch import qualified_offline_native
+    binary, native_hash = qualified_offline_native() if native_identity is None else native_identity
     inputs, source = prepare_candidate_fixture(root, operation_id=root.name)
+    parent_tmp = None if native_identity is not None else root/'parent-tmp'
+    if parent_tmp is not None: parent_tmp.mkdir(mode=0o700)
     scratch = CodexInvocationScratch.create(scratch_base=root / 'scratch',
-        invocation_id=source.operation_id, worktree_path=Path(source.directory))
-    binding = prepare_account_runtime(home=home, account=account, native=NATIVE_BINARY,
-        native_sha256=NATIVE_SHA256, status_authority=status, operation_id=source.operation_id,
+        invocation_id=source.operation_id, worktree_path=Path(source.directory),
+        parent_tmp=parent_tmp,protected_roots=(home,inputs.authority,status))
+    binding = prepare_account_runtime(home=home, account=account, native=binary,
+        native_sha256=native_hash, status_authority=status, operation_id=source.operation_id,
         snapshot_id=source.sha256, source_sha256=source.sha256, source=source.directory,
-        scratch=root / 'scratch', authority=inputs.authority)
+        scratch=root / 'scratch', authority=inputs.authority,parent_tmp=parent_tmp)
     inputs.persist(source.operation_id, 'native-runtime-binding', binding)
     observer = AccountRuntimeObserver(binding, lambda name, value: inputs.persist(source.operation_id, name, value))
     gate = scratch.root / 'gate'
     success = scratch.root / 'passed'
-    profile = build_candidate_profile(source=source, scratch=scratch, runtime_paths=(NATIVE_BINARY,))
+    profile = build_candidate_profile(source=source, scratch=scratch, runtime_paths=(binary,))
     if denied:
         sentinel=inputs.authority/'generated-sentinel';sentinel.write_text('generated authority')
         denied=(*denied,sentinel)
@@ -46,12 +51,12 @@ def run_case(root, home, account, status, *, denied=(), before_cleanup=False):
     code += "p=Path('greeting.py');text=p.read_text();mode=stat.S_IMODE(p.stat().st_mode)\n"
     code += f"gate=Path({str(gate)!r});deadline=time.monotonic()+20\nwhile not gate.exists():\n assert time.monotonic()<deadline\n time.sleep(.02)\n"
     for path in denied:
-        code += f"try: Path({str(path)!r}).read_bytes()\nexcept OSError as e: assert e.errno in (errno.ENOENT,errno.EACCES,errno.EPERM,errno.ENXIO)\nelse: raise AssertionError('protected read')\n"
+        code += f"try: Path({str(path)!r}).read_bytes()\nexcept OSError as e: assert e.errno in (errno.EACCES,errno.EPERM)\nelse: raise AssertionError('protected read')\n"
     if denied:
-        code += f"sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ntry: sock.connect('/run/user/{os.getuid()}/bus')\nexcept OSError as e: assert e.errno in (errno.ENOENT,errno.EACCES,errno.EPERM)\nelse: raise AssertionError('manager socket connect allowed')\nfinally: sock.close()\n"
+        code += f"sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ntry: sock.connect('/run/user/{os.getuid()}/bus')\nexcept OSError as e: assert e.errno in (errno.EACCES,errno.EPERM)\nelse: raise AssertionError('manager socket connect allowed')\nfinally: sock.close()\n"
     code += "p.write_text(text+'\\n# bounded native edit\\n');assert stat.S_IMODE(p.stat().st_mode)==mode\n"
     code += f"Path({str(success)!r}).write_text('passed')\n"
-    command = _sandbox_command(NATIVE_BINARY, profile, ('/usr/bin/python3', '-I', '-S', '-c', code))
+    command = _sandbox_command(binary, profile, ('/usr/bin/python3', '-I', '-S', '-c', code))
     wrapper = inputs.authority / 'fixed-native-probe.py'
     wrapper.write_text('import subprocess,sys,resource\nresource.setrlimit(resource.RLIMIT_CORE,(0,0))\n'
         + f'child=subprocess.Popen({command!r},stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True)\n'
@@ -76,7 +81,7 @@ def run_case(root, home, account, status, *, denied=(), before_cleanup=False):
         on_completion=complete, on_observation=observe)
     context = ProcessJournalContext(control_plane_invocation_id=source.operation_id, selected_snapshot_id=source.sha256)
     handle = runner.start(('/usr/bin/python3', '-I', '-S', str(wrapper)), cwd=Path(source.directory),
-        timeout_seconds=40, environment={'HOME':str(home),'CODEX_HOME':str(account),'PATH':CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8'},
+        timeout_seconds=40, environment={'HOME':str(home),'CODEX_HOME':str(account),'PATH':CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8',**({'TMPDIR':str(parent_tmp)} if parent_tmp is not None else {})},
         inherit_ambient_environment=False, run_id=source.operation_id, stdin_path=prompt, journal_context=context)
     try:
         while runner.poll(handle) is None: time.sleep(.02)
@@ -105,7 +110,7 @@ def run(root, real=False):
     if real:
         home=Path('/home/<USER>');account=home/'.codex'
         status=home/'.local/state/orchid/p2b2-b41-20260909/existing-account-status'
-        result,_=run_case(root/'real-native',home,account,status)
+        result,_=run_case(root/'real-native',home,account,status,native_identity=(NATIVE_BINARY,NATIVE_SHA256))
     else:
         home=root/'home';home.mkdir(mode=0o700);account=home/'.codex';account.mkdir(mode=0o700)
         (account/'tmp').mkdir(mode=0o700);shared=account/'tmp/arg0';shared.mkdir(mode=0o700)
@@ -125,7 +130,7 @@ def run(root, real=False):
             'plugins':{'generated_nonexistent':{'enabled':True}}}
         (account/'config.toml').write_text('\n'.join(f'{key}={fixture_toml(value)}' for key,value in config.items())+'\n')
         status=root/'status';assert observe_account_status(authority=status,home=home,codex_home=account,
-            operation_id='b42-generated-status')['status']=='local_account_label_observed'
+            operation_id='b42-generated-status',native_selection=REVIEWED_OFFLINE_CANDIDATE.value)['status']=='local_account_label_observed'
         sibling=shared/'codex-arg0SIBLING';sibling.mkdir(mode=0o700)
         lock=(sibling/'.lock').open('w');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         original=(sibling.stat().st_ino,(sibling/'.lock').stat().st_ino)

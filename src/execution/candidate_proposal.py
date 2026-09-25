@@ -87,6 +87,12 @@ def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capab
         raise CandidateError("proposal_local_codex_route_unavailable")
     engine = replace(engine_config, artifact_base_path=inputs.authority / "native",
                      scratch_base_path=Path(source.directory).parent / "scratch")
+    from providers.codex_launch import REVIEWED_CODEX, qualified_offline_native
+    if engine.trusted_runtime_paths == (REVIEWED_CODEX,):
+        qualified_offline_native()
+        parent_tmp = Path(source.directory).parent / 'parent-tmp'
+        parent_tmp.mkdir(mode=0o700)
+        engine = replace(engine, parent_tmp_path=parent_tmp)
     if managed:
         from execution.process.managed import digest
         from execution.process.managed_transport import ManagedProcessRunner
@@ -108,7 +114,7 @@ def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capab
                 status_authority=account_status_authority, operation_id=source.operation_id,
                 snapshot_id=prepared.snapshot.snapshot_id, source_sha256=source.sha256,
                 source=source.directory, scratch=engine.scratch_base_path, authority=inputs.authority,
-                retirement_evidence=runtime_retirement_evidence)
+                retirement_evidence=runtime_retirement_evidence, parent_tmp=engine.parent_tmp_path)
             observer = AccountRuntimeObserver(binding,
                 lambda name, value: inputs.persist(source.operation_id, name, value), inputs=inputs, source=source)
         else:
@@ -149,7 +155,11 @@ def dry_run_candidate_proposal(operation):
     from providers.codex_proposal import build_candidate_profile
     config = operation.adapter.engine_config
     scratch = CodexInvocationScratch.create(scratch_base=config.scratch_base_path.parent / 'qualification-scratch',
-        invocation_id='dry-run', worktree_path=Path(operation.request.source.directory))
+        invocation_id='dry-run', worktree_path=Path(operation.request.source.directory),
+        parent_tmp=config.parent_tmp_path,
+        protected_roots=tuple(p for p in (config.parent_home_path, config.parent_codex_home_path, operation.request.inputs.authority)
+                            if p is not None and (p == config.parent_home_path or config.parent_home_path is None
+                                                  or config.parent_home_path not in p.parents)))
     try:
         profile = build_candidate_profile(source=operation.request.source, scratch=scratch,
                                            runtime_paths=config.trusted_runtime_paths)

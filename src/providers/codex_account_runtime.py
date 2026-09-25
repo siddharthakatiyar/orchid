@@ -18,7 +18,7 @@ from execution.process.runner import LocalProcessRunner
 from .codex_account_preflight import _directory
 from .codex_account_status import status_request, STATUS_POLICY, WRAPPER, _validate_normalized
 from .codex_launch import observe_parent_launch
-from .codex_status_wrapper import NATIVE_BINARY, NATIVE_SHA256
+from .codex_status_wrapper import NATIVE_BINARY, NATIVE_SHA256, selected_native
 from .codex_smoke import CODEX_RUNTIME_POLICY, codex_runtime_policy_sha256, approved_codex_runtime_reference
 
 ACCOUNT_MODE = 'persistent_account_v1'
@@ -51,8 +51,10 @@ def _binary(path, expected):
 def validate_status(authority, home, account, *, now=None):
     """Reuse B4.1 normalized observation with its exact managed and policy links."""
     authority = Path(authority)
-    request, _ = status_request(Path(home), Path(account))
     saved = _record(authority / 'request.json')
+    selection = saved.get('native_selection')
+    native, native_hash = selected_native(selection)
+    request, _ = status_request(Path(home), Path(account), native_selection=selection)
     policy = _record(authority / 'status-policy.json')
     observation = _record(authority / 'observation.json')
     normalized = _record(authority / 'job/stdout.log')
@@ -60,7 +62,7 @@ def validate_status(authority, home, account, *, now=None):
     if (saved != request or policy['policy'] != STATUS_POLICY
             or policy['wrapper_path'] != str(WRAPPER)
             or policy['wrapper_sha256'] != sha256(WRAPPER.read_bytes()).hexdigest()
-            or policy['native_binary'] != str(NATIVE_BINARY) or policy['native_sha256'] != NATIVE_SHA256
+            or policy['native_binary'] != str(native) or policy['native_sha256'] != native_hash
             or policy['command'] != ['login', 'status'] or policy['raw_output_persistence'] is not False
             or normalized['status'] != 'local_account_label_observed'
             or any(observation.get(k) != v for k, v in normalized.items())
@@ -88,7 +90,7 @@ def validate_status(authority, home, account, *, now=None):
 
 def prepare_account_runtime(*, home, account, native, native_sha256, status_authority,
                             operation_id, snapshot_id, source_sha256, source, scratch, authority,
-                            retirement_evidence=None):
+                            retirement_evidence=None, parent_tmp=None):
     request, mapping = status_request(Path(home), Path(account))
     status = validate_status(status_authority, home, account)
     if status['native_binary'] != str(native) or status['native_sha256'] != native_sha256:
@@ -103,6 +105,13 @@ def prepare_account_runtime(*, home, account, native, native_sha256, status_auth
     if retirement_evidence is not None:
         from .codex_runtime_retirement import qualify
         retirement['retirement_policy'] = qualify(retirement_evidence, native=native, native_sha256=native_sha256)
+    if parent_tmp is not None:
+        from .codex_permissions import _private_directory_identity
+        identity = _private_directory_identity(Path(parent_tmp))
+        if any(Path(parent_tmp) == p or Path(parent_tmp) in p.parents or p in Path(parent_tmp).parents
+               for p in (*roots, Path(home), Path(account))):
+            raise ValueError('account_parent_tmp_overlap')
+        retirement['parent_tmp_identity'] = list(identity)
     return {**retirement, 'mode': ACCOUNT_MODE, 'root': str(account), 'home': str(home),
             'roots': request['roots'], 'bootstrap': mapping['bootstrap'],
             'pinned_binary': str(native), 'pinned_sha256': native_sha256,
@@ -131,6 +140,14 @@ def validate_live(binding):
 def validate_job_binding(binding, intent):
     launch = intent['launch']
     environment = launch['environment']
+    allowed_environment = {'HOME', 'CODEX_HOME', 'PATH', 'LC_ALL'}
+    if 'parent_tmp_identity' in binding:
+        from .codex_permissions import _private_directory_identity
+        expected = binding['parent_tmp_identity']
+        if (environment.get('TMPDIR') != expected[0]
+                or list(_private_directory_identity(Path(expected[0]))) != expected):
+            raise ValueError('account_runtime_parent_tmp_changed')
+        allowed_environment.add('TMPDIR')
     if (intent['operation_id'] != binding['operation_id']
             or intent['snapshot_id'] != binding['snapshot_id']
             or intent['source_manifest_sha256'] != binding['source_sha256']
@@ -139,7 +156,7 @@ def validate_job_binding(binding, intent):
             or environment.get('HOME') != binding['home']
             or environment.get('CODEX_HOME') != binding['root']
             or environment.get('PATH') != binding['parent_launch']['parent_path']
-            or set(environment) - {'HOME', 'CODEX_HOME', 'PATH', 'LC_ALL'}):
+            or set(environment) - allowed_environment):
         raise ValueError('account_runtime_managed_launch_mismatch')
 
 

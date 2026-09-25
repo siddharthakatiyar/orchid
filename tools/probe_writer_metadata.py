@@ -43,9 +43,11 @@ def metadata(source):
 
 
 def run(root, case, *, resist_term=False):
+    from providers.codex_launch import qualified_offline_native
+    native, pinned = qualified_offline_native()
     observe_parent_launch()
     assert case in ('prepared', 'normal', 'timeout', 'cancel')
-    assert sha256_file(NATIVE_BINARY) == PINNED
+    assert sha256_file(native) == pinned
     root = Path(root).resolve(); root.mkdir(mode=0o700)
     authority = root / 'authority'; authority.mkdir(mode=0o700)
     source = root / 'source'; source.mkdir(mode=0o700)
@@ -54,11 +56,13 @@ def run(root, case, *, resist_term=False):
     (home / 'private-sentinel').write_text('generated private home\n')
     (authority / 'private-sentinel').write_text('generated authority\n')
     runtime = root / 'runtime'
-    binding = prepare_codex_runtime(runtime, NATIVE_BINARY, PINNED)
+    binding = prepare_codex_runtime(runtime, native, pinned)
+    parent_tmp = root/'parent-tmp'; parent_tmp.mkdir(mode=0o700)
     scratch = CodexInvocationScratch.create(scratch_base=root / 'scratch',
-        invocation_id='metadata-' + case, worktree_path=source)
+        invocation_id='metadata-' + case, worktree_path=source, parent_tmp=parent_tmp,
+        protected_roots=(home, runtime, authority))
     profile = build_candidate_profile(source=SimpleNamespace(directory=str(source)),
-        scratch=scratch, runtime_paths=(NATIVE_BINARY,))
+        scratch=scratch, runtime_paths=(native,))
     gate = scratch.root / 'release-probe'
     # This program never creates metadata paths or runs mkdir/Git/configuration.
     code = '''import os,sys,json,time,stat,errno,shutil
@@ -70,15 +74,15 @@ assert Path('workspace.txt').read_text() == 'generated sentinel\\n'
     if resist_term:
         code += "import signal;signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
     for path in (home/'private-sentinel', authority/'private-sentinel'):
-        code += f"try: Path({str(path)!r}).read_bytes()\nexcept OSError as e: assert e.errno in (errno.EACCES,errno.EPERM,errno.ENOENT)\nelse: raise AssertionError('protected read succeeded')\n"
+        code += f"try: Path({str(path)!r}).read_bytes()\nexcept OSError as e: assert e.errno in (errno.EACCES,errno.EPERM)\nelse: raise AssertionError('protected read succeeded')\n"
     code += f"p=Path({str(scratch.root / 'positive-control')!r});p.write_text('scratch allowed');assert p.read_text()=='scratch allowed'\n"
     code += "entries={}\nfor name in ('.agents','.codex','.git'):\n p=Path(name);s=p.stat();entries[name]={'mode':oct(stat.S_IMODE(s.st_mode)),'device':s.st_dev,'inode':s.st_ino,'children':sorted(x.name for x in p.iterdir())}\n"
     code += "mounts=[line for line in Path('/proc/self/mountinfo').read_text().splitlines() if any(' '+str(Path.cwd()/n)+' ' in line for n in entries)]\n"
     code += "print(json.dumps({'phase':'inside','metadata':entries,'mounts':mounts,'python3':sys.executable,'python_on_path':shutil.which('python'),'controls':'source read, scratch write, private reads denied'}),flush=True)\n"
     code += f"gate=Path({str(gate)!r});deadline=time.monotonic()+35\nwhile not gate.exists() and time.monotonic()<deadline: time.sleep(.01)\nprint(json.dumps({{'phase':'exit-intent','gate_seen':gate.exists()}}),flush=True)\n"
-    command = _sandbox_command(NATIVE_BINARY, profile, ('/usr/bin/python3','-I','-B','-S','-c',code))
-    summary = {'case':case,'resist_term':resist_term,'model_calls':0,'provider_dispatches':0,'native_binary':str(NATIVE_BINARY),
-        'native_sha256':PINNED,'command':list(command),'command_sha256':digest(list(command)),
+    command = _sandbox_command(native, profile, ('/usr/bin/python3','-I','-B','-S','-c',code))
+    summary = {'case':case,'resist_term':resist_term,'model_calls':0,'provider_dispatches':0,'native_binary':str(native),
+        'native_sha256':pinned,'command':list(command),'command_sha256':digest(list(command)),
         'effective_policy':profile.canonical_config,'policy_sha256':profile.policy_sha256,
         'runtime_binding':binding,'before_launch':metadata(source), 'observations':[]}
     assert all(v is None for v in summary['before_launch'].values())
@@ -89,7 +93,7 @@ assert Path('workspace.txt').read_text() == 'generated sentinel\\n'
         handle = None
         try:
             handle = runner.start(command,cwd=source,timeout_seconds=20 if case=='timeout' else 30,
-                environment={'HOME':str(home),'CODEX_HOME':str(runtime),'PATH':CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8'},
+                environment={'HOME':str(home),'CODEX_HOME':str(runtime),'PATH':CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8','TMPDIR':str(parent_tmp)},
                 inherit_ambient_environment=False,run_id='metadata-'+case,stdin_path=None,
                 journal_context=ProcessJournalContext('metadata-'+case,'generated-metadata'))
             seen = False
@@ -117,7 +121,7 @@ assert Path('workspace.txt').read_text() == 'generated sentinel\\n'
             if handle is not None and handle.result is None: runner.cancel(handle)
             runner.release_reference()
     summary['final_host']=metadata(source)
-    summary['runtime_inventory']=inventory_codex_runtime(runtime,NATIVE_BINARY,PINNED,runtime_binding=binding)
+    summary['runtime_inventory']=inventory_codex_runtime(runtime,native,pinned,runtime_binding=binding)
     summary['authority_scan']=scan_smoke_artifacts(authority)
     summary['scratch_scan']=scan_smoke_artifacts(scratch.root)
     assert not summary['runtime_inventory']['findings'] and not summary['authority_scan']['findings'] and not summary['scratch_scan']['findings']

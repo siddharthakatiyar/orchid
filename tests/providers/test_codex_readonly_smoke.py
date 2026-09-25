@@ -24,7 +24,7 @@ from tests.providers.test_codex_cli import _capabilities, _engine
 FAKE_INSPECTOR = r'''
 import json, os, subprocess, sys, time
 from pathlib import Path
-assert os.environ['PATH'] == '/usr/bin:/bin'
+assert os.environ['PATH'] == '/opt/orchid/bubblewrap/0.12.0/bin:/usr/bin:/bin'
 args = sys.argv[1:]
 def option(key): return args[args.index(key)+1]
 def event(value): print(json.dumps(value), flush=True)

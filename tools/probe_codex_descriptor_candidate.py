@@ -32,24 +32,8 @@ def file_hash(path):
 
 
 def candidate_identity():
-    require_ordinary_controller()
-    for path in (STAGED_BINARY, BUILD_MANIFEST):
-        for ancestor in (path, *path.parents):
-            info = ancestor.lstat()
-            if stat.S_ISLNK(info.st_mode) or info.st_mode & 0o022:
-                raise ValueError('unsafe staged candidate path')
-        info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_gid != os.getegid() or info.st_nlink != 1):
-            raise ValueError('staged candidate must be an owned regular file')
-    if stat.S_IMODE(STAGED_BINARY.stat().st_mode) != 0o700:
-        raise ValueError('staged executable must retain private executable mode')
-    if file_hash(STAGED_BINARY) != STAGED_SHA256 or file_hash(BUILD_MANIFEST) != MANIFEST_SHA256:
-        raise ValueError('staged candidate or build manifest identity changed')
-    manifest = json.loads(BUILD_MANIFEST.read_text())
-    if manifest['executable'] != {'path': str(STAGED_BINARY), 'sha256': STAGED_SHA256}:
-        raise ValueError('staged executable build binding changed')
-    return STAGED_BINARY, STAGED_SHA256
+    from providers.codex_launch import reviewed_offline_identity
+    return reviewed_offline_identity()
 
 
 def traced_command(command, trace):

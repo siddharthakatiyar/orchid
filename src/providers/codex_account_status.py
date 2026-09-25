@@ -16,13 +16,18 @@ from execution.candidate import _directory_fd, read_trusted_file
 from execution.process.managed import ManagedJob, digest, validate_completion, write_record
 from .codex_account_preflight import inspect_account_mapping
 from .codex_cli import CodexEngineConfig, build_codex_parent_environment
-from .codex_status_wrapper import NATIVE_BINARY, NATIVE_SHA256, STATUSES, REASONS
+from .codex_status_wrapper import NATIVE_BINARY, NATIVE_SHA256, STATUSES, REASONS, selected_native as _selected_native
 
 STATUS_POLICY = 'codex-0.153.4-fixed-login-status-owner-config-data-v1'
 WRAPPER = Path(__file__).with_name('codex_status_wrapper.py').resolve()
 
 
-def status_request(home: Path, codex_home: Path) -> tuple[dict, dict]:
+def selected_native(selection=None):
+    return (NATIVE_BINARY, NATIVE_SHA256) if selection is None else _selected_native(selection)
+
+
+def status_request(home: Path, codex_home: Path, *, native_selection=None) -> tuple[dict, dict]:
+    binary, _ = selected_native(native_selection)
     mapping = inspect_account_mapping(home, codex_home)
     structural_blockers = set(mapping['blockers']) - {
         'status_user_config_not_isolated', 'account_runtime_attribution_unqualified',
@@ -32,9 +37,12 @@ def status_request(home: Path, codex_home: Path) -> tuple[dict, dict]:
                    for k in ('home', 'codex_home', 'tmp', 'tmp/arg0'))):
         raise ValueError('account_status_structural_preflight_failed')
     environment = build_codex_parent_environment(CodexEngineConfig(
-        binary_path=NATIVE_BINARY, version_constraint=None, auth_kind='local_account',
+        binary_path=binary, version_constraint=None, auth_kind='local_account',
         parent_home_path=home, parent_codex_home_path=codex_home), {'LC_ALL': 'C.UTF-8'})
-    return {'version': 1, 'environment': environment, 'roots': mapping['roots']}, mapping
+    request = {'version': 1, 'environment': environment, 'roots': mapping['roots']}
+    if native_selection is not None:
+        request['native_selection'] = native_selection
+    return request, mapping
 
 
 def _validate_normalized(value: dict):
@@ -55,19 +63,20 @@ def _validate_normalized(value: dict):
 
 
 def observe_account_status(*, authority: Path, home: Path, codex_home: Path,
-                           operation_id: str, cancellation=None) -> dict:
+                           operation_id: str, cancellation=None, native_selection=None) -> dict:
     """One fixed managed observation, with exclusive authority/no automatic retry."""
     if not authority.is_absolute():
         raise ValueError('account_status_authority_must_be_absolute')
     # New neutral working directory; no worker source or project configuration
     # is supplied. Owner configuration is data for this fixed admin operation.
-    request, mapping = status_request(home, codex_home)
+    request, mapping = status_request(home, codex_home, native_selection=native_selection)
     if authority == codex_home or codex_home in authority.parents or authority == home:
         raise ValueError('account_status_authority_overlaps_account')
     parent_fd = _directory_fd(authority.parent)
     os.close(parent_fd)
-    if (NATIVE_BINARY.is_symlink()
-            or sha256(NATIVE_BINARY.read_bytes()).hexdigest() != NATIVE_SHA256):
+    binary, native_hash = selected_native(native_selection)
+    if (binary.is_symlink()
+            or sha256(binary.read_bytes()).hexdigest() != native_hash):
         raise ValueError('account_status_binary_changed')
     authority.mkdir(mode=0o700)
     neutral = authority / 'neutral'; neutral.mkdir(mode=0o700)
@@ -75,13 +84,13 @@ def observe_account_status(*, authority: Path, home: Path, codex_home: Path,
     write_record(authority / 'structural.json', mapping)
     write_record(authority / 'request.json', request)
     write_record(authority / 'status-policy.json', {
-        'policy': STATUS_POLICY, 'native_binary': str(NATIVE_BINARY), 'native_sha256': NATIVE_SHA256,
+        'policy': STATUS_POLICY, 'native_binary': str(binary), 'native_sha256': native_hash,
         'wrapper_path': str(WRAPPER), 'wrapper_sha256': wrapper_sha,
         'command': ['login', 'status'], 'raw_output_persistence': False,
         'remote_credentials_verified': False, 'generation_qualified': False})
     job = ManagedJob(authority / 'job')
     def before_release():
-        current, _ = status_request(home, codex_home)
+        current, _ = status_request(home, codex_home, native_selection=native_selection)
         if current != request or sha256(WRAPPER.read_bytes()).hexdigest() != wrapper_sha:
             raise ValueError('account_status_launch_binding_changed')
         if cancellation is not None and cancellation.cancelled:
@@ -113,7 +122,7 @@ def observe_account_status(*, authority: Path, home: Path, codex_home: Path,
                             receipt_sha256=digest(receipt))
         if cancellation is not None and cancellation.cancelled:
             raise ValueError('account_status_cancelled')
-        current, _ = status_request(home, codex_home)
+        current, _ = status_request(home, codex_home, native_selection=native_selection)
         if current != request or sha256(WRAPPER.read_bytes()).hexdigest() != wrapper_sha:
             raise ValueError('account_status_postflight_binding_changed')
         if read_trusted_file(job.root / 'stderr.log', 4096):

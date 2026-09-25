@@ -234,6 +234,7 @@ class CodexEngineConfig:
     artifact_base_path: Path | None = None
     parent_home_path: Path | None = None
     parent_codex_home_path: Path | None = None
+    parent_tmp_path: Path | None = None
     trusted_runtime_paths: tuple[Path, ...] = ()
     qualification_path: Path | None = None
 
@@ -675,6 +676,8 @@ def build_codex_command(
         assert permission_profile is not None
         from .codex_permissions import validate_temp_profile
         validate_temp_profile(permission_profile)
+        if permission_profile.scratch.parent_tmp != engine_config.parent_tmp_path:
+            raise ValueError('native parent TMPDIR differs from prepared permission mapping')
         expected_profile = "orchid_candidate_edits_v1" if proposal_mode else (
             ORCHID_READ_ONLY_PROFILE
             if lifecycle_role == "review"
@@ -1697,6 +1700,8 @@ def build_codex_parent_environment(
             "HOME",
             "SSH_AUTH_SOCK",
             "TMPDIR",
+            "TMP",
+            "TEMP",
             "XDG_CACHE_HOME",
             "XDG_CONFIG_HOME",
         }:
@@ -1708,5 +1713,9 @@ def build_codex_parent_environment(
         environment["CODEX_HOME"] = str(
             engine_config.parent_codex_home_path
         )
+    if engine_config.parent_tmp_path is not None:
+        from .codex_permissions import _private_directory_identity
+        _private_directory_identity(Path(engine_config.parent_tmp_path))
+        environment["TMPDIR"] = str(engine_config.parent_tmp_path)
     environment["PATH"] = CODEX_PARENT_PATH
     return environment

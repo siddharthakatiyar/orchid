@@ -302,6 +302,7 @@ def permission_policy_sha256(
     lifecycle_role: str,
     trusted_runtime_paths: Sequence[Path],
     git_read_path_count: int = 0,
+    prepared_temp: bool = False,
 ) -> str:
     """Hash stable policy semantics while abstracting per-invocation authorized paths."""
 
@@ -361,7 +362,11 @@ def permission_policy_sha256(
             'web_search="disabled"',
         )
     ) + "\n"
-    return sha256(canonical.encode("utf-8")).hexdigest()
+    baseline = sha256(canonical.encode("utf-8")).hexdigest()
+    if prepared_temp:
+        return sha256(json.dumps({"baseline": baseline, "temp_mapping": "prepared-concrete-v1",
+                                  "extends": None}, sort_keys=True).encode()).hexdigest()
+    return baseline
 
 
 def build_permission_profile(
@@ -471,13 +476,11 @@ def build_permission_profile(
             lifecycle_role=lifecycle_role,
             trusted_runtime_paths=runtime_paths,
             git_read_path_count=len(tuple(git_read_paths)),
+            prepared_temp=scratch.parent_tmp is not None,
         ),
     )
 
     if scratch.parent_tmp is not None:
-        result = replace(result, policy_sha256=sha256(json.dumps({
-            "baseline": result.policy_sha256, "temp_mapping": "prepared-concrete-v1", "extends": None
-        }, sort_keys=True).encode()).hexdigest())
         result = bind_temp_profile(result)
         validate_temp_profile(result)
     return result

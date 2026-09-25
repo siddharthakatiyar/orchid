@@ -228,7 +228,7 @@ def _engine(binary: Path, **changes) -> CodexEngineConfig:
         binary.parent.parent / f"{binary.parent.name}-codex-qualification.json"
     )
     from tests.providers.conftest import FAKE_LAUNCH
-    from providers.codex_qualification import READ_ONLY_LAUNCH_PROBES
+    from providers.codex_qualification import COMBINED_OFFLINE_PROBES as READ_ONLY_LAUNCH_PROBES
     qualification_path.write_text(
         json.dumps(
             {

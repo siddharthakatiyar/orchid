@@ -22,9 +22,10 @@ QUALIFICATION = CURRENT_OFFLINE_QUALIFICATION.resolve()
 
 @pytest.fixture
 def tmp_path():
-    # Native bootstrap rejects CODEX_HOME under /tmp; its read-only sandbox also
-    # mounts a private /tmp. Use fresh private fixture paths in the owner's home.
-    return Path(tempfile.mkdtemp(prefix='.orchid-contained-regression-', dir=Path.home()))
+    # Keep failed fixtures private and inspectable. The regression command may
+    # select its recorded filesystem; native parent TMPDIR remains a separate
+    # prepared directory rather than an ancestor of CODEX_HOME.
+    return Path(tempfile.mkdtemp(prefix='.orchid-contained-regression-', dir=Path(os.environ.get("ORCHID_NATIVE_TEST_ROOT", str(Path.home())))))
 
 
 def native_args():
@@ -95,7 +96,8 @@ def test_native_completion_contains_actual_private_modes_and_exact_references(co
 
 
 @pytest.mark.parametrize('mutation', ['missing', 'altered', 'borrowed', 'hash', 'root', 'mode', 'wrong-reference',
-                                      'authority-symlink', 'nested-runtime', 'unclassified', 'scratch-symlink', 'source-mode'])
+                                      'authority-symlink', 'nested-runtime', 'unclassified', 'scratch-symlink', 'source-mode',
+                                      'parent-tmp-replaced', 'parent-tmp-file', 'worker-tmp-replaced'])
 def test_retained_completion_tampering_rejects_acceptance(completed, mutation, tmp_path):
     inputs, view, check, observation = completed[0]
     intent = load_stage(inputs, view.operation_id, f'contained-intent-{check.check_id}')
@@ -120,6 +122,14 @@ def test_retained_completion_tampering_rejects_acceptance(completed, mutation, t
     elif mutation == 'scratch-symlink':
         (root/'scratch').rename(root/'old-scratch');(root/'scratch').symlink_to(root/'old-scratch')
     elif mutation == 'source-mode': (Path(view.directory)/'greeting.py').chmod(0o755)
+    elif mutation == 'parent-tmp-replaced':
+        (root/'parent-tmp').rename(tmp_path/'retained-parent-tmp')
+        (root/'parent-tmp').mkdir(mode=0o700)
+    elif mutation == 'parent-tmp-file':
+        (root/'parent-tmp'/'unexpected').write_text('generated postflight mutation')
+    elif mutation == 'worker-tmp-replaced':
+        temporary=Path(intent['temp_mapping']['worker_tmp'])
+        temporary.rename(tmp_path/'retained-worker-tmp');temporary.mkdir(mode=0o700)
     assert not verify_contained_completion(inputs, view, check, observation)
 
 

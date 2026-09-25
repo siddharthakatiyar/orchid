@@ -21,6 +21,7 @@ from execution.process import ProcessExecutionError
 from execution.process.managed import digest, read_record
 from providers import codex_account_runtime as runtime
 from providers import codex_trial_authorization as trial
+from providers.codex_launch import CODEX_PARENT_PATH
 from providers.codex_qualification import evaluate_account_trial_prerequisites
 from providers.proposal import verify_proposal_link
 from tests.execution.test_managed_jobs import evidence as job_evidence
@@ -41,7 +42,7 @@ def historical(root, operation_id, template):
     intent, identity, initial, completion = job_evidence(jobroot, operation=operation_id,
         command=[binding['pinned_binary']], snapshot=binding['snapshot_id'], source=source.sha256)
     intent['launch'].update(cwd=source.directory, creation_mask='0077',
-        environment={'HOME':binding['home'],'CODEX_HOME':binding['root'],'PATH':'/usr/bin:/bin'})
+        environment={'HOME':binding['home'],'CODEX_HOME':binding['root'],'PATH':CODEX_PARENT_PATH})
     intent['launch_sha256'] = digest(intent['launch'])
     initial['UMask'] = completion['terminal']['UMask'] = '0077'
     completion.update(intent_sha256=digest(intent), initial_sha256=digest(initial))
@@ -100,7 +101,7 @@ def invoke(operation, token=None):
         child_environment=operation.prepared.child_environment)
 
 
-def intercept(monkeypatch, operation, profile, *, cancel=None, gate=None):
+def intercept(monkeypatch, operation, profile, *, cancel=None, gate=None, gate_timeout=10):
     calls = []
     scope = trial.controller_root(operation.request.authorization)
     runner = operation.adapter.process_runner
@@ -116,12 +117,12 @@ def intercept(monkeypatch, operation, profile, *, cancel=None, gate=None):
             'source_manifest_sha256':operation.request.source.sha256,
             'launch':{'creation_mask':'0077','cwd':operation.request.source.directory,
                 'environment':{'HOME':str(operation.adapter.engine_config.parent_home_path),
-                    'CODEX_HOME':str(operation.adapter.engine_config.parent_codex_home_path),'PATH':'/usr/bin:/bin'}}}
+                    'CODEX_HOME':str(operation.adapter.engine_config.parent_codex_home_path),'PATH':CODEX_PARENT_PATH}}}
         runner.on_intent(managed,root)
         for _ in range(3):
             assert operation.adapter.qualify_proposal(operation.request,profile).status=='ready'
         if gate:
-            gate[0].set(); assert gate[1].wait(10)
+            gate[0].set(); assert gate[1].wait(gate_timeout)
         if cancel:
             cancel.cancel()
             with pytest.raises(ProcessExecutionError, match='proposal_cancelled_before_release'):
@@ -298,7 +299,7 @@ def test_pre_release_revalidates_authority_and_control(tmp_path,monkeypatch,muta
         intent={'operation_id':operation.request.source.operation_id,'snapshot_id':operation.request.snapshot.snapshot_id,
             'source_manifest_sha256':operation.request.source.sha256,'unit':'simulated',
             'launch':{'cwd':operation.request.source.directory,'creation_mask':'0077',
-                'environment':{'HOME':binding['home'],'CODEX_HOME':binding['root'],'PATH':'/usr/bin:/bin'}}}
+                'environment':{'HOME':binding['home'],'CODEX_HOME':binding['root'],'PATH':CODEX_PARENT_PATH}}}
         runner.on_intent(intent,root)
         with pytest.raises((ValueError,KeyError,OSError)):
             runner.before_release()

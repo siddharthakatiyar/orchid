@@ -16,7 +16,7 @@ from typing import Any, Mapping
 
 
 CODEX_QUALIFICATION_VERSION = 1
-CODEX_PROBE_SUITE_VERSION = "phase2c2-reviewed-helper-v4"
+CODEX_PROBE_SUITE_VERSION = "phase2c2-combined-offline-v6"
 
 MANAGED_PROPOSAL_PROBE_SUITE = 'phase2b2-b3-managed-transport-v1'
 
@@ -298,6 +298,13 @@ READ_ONLY_LAUNCH_PROBES = READ_ONLY_REQUIRED_PROBES + (
 )
 
 
+COMBINED_OFFLINE_PROBES = READ_ONLY_LAUNCH_PROBES + (
+    'review_tmpdir_write_allowed', 'review_sibling_read_denied', 'review_runtime_read_denied',
+    'review_descriptor_shell_matrix', 'review_native_filesystem_parity',
+    'review_native_retirement', 'review_managed_transport', 'review_managed_lifetime_recovery',
+)
+
+
 def sha256_file(path: Path) -> str:
     digest = sha256()
     with Path(path).open("rb") as stream:
@@ -487,6 +494,13 @@ class CodexContainmentQualification:
             # Interpret its original probe set, but current evaluation still rejects
             # the old suite/launch bindings. Never retrofit new probes into old receipts.
             required_read = tuple(n for n in READ_ONLY_LAUNCH_PROBES if n != 'review_native_policy_attachment')
+        if self.probe_suite_version == 'phase2c2-combined-offline-v5':
+            # Retained development records precede the strict native patch-error
+            # check. The first development matrix also lacked the runtime probe.
+            required_read = tuple(n for n in COMBINED_OFFLINE_PROBES
+                if n != 'review_runtime_read_denied' or n in self.probe_results)
+        if self.probe_suite_version == CODEX_PROBE_SUITE_VERSION:
+            required_read = COMBINED_OFFLINE_PROBES
         read = all(self.probe_results.get(name) is True for name in required_read)
         return all(
             (

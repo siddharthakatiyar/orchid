@@ -96,6 +96,16 @@ def verify_native_proof(record, layout, *, current=True):
     from providers.codex_status_wrapper import NATIVE_BINARY, NATIVE_SHA256
     from execution.process.managed import read_record, validate_completion
     proof = json.loads(verify_reference(record['proof']))
+    prepared = proof.get('prepared_temp') is True
+    if prepared:
+        from providers.codex_launch import REVIEWED_CODEX, REVIEWED_CODEX_SHA256, qualified_offline_native
+        NATIVE_BINARY, NATIVE_SHA256 = REVIEWED_CODEX, REVIEWED_CODEX_SHA256
+        if current:
+            qualified_offline_native()
+        if proof.get('native_binary') != str(NATIVE_BINARY) or proof.get('maintenance_only'):
+            raise CandidateError('candidate_layout_native_selection_invalid')
+    elif current:
+        raise CandidateError('candidate_layout_historical_runtime')
     if (record['layout_sha256'] != sha(layout) or proof['version'] != 1
             or proof['native_sha256'] != NATIVE_SHA256 or proof['model_calls'] != 0
             or proof['provider_dispatches'] != 0 or proof['runtime_inventory']['findings']
@@ -105,8 +115,8 @@ def verify_native_proof(record, layout, *, current=True):
     if current:
         from hashlib import sha256
         tool_root=Path(__file__).parents[2]/'tools'
-        expected={name:sha256((tool_root/name).read_bytes()).hexdigest() for name in
-                  ('probe_candidate_scaffolds.py','probe_native_filesystem.py')}
+        names = ('probe_candidate_scaffolds.py','probe_native_filesystem.py','probe_invocation_tmpdir.py')
+        expected={name:sha256((tool_root/name).read_bytes()).hexdigest() for name in names}
         if proof['proof_tools'] != expected:
             raise CandidateError('candidate_layout_probe_tool_changed')
     filesystem=proof['filesystem_helper']
@@ -118,7 +128,11 @@ def verify_native_proof(record, layout, *, current=True):
     operations=filesystem['events']['operations']
     expected_positive={'positive-write','positive-mkdir','positive-remove'}
     expected_denied={name+'/'+op for name in PATHS for op in ('write','mkdir','remove','replace')}
-    if (len(operations)!=15 or {v['label'] for v in operations if v['allowed']} != expected_positive
+    if prepared:
+        expected_positive |= {'positive-temp-'+n for n in ('write','read','mkdir','nested','copy','copy-read',
+            'remove-direct','remove-copied','remove-nested/child','remove-nested')}
+        expected_denied |= {'temp-boundary-'+str(i)+'/read' for i in range(7)}
+    if (len(operations)!=len(expected_positive)+len(expected_denied) or {v['label'] for v in operations if v['allowed']} != expected_positive
             or {v['label'] for v in operations if not v['allowed']} != expected_denied
             or filesystem['events']['native_exit']!=0 or filesystem['events']['inference_calls']!=0
             or any(v['error_kind'] not in ('Permission denied','Read-only file system','Device or resource busy','Resource busy','Is a directory','File exists') for v in operations if not v['allowed'])):
@@ -139,6 +153,19 @@ def verify_native_proof(record, layout, *, current=True):
                 or command['projected_directories'] != []
                 or any(v.get('exit_code',1)==0 for v in events['denials'])):
             raise CandidateError('candidate_layout_native_denials_invalid')
+        if current:
+            readonly = {row.split()[4] for row in events['mounts'] if 'ro' in row.split()[5].split(',')}
+            cwd = Path(intent['launch']['cwd'])
+            if readonly != {str(cwd/name) for name in PATHS}:
+                raise CandidateError('candidate_layout_readonly_mounts_missing')
+            for denied in events['denials']:
+                if denied['operation'].endswith('/native-apply-patch'):
+                    name = denied['operation'].split('/')[0]
+                    target = str(cwd/name/'config')
+                    if (denied.get('exit_code') != 1 or denied.get('write_target') != target
+                            or denied.get('read_only_mount') is not True
+                            or denied.get('native_error') not in ('Failed to write file '+target, 'Failed to write file '+name+'/config')):
+                        raise CandidateError('candidate_layout_native_write_rejection_unproven')
         from execution.candidate import read_trusted_file
         if json.loads(read_trusted_file(root/'stdout.log',65536)) != events:
             raise CandidateError('candidate_layout_native_events_changed')

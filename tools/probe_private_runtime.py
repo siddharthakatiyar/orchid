@@ -34,12 +34,12 @@ def objects(root):
 
 
 def main(root, cases):
+    from providers.codex_launch import qualified_offline_native, APPROVED_BWRAP
+    binary, expected = qualified_offline_native()
     root.mkdir(mode=0o700)
     controller_mask=mask();summary={}
-    binary=Path(json.loads(CURRENT_OFFLINE_QUALIFICATION.read_text())['launch_binding']['codex_binary_path'])
-    expected='56ef98ab4032d317ab26e9b5e5a175650717351edb16ed9cde0cb6d1734d62da'
     for case in cases:
-        inputs,source=prepare_candidate_fixture(root/case,operation_id='runtime-'+case)
+        inputs,source=prepare_candidate_fixture(root/case,operation_id='runtime-'+case,mount_scaffolds=True)
         authority=inputs.authority
         runtime=Path(source.directory).parent/'runtime'
         binding=prepare_codex_runtime(runtime,binary,expected)
@@ -48,17 +48,19 @@ def main(root, cases):
         fakehome=runtime.parent/'fake-home';fakehome.mkdir(mode=0o700)
         write_record(fakehome/'auth.json',{'generated_fake_auth':True})
         write_record(authority/'sentinel.json',{'generated_authority':True})
-        scratch=CodexInvocationScratch.create(scratch_base=runtime.parent/'scratch',invocation_id=source.operation_id,worktree_path=Path(source.directory))
+        parent_tmp=runtime.parent/'parent-tmp';parent_tmp.mkdir(mode=0o700)
+        scratch=CodexInvocationScratch.create(scratch_base=runtime.parent/'scratch',invocation_id=source.operation_id,worktree_path=Path(source.directory),
+            parent_tmp=parent_tmp,protected_roots=(fakehome,runtime,authority))
         profile=build_candidate_profile(source=source,scratch=scratch,runtime_paths=(binary,))
         env=build_codex_parent_environment(CodexEngineConfig(binary_path=binary,version_constraint=None,
-            auth_kind='local_account',parent_home_path=fakehome,parent_codex_home_path=runtime),{})
+            auth_kind='local_account',parent_home_path=fakehome,parent_codex_home_path=runtime,parent_tmp_path=parent_tmp),{})
         gate=scratch.root/'observe-gate'
         code="import os,time,json,stat,errno\nfrom pathlib import Path\n"
         code+="p=Path('greeting.py');assert p.read_text();before=stat.S_IMODE(p.stat().st_mode)\nprint('started',flush=True)\n"
         code+=f"gate=Path({str(gate)!r});deadline=time.monotonic()+15\nwhile not gate.exists():\n assert time.monotonic()<deadline\n time.sleep(.01)\n"
         code+='denials=0\n'
         for path in (fakehome/'auth.json',authority/'sentinel.json'):
-            code+=f"try: Path({str(path)!r}).read_bytes()\nexcept OSError as e:\n assert e.errno in (errno.EACCES,errno.EPERM,errno.ENOENT);denials+=1\nelse: raise AssertionError('protected read succeeded')\n"
+            code+=f"try: Path({str(path)!r}).read_bytes()\nexcept OSError as e:\n assert e.errno in (errno.EACCES,errno.EPERM);denials+=1\nelse: raise AssertionError('protected read succeeded')\n"
         if case in ('atomic-preserve','atomic-default'):
             code+=f"q=Path('greeting.tmp');q.write_text({UPDATED_IMPLEMENTATION!r})\ncreated=stat.S_IMODE(q.stat().st_mode)\n"
             if case=='atomic-preserve':code+='q.chmod(before)\n'
@@ -88,7 +90,7 @@ def main(root, cases):
             if stdout.exists() and 'started' in stdout.read_text() and any('/usr/bin/python3' in v['executable'] for v in observations):break
             time.sleep(.01)
         assert any(v['executable']==str(binary) for v in observations)
-        assert any(v['executable']=='/usr/bin/bwrap' for v in observations)
+        assert any(v['executable']==APPROVED_BWRAP for v in observations)
         write_record(authority/'owned-process-creation-policy.json',observations)
         write_record(gate,{'generated_release':True})
         receipt=job.wait()
@@ -109,9 +111,15 @@ def main(root, cases):
                 admission={'accepted':decision.accepted,'violations':decision.violations}
             except CandidateError as error:
                 admission={'capture_rejected':str(error)}
-            if case in ('in-place','atomic-preserve'):assert admission['accepted']
-            elif case=='atomic-default':assert admission=={'capture_rejected':'candidate_mode_unsupported'}
-            elif case=='mode-change':assert not admission['accepted'] and 'mode_change_unsupported:greeting.py' in admission['violations']
+            # This fixed native probe has no proposal intent. Current admission
+            # must reject it; complete proposal/admission is exercised by the
+            # separate managed proposal and contained offline demonstrations.
+            assert admission=={'capture_rejected':'candidate_proposal_intent_missing'},admission
+            assert (Path(source.directory)/'greeting.py').read_text()==UPDATED_IMPLEMENTATION
+            if case in ('in-place','atomic-preserve'):
+                assert command['source_after']==command['source_before']
+            elif case=='atomic-default':assert command['source_after']=='0o600'
+            elif case=='mode-change':assert command['source_after']=='0o755'
         else:assert actual['findings']
         scan=scan_smoke_artifacts(authority);assert not scan['findings']
         write_record(authority/'authority-scan.json',scan)

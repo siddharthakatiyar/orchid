@@ -18,9 +18,15 @@ import subprocess
 
 class ReviewedQualificationCandidate(Enum):
     BUBBLEWRAP_012 = 'orchid-bubblewrap-0.12.0'
+    PATCHED_CODEX = 'orchid-codex-0.153.4-owned-masks'
 
 
 REVIEWED_CANDIDATE = ReviewedQualificationCandidate.BUBBLEWRAP_012
+REVIEWED_OFFLINE_CANDIDATE = ReviewedQualificationCandidate.PATCHED_CODEX
+REVIEWED_CODEX = Path('/home/siddharthakatiyar/.orchid-codex-descriptor-20260922/staged/bin/codex')
+REVIEWED_CODEX_SHA256 = 'b814c9212755d7d644de29191d3df44645ae92865cbf7740ca5c91fd7835f0a1'
+REVIEWED_BUILD_MANIFEST = REVIEWED_CODEX.parents[2] / 'lock-reconciliation/staged-build-manifest.json'
+REVIEWED_BUILD_SHA256 = 'ce5f5e2189bb75d3cf7bca92d75893e326a85c397f6605c9c907fbfe1559818f'
 CODEX_PARENT_PATH = '/opt/orchid/bubblewrap/0.12.0/bin:/usr/bin:/bin'
 APPROVED_BWRAP = '/opt/orchid/bubblewrap/0.12.0/bin/bwrap'
 APPROVED_BWRAP_SHA256 = '4d53f83968b8af3e6385dd9f734d136496d9e7907a9a45a5a8897450b5cca9c0'
@@ -38,7 +44,9 @@ def require_ordinary_controller():
 
 
 def launch_policy_sha256():
-    return hashlib.sha256(json.dumps({'version': 'orchid-native-selection/v1',
+    return hashlib.sha256(json.dumps({'version': 'orchid-native-selection/v2',
+        'offline_native': str(REVIEWED_CODEX), 'offline_native_sha256': REVIEWED_CODEX_SHA256,
+        'build_manifest_sha256': REVIEWED_BUILD_SHA256, 'temp_mapping': 'prepared-concrete-v1',
         'candidate': REVIEWED_CANDIDATE.value, 'path': APPROVED_BWRAP,
         'sha256': APPROVED_BWRAP_SHA256, 'policy': APPROVED_POLICY,
         'policy_sha256': APPROVED_POLICY_SHA256, 'parent_path': CODEX_PARENT_PATH,
@@ -47,13 +55,15 @@ def launch_policy_sha256():
 
 
 def launch_implementation_sha256():
-    root = Path(__file__).parents[1]
-    names = ('providers/codex_launch.py', 'providers/codex_cli.py',
-             'providers/codex_permissions.py', 'providers/codex_host_qualification.py',
-             'providers/codex_qualification.py', 'providers/codex_startup_diagnostic.py',
-             'execution/candidate_contained.py', 'execution/process/runner.py')
-    return hashlib.sha256(json.dumps({n: hashlib.sha256((root/n).read_bytes()).hexdigest()
-                                     for n in names}, sort_keys=True).encode()).hexdigest()
+    from .codex_qualification import managed_proposal_code_binding
+    root = Path(__file__).parents[2]
+    binding = managed_proposal_code_binding()
+    names = ('src/providers/codex_status_wrapper.py', 'tools/probe_codex_descriptor_candidate.py',
+             'tools/probe_invocation_tmpdir.py', 'tools/probe_candidate_scaffolds.py',
+             'tools/probe_native_filesystem.py', 'tools/probe_native_retirement.py',
+             'tools/probe_managed_transport.py', 'tools/probe_managed_jobs.py')
+    binding.update({name: hashlib.sha256((root/name).read_bytes()).hexdigest() for name in names})
+    return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
 
 
 def _trusted_directory(path):
@@ -92,7 +102,7 @@ def observe_parent_launch(parent_path: str = CODEX_PARENT_PATH, *,
                           candidate: ReviewedQualificationCandidate | None = None) -> dict[str, str]:
     """Observe the exact reviewed selection, not qualification or model permission."""
     require_ordinary_controller()
-    if candidate is not None and candidate is not REVIEWED_CANDIDATE:
+    if candidate is not None and candidate not in (REVIEWED_CANDIDATE, REVIEWED_OFFLINE_CANDIDATE):
         raise ValueError('unreviewed qualification candidate')
     if parent_path != CODEX_PARENT_PATH:
         raise ValueError('unreviewed Codex parent PATH')
@@ -117,3 +127,59 @@ def observe_parent_launch(parent_path: str = CODEX_PARENT_PATH, *,
             'bwrap_policy_path': APPROVED_POLICY, 'bwrap_policy_sha256': policy_digest,
             'launch_policy_sha256': launch_policy_sha256(),
             'launch_implementation_sha256': launch_implementation_sha256()}
+
+
+def reviewed_offline_identity(candidate=REVIEWED_OFFLINE_CANDIDATE):
+    """Eligibility for fixed local probes only; never a qualification grant."""
+    require_ordinary_controller()
+    if candidate is not REVIEWED_OFFLINE_CANDIDATE:
+        raise ValueError('unreviewed offline native candidate')
+    for path, expected in ((REVIEWED_CODEX, REVIEWED_CODEX_SHA256),
+                           (REVIEWED_BUILD_MANIFEST, REVIEWED_BUILD_SHA256)):
+        for ancestor in path.parents:
+            info = ancestor.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, 1000)
+                    or info.st_gid not in (0, 1000) or info.st_mode & 0o022):
+                raise ValueError('unsafe reviewed native path')
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != 1000 or before.st_gid != 1000
+                    or before.st_nlink != 1 or before.st_mode & 0o6022
+                    or 'security.capability' in os.listxattr(fd)):
+                raise ValueError('unsafe reviewed native file')
+            if path == REVIEWED_CODEX and (stat.S_IMODE(before.st_mode) != 0o700 or before.st_size != 1254630232):
+                raise ValueError('reviewed native executable metadata changed')
+            with os.fdopen(os.dup(fd), 'rb') as stream:
+                actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+            after, current = os.fstat(fd), path.lstat()
+            fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns', 'st_mode', 'st_uid', 'st_gid')
+            if actual != expected or any(getattr(before, k) != getattr(other, k)
+                                         for other in (after, current) for k in fields):
+                raise ValueError('reviewed native identity changed')
+        finally:
+            os.close(fd)
+    manifest = json.loads(REVIEWED_BUILD_MANIFEST.read_text())
+    if manifest['executable'] != {'path': str(REVIEWED_CODEX), 'sha256': REVIEWED_CODEX_SHA256}:
+        raise ValueError('reviewed native build binding changed')
+    return REVIEWED_CODEX, REVIEWED_CODEX_SHA256
+
+
+def qualified_offline_native(qualification_path=CURRENT_OFFLINE_QUALIFICATION):
+    """Select the reviewed executable only with applicable offline evidence."""
+    from .codex_qualification import CodexContainmentQualification, current_qualification_facts, evaluate_qualification
+    from .codex_permissions import permission_policy_sha256
+    from execution.candidate import read_trusted_file
+    binary, native_hash = reviewed_offline_identity()
+    evidence = CodexContainmentQualification.from_mapping(json.loads(read_trusted_file(qualification_path, 65536)))
+    if evidence.operation_scope != 'offline_contained_checks':
+        raise ValueError('offline qualification scope required')
+    hashes = {name: permission_policy_sha256(lifecycle_role=role, trusted_runtime_paths=(binary,), prepared_temp=True)
+              for name, role in (('orchid_read_only_v1', 'review'), ('orchid_workspace_only_v1', 'implement'))}
+    facts = current_qualification_facts(adapter_alias='codex_cli_v1', codex_version='codex-cli 0.153.4',
+        codex_binary_path=binary, codex_launcher_path=binary, permission_profile_hashes=hashes)
+    ready, reason = evaluate_qualification(evidence, facts, lifecycle_role='review', billing_mode='subscription',
+        permission_profile='orchid_read_only_v1', operation_scope='offline_contained_checks')
+    if not ready:
+        raise ValueError(reason)
+    return binary, native_hash

@@ -27,7 +27,7 @@ EXECUTION = 'exec-TS-0001-1'
 
 @pytest.fixture
 def tmp_path():
-    return Path(tempfile.mkdtemp(prefix='.orchid-handoff-regression-', dir=Path.home()))
+    return Path(tempfile.mkdtemp(prefix='.orchid-handoff-regression-', dir=Path(os.environ.get("ORCHID_NATIVE_TEST_ROOT", str(Path.home())))))
 
 
 def assigned(tmp_path, monkeypatch, *, minimum_commits=1):
@@ -160,7 +160,7 @@ def test_prospective_worker_completion(tmp_path, monkeypatch):
 
 @pytest.fixture(scope='module')
 def pending_candidate():
-    root = Path(tempfile.mkdtemp(prefix='.orchid-handoff-negatives-', dir=Path.home()))
+    root = Path(tempfile.mkdtemp(prefix='.orchid-handoff-negatives-', dir=Path(os.environ.get("ORCHID_NATIVE_TEST_ROOT", str(Path.home())))))
     with pytest.MonkeyPatch.context() as patch:
         yield produced(root, patch)
 

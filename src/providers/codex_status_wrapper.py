@@ -71,12 +71,26 @@ def _directory(path: Path):
         os.close(fd)
 
 
+def selected_native(selection=None):
+    if selection is None:
+        return NATIVE_BINARY, NATIVE_SHA256
+    # This child runs under -I -S. Load only the adjacent reviewed stdlib-only
+    # selection module, never ambient imports or a caller-supplied executable.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('orchid_native_selection', Path(__file__).with_name('codex_launch.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if selection != module.REVIEWED_OFFLINE_CANDIDATE.value:
+        raise ValueError('unreviewed status selection')
+    return module.reviewed_offline_identity()
+
+
 def verify_request(request: dict, environment: dict):
     """Only structural, non-secret facts arrive on the protected finite stdin."""
     if (set(environment) != {'HOME', 'CODEX_HOME', 'PATH', 'LC_ALL'}
-            or environment['PATH'] != '/usr/bin:/bin' or environment['LC_ALL'] != 'C.UTF-8'):
+            or environment['PATH'] != '/opt/orchid/bubblewrap/0.12.0/bin:/usr/bin:/bin' or environment['LC_ALL'] != 'C.UTF-8'):
         raise ValueError()
-    if set(request) != {'version', 'environment', 'roots'} or request['version'] != 1:
+    if set(request) not in ({'version', 'environment', 'roots'}, {'version', 'environment', 'roots', 'native_selection'}) or request['version'] != 1:
         raise ValueError()
     if request['environment'] != environment or set(request['roots']) != {'home', 'codex_home', 'tmp', 'tmp/arg0'}:
         raise ValueError()
@@ -92,17 +106,20 @@ def verify_request(request: dict, environment: dict):
         pass
     else:
         raise ValueError()
-    if NATIVE_BINARY.is_symlink() or sha256(NATIVE_BINARY.read_bytes()).hexdigest() != NATIVE_SHA256:
+    binary, expected = selected_native(request.get("native_selection"))
+    if binary.is_symlink() or sha256(binary.read_bytes()).hexdigest() != expected:
         raise ValueError()
 
+    return binary
 
-def capture_status(environment: dict) -> dict:
+def capture_status(environment: dict, binary=None) -> dict:
     """One subprocess in this managed cgroup; descendants stay manager-owned."""
+    binary = NATIVE_BINARY if binary is None else binary
     process = None
     selector = selectors.DefaultSelector()
     buffers = {'stdout': bytearray(), 'stderr': bytearray()}
     try:
-        process = subprocess.Popen([str(NATIVE_BINARY), 'login', 'status'], env=environment,
+        process = subprocess.Popen([str(binary), 'login', 'status'], env=environment,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             close_fds=True, shell=False)
         for name in buffers:
@@ -153,8 +170,8 @@ def main():
             raise ValueError()
         request = json.loads(data)
         environment = dict(os.environ)
-        verify_request(request, environment)
-        result = capture_status(environment)
+        binary = verify_request(request, environment)
+        result = capture_status(environment, binary)
     except BaseException:
         pass  # Never include exception text or native bytes in logs/journal.
     try:

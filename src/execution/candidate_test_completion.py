@@ -47,7 +47,7 @@ def retained_tree(root):
 def scoped_postflight(inputs, view, intent):
     root = Path(intent['scope']['root'])
     expected_root = inputs.authority.parent / f'contained-{view.operation_id}-{intent["check_id"]}'
-    if root != expected_root or root.is_symlink() or set(p.name for p in root.iterdir()) != {'home', 'codex', 'scratch'}:
+    if root != expected_root or root.is_symlink() or set(p.name for p in root.iterdir()) != {'home', 'codex', 'scratch', 'parent-tmp'}:
         raise CandidateError('contained_scope_partition_changed')
     info = root.lstat()
     if intent['scope']['identity'] != [info.st_dev, info.st_ino, info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)]:
@@ -64,13 +64,29 @@ def scoped_postflight(inputs, view, intent):
         inventories[name] = inventory_codex_runtime(root / name, native, intent['native_sha256'], runtime_binding=binding)
     # Exact siblings are completely classified. No name-based recursive exclusions.
     scans = {'authority': scan_smoke_artifacts(inputs.authority),
-             'scratch': scan_smoke_artifacts(root / 'scratch')}
+             'scratch': scan_smoke_artifacts(root / 'scratch'),
+             'parent_tmp': scan_smoke_artifacts(root / 'parent-tmp')}
+    parent_tmp = root / 'parent-tmp'
+    from providers.codex_permissions import _private_directory_identity
+    mapping = intent['temp_mapping']
+    worker = root/'scratch'/f'{view.operation_id}-{intent["check_id"]}'
+    directories = (parent_tmp, root/'scratch', worker, *(worker/name for name in ('home','tmp','cache','config')))
+    expected = [list(_private_directory_identity(p)) for p in directories]
+    recorded = [list(item) for item in mapping['directories']]
+    if (mapping['parent_tmp'] != str(parent_tmp) or mapping['worker_root'] != str(worker)
+            or mapping['worker_tmp'] != str(worker/'tmp') or recorded != expected
+            or mapping['canonical_sha256'] != intent['profile_sha256']
+            or sha256_hex(json.dumps(mapping,sort_keys=True).encode()) != intent['temp_binding_sha256']):
+        raise CandidateError('contained_temp_preparation_changed')
+    if intent['parent_environment'].get('TMPDIR') != str(parent_tmp):
+        raise CandidateError('contained_parent_tmp_changed')
     observed = _inventory(Path(view.directory), inputs.limits, inputs.git.object_format)
     unchanged = (observed[0] == view.files
                  and canonical_json_bytes(observed[3]) == canonical_json_bytes(intent['test_view_identity']))
     return {'runtime_inventories': inventories, 'artifact_scans': scans,
             'retained_runtime': {name: retained_tree(root / name) for name in ('home', 'codex')},
-            'retained_scratch': retained_tree(root / 'scratch'), 'view_integrity': unchanged,
+            'retained_scratch': retained_tree(root / 'scratch'),
+            'retained_parent_tmp': retained_tree(parent_tmp), 'view_integrity': unchanged,
             'eligible': unchanged and not any(v['findings'] for v in inventories.values())
                         and not any(v['findings'] for v in scans.values())}
 
@@ -130,7 +146,7 @@ def verify_contained_completion(inputs, view, check, observation, *, require_suc
         previous = receipt['postflight']
         # Authority grows as later checks/receipts are appended; each scan must be
         # clean, while this check's runtime and scratch must remain exactly bound.
-        for key in ('runtime_inventories', 'retained_runtime', 'retained_scratch', 'view_integrity'):
+        for key in ('runtime_inventories', 'retained_runtime', 'retained_scratch', 'retained_parent_tmp', 'view_integrity'):
             if current[key] != previous[key]:
                 return False
         complete = (previous['eligible'] is True

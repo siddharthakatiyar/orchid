@@ -15,12 +15,22 @@ from execution.process.managed import digest, write_record, read_record
 from providers import codex_trial_authorization as trial
 from providers import codex_status_wrapper
 from providers.codex_permissions import CodexInvocationScratch
+from providers.codex_launch import REVIEWED_CODEX, REVIEWED_CODEX_SHA256
 from providers.codex_proposal import build_candidate_profile, build_proposal_prompt
 from providers.codex_qualification import managed_proposal_code_binding
 from tests.execution.test_managed_jobs import evidence as job_evidence
 from tests.providers.test_second_writer_trial import second_fixture
 from tests.providers.test_restricted_trial_authorization import intercept, invoke
 from tools import run_restricted_candidate as driver
+
+
+@pytest.fixture(autouse=True)
+def fake_host_launch_observation(monkeypatch):
+    # These current scaffold records use the real qualified native identity.
+    # Observe the host launch binding so the unchanged qualification gate can
+    # validate it; native dispatch remains intercepted by the existing fixture.
+    from providers.codex_launch import observe_parent_launch
+    monkeypatch.setattr('providers.codex_qualification.observe_parent_launch', observe_parent_launch)
 
 
 def simulated_policy_proofs(root, binary, profile):
@@ -53,23 +63,36 @@ def simulated_policy_proofs(root, binary, profile):
     commands=[]
     for i in range(2):
         job=jobs/f'scaffold{i}'
-        *_,receipt=job_evidence(job,operation=f'scaffold{i}',command=[str(binary),'sandbox','-C','simulated'])
+        *_,receipt=job_evidence(job,operation=f'scaffold{i}',command=[str(REVIEWED_CODEX),'sandbox','-C','simulated'])
         events={'native_edit_positive':True,'denials':[{'operation':n+'/'+op,'exit_code':1} for n in PATHS for op in
             ('file','mkdir','remove','rename','replace-file','replace-link','external-link','native-apply-patch')]}
+        cwd = Path(read_record(job/'intent.json')['launch']['cwd'])
+        events['mounts'] = [f'1 0 0:1 / {cwd/name} ro - tmpfs tmpfs ro' for name in PATHS]
+        for denied in events['denials']:
+            if denied['operation'].endswith('/native-apply-patch'):
+                target = str(cwd/denied['operation'].split('/')[0]/'config')
+                denied.update(write_target=target, read_only_mount=True,
+                    native_error='Failed to write file '+target)
         write_record(job/'stdout.log',events)
         commands.append({'managed_root':str(job),'completion_sha256':digest(receipt),'events':events,'projected_directories':[]})
     job=jobs/'filesystem';*_,receipt=job_evidence(job,operation='filesystem')
     events={'operations':[{'label':'positive-'+op,'allowed':True} for op in ('write','mkdir','remove')]+
         [{'label':n+'/'+op,'allowed':False,'error_kind':'Permission denied'} for n in PATHS for op in ('write','mkdir','remove','replace')],
         'native_exit':0,'inference_calls':0}
+    events['operations'].extend({'label':'positive-temp-'+name,'allowed':True} for name in
+        ('write','read','mkdir','nested','copy','copy-read','remove-direct','remove-copied',
+         'remove-nested/child','remove-nested'))
+    events['operations'].extend({'label':f'temp-boundary-{i}/read','allowed':False,
+        'error_kind':'Permission denied'} for i in range(7))
     write_record(job/'stdout.log',events)
     layout=root/'layout.json'
-    write_record(layout,{'version':1,'native_sha256':binding['pinned_sha256'],'model_calls':0,'provider_dispatches':0,
+    write_record(layout,{'version':1,'prepared_temp':True,'native_binary':str(REVIEWED_CODEX),
+        'native_sha256':REVIEWED_CODEX_SHA256,'model_calls':0,'provider_dispatches':0,
         'runtime_inventory':{'findings':[]},'authority_scan':{'findings':[]},'commands':commands,
         'code_binding':managed_proposal_code_binding(),'policy_sha256':profile.policy_sha256,
-        'proof_tools':{n:sha256((toolroot/n).read_bytes()).hexdigest() for n in ('probe_candidate_scaffolds.py','probe_native_filesystem.py')},
+        'proof_tools':{n:sha256((toolroot/n).read_bytes()).hexdigest() for n in ('probe_candidate_scaffolds.py','probe_native_filesystem.py','probe_invocation_tmpdir.py')},
         'filesystem_helper':{'managed_root':str(job),'completion_sha256':digest(receipt),'events':events,
-            'command':[str(binary),'exec-server','--listen','stdio://','--strict-config']}})
+            'command':[str(REVIEWED_CODEX),'exec-server','--listen','stdio://','--strict-config']}})
     return retirement,layout
 
 
@@ -185,11 +208,13 @@ def test_third_cancellation_and_concurrent_gateway(tmp_path,monkeypatch,cancel_a
         assert not read_record(trial.THIRD_TRIAL_ROOT/'disposition.json')['allowance_reusable']
     else:
         entered,released=threading.Event(),threading.Event()
-        calls=intercept(monkeypatch,op,profile,gate=(entered,released))
+        # This fixture now validates the real 1.25 GB artifact at each gate.
+        # Bound synchronization separately from the production job timeouts.
+        calls=intercept(monkeypatch,op,profile,gate=(entered,released),gate_timeout=120)
         with ThreadPoolExecutor(max_workers=2) as pool:
             first=pool.submit(invoke,op)
-            assert entered.wait(10)
+            assert entered.wait(120)
             second=pool.submit(invoke,op)
-            assert second.result(timeout=10).proposal is None
-            released.set();first.result(timeout=10)
+            assert second.result(timeout=120).proposal is None
+            released.set();first.result(timeout=120)
         assert len(calls)==1

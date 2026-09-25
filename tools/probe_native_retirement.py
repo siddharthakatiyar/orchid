@@ -20,10 +20,10 @@ from providers.codex_status_wrapper import NATIVE_BINARY, NATIVE_SHA256
 from providers.codex_smoke import scan_smoke_artifacts
 
 
-def initialization_command(profile, *, idle_thread=False):
+def initialization_command(profile, *, idle_thread=False, binary=NATIVE_BINARY):
     if not idle_thread:
-        return [str(NATIVE_BINARY),'exec-server','--listen','stdio://','--strict-config']
-    command = [str(NATIVE_BINARY), 'app-server', '--stdio', '--strict-config']
+        return [str(binary),'exec-server','--listen','stdio://','--strict-config']
+    command = [str(binary), 'app-server', '--stdio', '--strict-config']
     for override in profile.config_overrides: command.extend(('-c',override))
     for feature in CONTROL_PLANE_DISABLED_CODEX_FEATURES: command.extend(('--disable',feature))
     command.extend(('--enable','skip_host_skill_discovery','-c','approval_policy="never"'))
@@ -68,7 +68,9 @@ print(json.dumps({'orderly_stdio_eof':True,'native_exit':0}),flush=True)
 '''.replace('COMMAND',repr(command)).replace('MESSAGES',repr(initialization_messages(directory) if idle_thread else ({'id':1,'method':'initialize','params':{'clientName':'orchid_non_model_retirement'}},{'method':'initialized'}))).replace('GATE',repr(str(gate))).replace('IDLE_THREAD',repr(idle_thread))
 
 
-def run(root, *, idle_thread=False):
+def run(root, *, idle_thread=False, staged_candidate=False):
+    from providers.codex_launch import qualified_offline_native, reviewed_offline_identity, REVIEWED_OFFLINE_CANDIDATE
+    binary, native_hash = reviewed_offline_identity() if staged_candidate else qualified_offline_native()
     observe_parent_launch()
     root.mkdir(mode=0o700)
     home = root/'home'; home.mkdir(mode=0o700)
@@ -80,22 +82,24 @@ def run(root, *, idle_thread=False):
     sibling_lock = os.open(sibling/'.lock',os.O_RDWR|os.O_CREAT|os.O_EXCL,0o600)
     fcntl.flock(sibling_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     for alias in ('apply_patch','applypatch','codex-execve-wrapper','codex-linux-sandbox'):
-        (sibling/alias).symlink_to(NATIVE_BINARY)
+        (sibling/alias).symlink_to(binary)
     sibling_identity = [(p.name,p.lstat().st_dev,p.lstat().st_ino,p.lstat().st_mode) for p in [sibling,*sorted(sibling.iterdir())]]
     status = root/'status'
     assert observe_account_status(authority=status, home=home, codex_home=account,
-        operation_id='retirement-status')['status']=='local_account_label_observed'
+        operation_id='retirement-status', native_selection=REVIEWED_OFFLINE_CANDIDATE.value)['status']=='local_account_label_observed'
     inputs, source = prepare_candidate_fixture(root/'run', operation_id='retirement-init')
+    parent_tmp = root/'parent-tmp'; parent_tmp.mkdir(mode=0o700)
     scratch = CodexInvocationScratch.create(scratch_base=root/'scratch', invocation_id=source.operation_id,
-        worktree_path=Path(source.directory))
-    profile = build_candidate_profile(source=source, scratch=scratch, runtime_paths=(NATIVE_BINARY,))
-    binding = prepare_account_runtime(home=home, account=account, native=NATIVE_BINARY,
-        native_sha256=NATIVE_SHA256, status_authority=status, operation_id=source.operation_id,
+        worktree_path=Path(source.directory), parent_tmp=parent_tmp,
+        protected_roots=(home, inputs.authority))
+    profile = build_candidate_profile(source=source, scratch=scratch, runtime_paths=(binary,))
+    binding = prepare_account_runtime(home=home, account=account, native=binary,
+        native_sha256=native_hash, status_authority=status, operation_id=source.operation_id,
         snapshot_id=source.sha256, source_sha256=source.sha256, source=source.directory,
-        scratch=root/'scratch', authority=inputs.authority)
+        scratch=root/'scratch', authority=inputs.authority, parent_tmp=parent_tmp)
     inputs.persist(source.operation_id, 'native-runtime-binding', binding)
     observer = AccountRuntimeObserver(binding, lambda name,value:inputs.persist(source.operation_id,name,value))
-    command = initialization_command(profile,idle_thread=idle_thread)
+    command = initialization_command(profile,idle_thread=idle_thread,binary=binary)
     gate = inputs.authority/'shutdown-release.json'
     wrapper = inputs.authority/'initialize-wrapper.py'
     code = initialization_driver(command, Path(source.directory), gate, idle_thread=idle_thread)
@@ -111,7 +115,7 @@ def run(root, *, idle_thread=False):
         on_intent=lambda intent,path:inputs.persist(source.operation_id,'managed-job-intent',{'root':str(path),'intent_sha256':digest(intent)}),
         on_observation=observe,on_completion=complete)
     handle=runner.start(('/usr/bin/python3','-I','-S',str(wrapper)),cwd=Path(source.directory),timeout_seconds=40,
-        environment={'HOME':str(home),'CODEX_HOME':str(account),'PATH':CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8'},
+        environment={'HOME':str(home),'CODEX_HOME':str(account),'PATH':CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8','TMPDIR':str(parent_tmp)},
         inherit_ambient_environment=False,run_id=source.operation_id,stdin_path=None,
         journal_context=ProcessJournalContext(source.operation_id,source.sha256))
     try:
@@ -120,7 +124,7 @@ def run(root, *, idle_thread=False):
             receipt_sha256=digest(read_record(handle.job.root/'completion.json')),
             snapshot_id=source.sha256,source_manifest_sha256=source.sha256)
         assert observer.observed and observer.failure is None
-        result={'version':1,'model_calls':0,'provider_dispatches':0,'native_sha256':NATIVE_SHA256,
+        result={'version':1,'model_calls':0,'provider_dispatches':0,'native_sha256':native_hash,
             'command':command,'generated_account':True,'idle_thread':idle_thread,
             'proof_tool_sha256':__import__('hashlib').sha256(Path(__file__).read_bytes()).hexdigest(),
             'code_binding':__import__('providers.codex_qualification',fromlist=['managed_proposal_code_binding']).managed_proposal_code_binding(),

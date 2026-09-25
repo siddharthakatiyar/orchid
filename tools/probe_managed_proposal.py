@@ -33,7 +33,11 @@ def _proposal_evidence(operation, evidence_root, *, native_trial=False):
     config.scratch_base_path.mkdir(mode=0o700, exist_ok=True)
     native = config.trusted_runtime_paths[0]
     scratch = CodexInvocationScratch.create(scratch_base=config.scratch_base_path.parent / 'qualification-scratch',
-        invocation_id='fixture-evidence', worktree_path=Path(operation.request.source.directory))
+        invocation_id='fixture-evidence', worktree_path=Path(operation.request.source.directory),
+        parent_tmp=config.parent_tmp_path,
+        protected_roots=tuple(p for p in (config.parent_home_path, config.parent_codex_home_path, operation.request.inputs.authority)
+                            if p is not None and (p == config.parent_home_path or config.parent_home_path is None
+                                                  or config.parent_home_path not in p.parents)))
     profile = build_candidate_profile(source=operation.request.source, scratch=scratch, runtime_paths=(native,))
     probes = {}
     for name, folder, case in (('transport', 'transport-good-final', 'good'), ('native', 'native-good-final', 'good'),
@@ -88,7 +92,8 @@ def native_trial_evidence(operation, evidence_root):
 def run(root, evidence_root, case):
     qualification = CURRENT_OFFLINE_QUALIFICATION.resolve()
     native_evidence = json.loads(qualification.read_text())
-    native = Path(native_evidence['launch_binding']['codex_binary_path'])
+    from providers.codex_launch import qualified_offline_native
+    native, _ = qualified_offline_native(qualification)
     operation = prepared(root, None, mode=case, qualify=False, timeout=90, managed=True, native_binary=native)
     evidence, decision = fixture_evidence(operation, evidence_root)
     assert decision.status == 'ready', decision

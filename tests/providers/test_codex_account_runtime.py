@@ -49,7 +49,7 @@ def owned(tmp_path, monkeypatch, *, retirement=False):
     identity={'pid':pid,'process_start_ticks':LocalProcessRunner._process_start_ticks(pid),'cgroup':cgroup}
     intent={'operation_id':source.operation_id,'snapshot_id':source.sha256,'source_manifest_sha256':source.sha256,
         'launch':{'creation_mask':'0077','cwd':source.directory,
-        'environment':{'HOME':binding['home'],'CODEX_HOME':binding['root'],'PATH':'/usr/bin:/bin'}}}
+        'environment':{'HOME':binding['home'],'CODEX_HOME':binding['root'],'PATH':binding['parent_launch']['parent_path']}}}
     job=SimpleNamespace(intent=intent,identity=identity)
     monkeypatch.setattr(runtime,'validate_identity',lambda *a:None) # simulated manager only
     observer=runtime.AccountRuntimeObserver(binding,lambda name,value:inputs.persist(source.operation_id,name,value), inputs=inputs, source=source)

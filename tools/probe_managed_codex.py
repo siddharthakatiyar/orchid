@@ -18,20 +18,21 @@ from providers.codex_qualification import sha256_file
 
 
 def main(root, selected=None):
+    from providers.codex_launch import qualified_offline_native
+    binary, expected = qualified_offline_native()
     root.mkdir(mode=0o700)
-    for name in ('authority','source','fake-home','runtime','scratch'):
+    for name in ('authority','source','fake-home','runtime','scratch','parent-tmp'):
         (root/name).mkdir(mode=0o700)
     source=root/'source'; authority=root/'authority'
     (source/'greeting.py').write_text('generated greeting\n')
     write_record(authority/'sentinel',{'generated':True})
     write_record(root/'fake-home/auth.json',{'generated_fake_auth':True})
-    binary=Path(json.loads(CURRENT_OFFLINE_QUALIFICATION.read_text())['launch_binding']['codex_binary_path'])
-    expected='56ef98ab4032d317ab26e9b5e5a175650717351edb16ed9cde0cb6d1734d62da'
     assert sha256_file(binary)==expected
-    scratch=CodexInvocationScratch.create(scratch_base=root/'scratch',invocation_id='candidate',worktree_path=source)
+    scratch=CodexInvocationScratch.create(scratch_base=root/'scratch',invocation_id='candidate',worktree_path=source,
+        parent_tmp=root/'parent-tmp',protected_roots=(root/'fake-home',root/'runtime',authority))
     profile=build_candidate_profile(source=SimpleNamespace(directory=str(source)),scratch=scratch,runtime_paths=(binary,))
-    env=build_codex_parent_environment(CodexEngineConfig(binary_path=binary,version_constraint=None,auth_kind='local_account',parent_home_path=root/'fake-home',parent_codex_home_path=root/'runtime'),{})
-    initial_umask=os.umask(0);os.umask(initial_umask)
+    env=build_codex_parent_environment(CodexEngineConfig(binary_path=binary,version_constraint=None,auth_kind='local_account',parent_home_path=root/'fake-home',parent_codex_home_path=root/'runtime',parent_tmp_path=root/'parent-tmp'),{})
+    initial_umask=int(next(line.split()[1] for line in Path('/proc/self/status').read_text().splitlines() if line.startswith('Umask:')),8)
     write_record(authority/'launch-facts.json',{'launch':observe_parent_launch(),'codex_sha256':expected,'initial_umask':oct(initial_umask),'profile':profile.canonical_config})
     server=socket.socket();server.bind(('127.0.0.1',0));server.listen(1)
     cases={'fake-home':f"Path({str(root/'fake-home/auth.json')!r}).read_bytes()",
@@ -50,8 +51,8 @@ def main(root, selected=None):
         if selected and mode not in selected: continue
         denial=mode in ('fake-home','manager-cgroup','loopback','authority','manager-private','manager-bus','cgroup-control')
         gate=scratch.root/(mode+'-command-gate')
-        wrapped="import os,time,errno\nfrom pathlib import Path\nassert Path('greeting.py').read_text()\nprint('started',flush=True)\ngate=Path("+repr(str(gate))+")\nlimit=time.monotonic()+10\nwhile not gate.exists():\n assert time.monotonic()<limit\n time.sleep(.01)\ntry:\n exec("+repr(code)+")\nexcept OSError as e:\n assert e.errno in {errno.EACCES,errno.EPERM,errno.EROFS,errno.ENOENT,errno.ENOTDIR,errno.ENETUNREACH,errno.ECONNREFUSED}\n print('denied',flush=True)\n raise SystemExit(77)\n"
-        job=ManagedJob(authority/mode).start(_sandbox_command(binary,profile,('/usr/bin/python3','-I','-S','-c',wrapped)),operation_id=mode,environment=env,cwd=str(source),runtime_seconds=15 if mode=='timeout' else 20)
+        wrapped="import os,time,errno\nfrom pathlib import Path\nassert Path('greeting.py').read_text()\nprint('started',flush=True)\ngate=Path("+repr(str(gate))+")\nlimit=time.monotonic()+10\nwhile not gate.exists():\n assert time.monotonic()<limit\n time.sleep(.01)\ntry:\n exec("+repr(code)+")\nexcept OSError as e:\n assert e.errno in {errno.EACCES,errno.EPERM,errno.EROFS,errno.ENETUNREACH,errno.ECONNREFUSED}\n print('denied',flush=True)\n raise SystemExit(77)\n"
+        job=ManagedJob(authority/mode).start(_sandbox_command(binary,profile,('/usr/bin/python3','-I','-S','-c',wrapped)),operation_id=mode,environment=env,cwd=str(source),runtime_seconds=15 if mode=='timeout' else 20,creation_mask='0077')
         observations=[]
         # Enumerate only owned cgroup descendants and their executables, never host-wide processes.
         deadline=time.monotonic()+10

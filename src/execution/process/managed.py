@@ -238,7 +238,13 @@ class ManagedJob:
         if (type(runtime_seconds) is not int or not 1 <= runtime_seconds <= 300
                 or type(stop_seconds) is not int or not 1 <= stop_seconds <= 10):
             raise ManagedJobError('invalid_deadline')
-        if environment.get('PATH') != '/usr/bin:/bin' or any(
+        from providers.codex_launch import CODEX_PARENT_PATH, observe_parent_launch
+        parent_path = environment.get('PATH')
+        if parent_path == CODEX_PARENT_PATH:
+            # Native setup has one reviewed dependency path; workers still get
+            # the restricted path from the rendered containment policy.
+            observe_parent_launch(parent_path)
+        if parent_path not in ('/usr/bin:/bin', CODEX_PARENT_PATH) or any(
                 not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k) or '\x00' in v
                 for k, v in environment.items()):
             raise ManagedJobError('invalid_explicit_environment')

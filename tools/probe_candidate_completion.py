@@ -63,6 +63,8 @@ def reopen(root):
 
 
 def run(root, transport, layout, retirement):
+    from providers.codex_launch import qualified_offline_native, REVIEWED_OFFLINE_CANDIDATE
+    native, _ = qualified_offline_native()
     root.mkdir(mode=0o700)
     generated = root / 'generated'
     home = generated / 'home'
@@ -75,7 +77,7 @@ def run(root, transport, layout, retirement):
     (account / 'auth.json').write_text('{"generated_fake_auth":true}')
     status = generated / 'status'
     observed = observe_account_status(authority=status, home=home, codex_home=account,
-                                      operation_id='completion-fixture-status')
+                                      operation_id='completion-fixture-status', native_selection=REVIEWED_OFFLINE_CANDIDATE.value)
     assert observed['status'] == 'local_account_label_observed'
     assigned = []
     def claim(inputs):
@@ -89,7 +91,7 @@ def run(root, transport, layout, retirement):
                                         mount_scaffolds=True, before_source=claim)
     inputs, source = fixture
     operation = prepared(root, None, qualify=False, timeout=180, managed=True,
-        native_binary=NATIVE_BINARY, account_runtime=(home, account, status),
+        native_binary=native, account_runtime=(home, account, status),
         mount_scaffolds=True, runtime_retirement_evidence=retirement,
         fixture=fixture, fixture_identity=True, execution_id=EXECUTION)
     supervisor = assigned[0]

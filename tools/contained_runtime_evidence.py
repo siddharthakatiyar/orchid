@@ -112,7 +112,8 @@ def build_offline_proof(root, transport, *, layout_proof=None, retirement_proof=
     root.mkdir(mode=0o700)
     qualification = CURRENT_OFFLINE_QUALIFICATION.resolve()
     qualified = read_record(qualification)
-    native = Path(qualified['launch_binding']['codex_binary_path'])
+    from providers.codex_launch import qualified_offline_native, REVIEWED_OFFLINE_CANDIDATE
+    native, _ = qualified_offline_native()
     launcher = Path(qualified['launch_binding']['codex_launcher_path'])
     cases = {}
     for variant in ('good','weakened'):
@@ -133,7 +134,7 @@ def build_offline_proof(root, transport, *, layout_proof=None, retirement_proof=
               'model_providers':{'generated_provider':{'name':'generated','base_url':'http://127.0.0.1:1','wire_api':'responses'}}}
     with (account/'config.toml').open('x') as stream:
         stream.write('\n'.join(f'{key}={fixture_toml(value)}' for key,value in config.items())+'\n')
-    status = observe_account_status(authority=generated/'status',home=home,codex_home=account,operation_id='contained-offline-status')
+    status = observe_account_status(authority=generated/'status',home=home,codex_home=account,operation_id='contained-offline-status', native_selection=REVIEWED_OFFLINE_CANDIDATE.value)
     if status['status'] != 'local_account_label_observed':
         raise ValueError('offline_generated_status_unavailable')
     operation,result = fake_pipeline(root/'fake-pipeline',Path(transport),generated,

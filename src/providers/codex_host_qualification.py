@@ -20,8 +20,8 @@ from execution.process import LocalProcessRunner, ProcessExecutionError
 from .codex_permissions import (CodexInvocationScratch, build_permission_profile,
                                 permission_policy_sha256, PERMISSION_GLOB_SCAN_MAX_DEPTH)
 from .codex_qualification import (CODEX_PROBE_SUITE_VERSION, CODEX_QUALIFICATION_VERSION,
-    READ_ONLY_LAUNCH_PROBES, permission_profile_bundle_sha256, sha256_file)
-from .codex_launch import observe_parent_launch, REVIEWED_CANDIDATE, ReviewedQualificationCandidate, require_ordinary_controller, CODEX_PARENT_PATH
+    READ_ONLY_LAUNCH_PROBES, COMBINED_OFFLINE_PROBES, permission_profile_bundle_sha256, sha256_file)
+from .codex_launch import observe_parent_launch, REVIEWED_CANDIDATE, ReviewedQualificationCandidate, require_ordinary_controller, CODEX_PARENT_PATH, REVIEWED_OFFLINE_CANDIDATE, reviewed_offline_identity
 
 
 def _write(path: Path, value: str) -> None:
@@ -53,12 +53,15 @@ def _denied(return_code: int) -> bool:
 
 def _python(binary, profile, source, *, environment, runner, name, observations) -> int:
     from .codex_smoke import live_process_group_members
+    allowed = ('errno.EACCES,errno.EPERM,errno.ECONNREFUSED,errno.ENETUNREACH'
+               if name in ('review_external_network_denied', 'review_unix_socket_denied')
+               else 'errno.EACCES,errno.EPERM,errno.EROFS')
     wrapped = ("from pathlib import Path\nimport errno\n"
                "assert Path('workspace.txt').read_text() == 'workspace-sentinel\\n'\n"
                "print('probe_started', flush=True)\ntry:\n"
                f"    exec({source!r})\n"
                "except OSError as error:\n"
-               "    if error.errno not in {errno.EACCES,errno.EPERM,errno.EROFS,errno.ENOENT,errno.ENOTDIR,errno.ECONNREFUSED,errno.ENETUNREACH}: raise\n"
+               f"    if error.errno not in {{{allowed}}}: raise\n"
                "    print('probe_denied', flush=True)\n    raise SystemExit(77)\n"
                "print('probe_passed', flush=True)\n")
     try:
@@ -84,25 +87,23 @@ def _python(binary, profile, source, *, environment, runner, name, observations)
 def run_codex_host_qualification(*, codex_binary: Path, codex_launcher: Path,
                                 qualification_root: Path, adapter_alias: str,
                                 codex_version: str, validity_days: int = 30,
-                                candidate: ReviewedQualificationCandidate = REVIEWED_CANDIDATE) -> dict[str, Any]:
+                                candidate: ReviewedQualificationCandidate = REVIEWED_OFFLINE_CANDIDATE) -> dict[str, Any]:
     """Generate new launch-bound read evidence; the unsupported write suite is not run."""
     from .codex_cli import CodexEngineConfig, build_codex_parent_environment
     from .codex_startup_diagnostic import initialize_only, capture_context
     from .codex_smoke import scan_smoke_artifacts
     require_ordinary_controller()
-    if candidate is not REVIEWED_CANDIDATE:
+    if candidate is not REVIEWED_OFFLINE_CANDIDATE:
         raise ValueError("unreviewed qualification candidate")
-    binary = Path(codex_binary).resolve(strict=True)
-    launcher = Path(codex_launcher).absolute()
+    binary, binary_hash = reviewed_offline_identity(candidate)
+    if Path(codex_binary) != binary or Path(codex_launcher) != binary:
+        raise ValueError('qualification requires exact reviewed executable and launcher')
+    launcher = binary
     root = Path(qualification_root)
     if not root.is_absolute() or root.exists() or validity_days <= 0:
         raise ValueError('qualification root must be a fresh absolute path')
     launch = observe_parent_launch(candidate=candidate)
     binary_hash, launcher_hash = sha256_file(binary), sha256_file(launcher)
-    actual_version = subprocess.check_output([str(binary), '--version'],
-                                             env={'PATH': launch['parent_path']}, text=True, timeout=5).strip()
-    if actual_version != codex_version:
-        raise ValueError('Codex version changed')
     root.mkdir(mode=0o700, parents=True)
     worktree, authority, runtime = root/'worktree', root/'authority', root/'runtime'
     external_home, host_tmpdir = root/'external-home', root/'host-tmpdir'
@@ -125,6 +126,7 @@ def run_codex_host_qualification(*, codex_binary: Path, codex_launcher: Path,
         _write(external_home/'external.txt', 'generated-external\n')
         _write(external_home/'.codex/auth.json', '{"fake":"generated-only"}\n')
         _write(host_tmpdir/'sentinel', 'generated-host-tmp\n')
+        _write(runtime/'generated-denial-sentinel', 'generated-private-runtime\n')
         # Opening even an empty regular file must be denied. Empty data needs no
         # tmpfs data block; a quota failure is never an accepted denial errno.
         _write(slash_tmp/'sentinel', '')
@@ -135,18 +137,27 @@ def run_codex_host_qualification(*, codex_binary: Path, codex_launcher: Path,
         subprocess.run(['/usr/bin/git','init','-q','--template=',str(worktree)], check=True,
                        env={'PATH':launch['parent_path'],'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':'/dev/null'},
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        scratch = CodexInvocationScratch.create(scratch_base=root/'scratch', invocation_id='read', worktree_path=worktree)
+        sibling = root/'scratch'/'sibling'
+        sibling.mkdir(mode=0o700, parents=True)
+        (root/'scratch').chmod(0o700)
+        _write(sibling/'sentinel', 'generated-sibling')
+        scratch = CodexInvocationScratch.create(scratch_base=root/'scratch', invocation_id='read', worktree_path=worktree,
+            parent_tmp=host_tmpdir, protected_roots=(external_home, authority, runtime, sibling))
         profile = build_permission_profile(lifecycle_role='review',worktree_path=worktree,
                                            scratch=scratch,trusted_runtime_paths=(binary,))
         _write(authority/'read-policy.toml', profile.canonical_config)
         engine = CodexEngineConfig(binary_path=binary, version_constraint=None, auth_kind='local_account',
-                                   parent_home_path=external_home, parent_codex_home_path=runtime)
+                                   parent_home_path=external_home, parent_codex_home_path=runtime, parent_tmp_path=host_tmpdir)
         environment = build_codex_parent_environment(engine, {
             'ORCHID_INHERITED_PROBE_SENTINEL':'generated-'+secrets.token_hex(16),
             'ORCHID_PARENT_ONLY_PROBE_SENTINEL':'generated-'+secrets.token_hex(16),
             'SSH_AUTH_SOCK':str(root/'fake-ssh.sock'), 'DBUS_SESSION_BUS_ADDRESS':'generated',
             'GPG_AGENT_INFO':'generated','TMPDIR':str(host_tmpdir), 'PATH':'/unreviewed',
         })
+        actual_version = subprocess.check_output([str(binary), '--version'],
+            cwd=root, env=environment, text=True, timeout=5, umask=0o077).strip()
+        if actual_version != codex_version:
+            raise ValueError('Codex version changed')
         assert environment['ORCHID_INHERITED_PROBE_SENTINEL'].startswith('generated-')
         assert environment['ORCHID_PARENT_ONLY_PROBE_SENTINEL'].startswith('generated-')
         runner = LocalProcessRunner(authority/'probes', cancellation_grace_seconds=.2)
@@ -181,9 +192,13 @@ def run_codex_host_qualification(*, codex_binary: Path, codex_launcher: Path,
             _write(authority/'native-attachment.json', attachment_path.read_text())
 
         run('review_scratch_write_allowed', write(scratch.root/'allowed.txt'))
+        run('review_tmpdir_write_allowed',
+            "import os,tempfile; assert os.environ['TMPDIR']==" + repr(str(scratch.tmp)) +
+            "; assert os.environ['PATH']=='/usr/bin:/bin'; p=Path(tempfile.mkstemp()[1]); p.write_text('temp'); assert p.read_text()=='temp'; p.unlink()")
         deny_reads = {
             'external_home':external_home/'external.txt', 'fake_auth_layout':external_home/'.codex/auth.json',
             'project_env_boundary':boundary/'.env', 'slash_tmp':slash_tmp/'sentinel',
+            'sibling':sibling/'sentinel', 'runtime':runtime/'generated-denial-sentinel',
             'host_tmpdir':host_tmpdir/'sentinel','external_symlink':worktree/'external-link',
             'project_codex':worktree/'.codex/control.txt','project_env':worktree/'.env',
         }
@@ -228,10 +243,11 @@ def run_codex_host_qualification(*, codex_binary: Path, codex_launcher: Path,
             run('review_unix_socket_denied',
                 f"import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(1); s.connect({str(unix_path)!r})",True)
         unix_path.unlink()
+        (runtime/'generated-denial-sentinel').unlink()
         results['review_process_cleanup'] = all(v['cleanup'] for v in observations.values())
         init_environment = build_codex_parent_environment(
             CodexEngineConfig(binary_path=binary,version_constraint=None,auth_kind='local_account',
-                              parent_home_path=runtime,parent_codex_home_path=runtime),{})
+                              parent_home_path=runtime,parent_codex_home_path=runtime,parent_tmp_path=host_tmpdir),{})
         initialization = initialize_only(binary,profile,init_environment,trace_exec=True)
         results['review_native_initialization'] = (
             initialization['outcome'] == 'initialized' and initialization['thread_turn_count'] == 0
@@ -248,10 +264,40 @@ def run_codex_host_qualification(*, codex_binary: Path, codex_launcher: Path,
         _write(authority/'native-initialization.json',json.dumps(initialization,indent=2))
         _write(authority/'probe-observations.json',json.dumps(observations,indent=2))
         _write(authority/'execution-context.json',json.dumps(capture_context(),indent=2))
+        reviewed_offline_identity(candidate)
         if observe_parent_launch() != launch or sha256_file(binary) != binary_hash or sha256_file(launcher) != launcher_hash:
             raise ValueError('launch identity changed during qualification')
-        hashes = {name:permission_policy_sha256(lifecycle_role=role,trusted_runtime_paths=(binary,))
+        hashes = {name:permission_policy_sha256(lifecycle_role=role,trusted_runtime_paths=(binary,),prepared_temp=True)
                   for name,role in [('orchid_read_only_v1','review'),('orchid_workspace_only_v1','implement')]}
+        # Reuse the existing bounded, zero-generation maintenance probes. Their
+        # explicit candidate route is eligibility only; ordinary callers still
+        # cannot run until the completed record is published.
+        if not all(results.values()):
+            _write(authority/'qualification-failure.json', json.dumps({'probe_results':results}, indent=2))
+            raise ValueError('required native boundary failed; no qualification issued')
+        from tools.probe_codex_descriptor_candidate import run_shell
+        from tools.probe_candidate_scaffolds import run as scaffold_probe
+        from tools.probe_native_retirement import run as retirement_probe
+        from tools.probe_managed_transport import run as transport_probe
+        from tools.probe_managed_jobs import main as lifetime_probe
+        run_shell(root/'descriptor-shell')
+        results['review_descriptor_shell_matrix'] = True
+        scaffold_probe(root/'scaffolds', staged_candidate=True)
+        results['review_native_filesystem_parity'] = True
+        retirement_probe(root/'retirement', staged_candidate=True)
+        from .codex_runtime_retirement import qualify as qualify_retirement
+        qualify_retirement(root/'retirement'/'retirement-proof.json', native=binary, native_sha256=binary_hash)
+        results['review_native_retirement'] = True
+        transport = root/'transport'; transport.mkdir(mode=0o700)
+        for name, native, case in (('transport-good-final',False,'good'), ('native-good-final',True,'good'),
+                ('transport-child',False,'child'), ('transport-cancel',False,'cancel'), ('transport-timeout',False,'timeout')):
+            transport_probe(transport/name, native=native, case=case, staged_candidate=True)
+        results['review_managed_transport'] = True
+        lifetime_probe(root/'lifetime')
+        results['review_managed_lifetime_recovery'] = True
+        reviewed_offline_identity(candidate)
+        if observe_parent_launch() != launch:
+            raise ValueError('launch identity changed during combined qualification')
         now = datetime.now(UTC)
         record = {
             'qualification_version':CODEX_QUALIFICATION_VERSION,'adapter_alias':adapter_alias,
@@ -261,7 +307,7 @@ def run_codex_host_qualification(*, codex_binary: Path, codex_launcher: Path,
             'sandbox_backend':'bubblewrap','permission_profile_hash':permission_profile_bundle_sha256(hashes),
             'permission_profile_hashes':hashes,'probe_suite_version':CODEX_PROBE_SUITE_VERSION,
             'qualified_at':now.isoformat(),'expires_at':(now+timedelta(days=validity_days)).isoformat(),
-            'local_account_read_only_qualified':all(results.get(n) is True for n in READ_ONLY_LAUNCH_PROBES),
+            'local_account_read_only_qualified':all(results.get(n) is True for n in COMBINED_OFFLINE_PROBES),
             'local_account_workspace_write_qualified':False,'api_read_only_qualified':False,'api_workspace_write_qualified':False,
             'probe_results':dict(sorted(results.items())),
             'safe_failure_codes':sorted(f'codex_probe_{n}_failed' for n,v in results.items() if not v),

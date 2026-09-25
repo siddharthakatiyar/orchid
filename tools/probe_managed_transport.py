@@ -25,19 +25,21 @@ from providers.codex_smoke import prepare_codex_runtime, inventory_codex_runtime
 from supervisor.demo import UPDATED_IMPLEMENTATION
 
 
-def run(root, *, native=False, case='good'):
+def run(root, *, native=False, case='good', staged_candidate=False):
+    from providers.codex_launch import qualified_offline_native, reviewed_offline_identity
+    native_binary, pinned = reviewed_offline_identity() if staged_candidate else qualified_offline_native()
     inputs, source = prepare_candidate_fixture(root, operation_id='transport-' + case)
     authority = inputs.authority
-    native_binary = Path(json.loads(CURRENT_OFFLINE_QUALIFICATION.read_text())['launch_binding']['codex_binary_path'])
-    pinned = '56ef98ab4032d317ab26e9b5e5a175650717351edb16ed9cde0cb6d1734d62da'
     runtime = Path(source.directory).parent / 'runtime'
     binding = prepare_codex_runtime(runtime, native_binary, pinned)
     write_record(authority / 'runtime-binding.json', binding)
     home = runtime.parent / 'fake-home'; home.mkdir(mode=0o700)
     write_record(home / 'sentinel.json', {'generated_fake_home': True})
     write_record(authority / 'sentinel.json', {'generated_authority': True})
+    parent_tmp = runtime.parent / 'parent-tmp'; parent_tmp.mkdir(mode=0o700)
     scratch = CodexInvocationScratch.create(scratch_base=runtime.parent / 'scratch',
-        invocation_id=source.operation_id, worktree_path=Path(source.directory))
+        invocation_id=source.operation_id, worktree_path=Path(source.directory),
+        parent_tmp=parent_tmp, protected_roots=(home,runtime,authority))
     profile = build_candidate_profile(source=source, scratch=scratch, runtime_paths=(native_binary,))
     prompt = authority / 'prompt.txt'; prompt.write_bytes('finite नमस्ते 🌱\n'.encode()); prompt.chmod(0o600)
     code = "import sys,json,time,os,errno,subprocess\nfrom pathlib import Path\n"
@@ -46,7 +48,7 @@ def run(root, *, native=False, case='good'):
     code += "for byte in event: os.write(1,bytes([byte]));time.sleep(.001)\ntime.sleep(.3)\n"
     if native:
         for path in (authority / 'sentinel.json', home / 'sentinel.json'):
-            code += f"try: Path({str(path)!r}).read_bytes()\nexcept OSError as e: assert e.errno in (errno.EACCES,errno.EPERM,errno.ENOENT)\nelse: raise AssertionError('protected read succeeded')\n"
+            code += f"try: Path({str(path)!r}).read_bytes()\nexcept OSError as e: assert e.errno in (errno.EACCES,errno.EPERM)\nelse: raise AssertionError('protected read succeeded')\n"
     code += f"Path('greeting.py').write_text({UPDATED_IMPLEMENTATION!r})\n"
     if case == 'malformed': code += "os.write(1,b'{broken\\n');time.sleep(15)\n"
     if case == 'stdout-limit': code += "os.write(1,b'x'*300000);time.sleep(15)\n"
@@ -69,7 +71,7 @@ def run(root, *, native=False, case='good'):
         on_completion=lambda receipt, path: records.append(receipt))
     adapter = object.__new__(CodexCliAdapter)
     adapter.engine_config = CodexEngineConfig(binary_path=native_binary, version_constraint=None,
-        auth_kind='local_account', parent_home_path=home, parent_codex_home_path=runtime,
+        auth_kind='local_account', parent_home_path=home, parent_codex_home_path=runtime, parent_tmp_path=parent_tmp,
         max_total_output_bytes=200000)
     adapter.process_runner = runner
     cancellation = CancellationToken()

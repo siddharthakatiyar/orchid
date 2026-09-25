@@ -98,7 +98,7 @@ def test_request_environment_bootstrap_and_substitution(tmp_path, monkeypatch):
     monkeypatch.setenv('UNRELATED', EMAIL)
     request, _ = status.status_request(home, root)
     assert request['environment'] == {'HOME': str(home), 'CODEX_HOME': str(root),
-                                     'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'}
+                                     'PATH': '/opt/orchid/bubblewrap/0.12.0/bin:/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'}
     binary = fake_native(tmp_path, '')
     monkeypatch.setattr(wrapper, 'NATIVE_BINARY', binary)
     monkeypatch.setattr(wrapper, 'NATIVE_SHA256', sha256(binary.read_bytes()).hexdigest())
@@ -128,7 +128,7 @@ def test_managed_observation_requires_verified_completion(tmp_path, monkeypatch,
             assert command == ('/usr/bin/python3','-I','-S',str(status.WRAPPER))
             assert kw['creation_mask'] == '0077' and kw['runtime_seconds'] == 20
             assert kw['environment'] == {'HOME': str(home), 'CODEX_HOME': str(root),
-                                         'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'}
+                                         'PATH': '/opt/orchid/bubblewrap/0.12.0/bin:/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'}
             assert Path(kw['cwd']).name == 'neutral'
             kw['before_release']()
             self.root.mkdir(mode=0o700)

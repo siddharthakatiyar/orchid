@@ -24,8 +24,10 @@ from tools.probe_managed_proposal import fixture_evidence
 
 def run(root, transport_evidence, generated, case='good', *, layout_proof=None, retirement_proof=None,
         prepared_operation=None):
+    from providers.codex_launch import qualified_offline_native
+    native, _ = qualified_offline_native()
     account = generated / 'home/.codex'
-    operation = prepared_operation or prepared(root, None, mode='terminal-cancel' if case=='terminal-cancel' else 'good', qualify=False, timeout=90, managed=True, native_binary=NATIVE_BINARY,
+    operation = prepared_operation or prepared(root, None, mode='terminal-cancel' if case=='terminal-cancel' else 'good', qualify=False, timeout=90, managed=True, native_binary=native,
         account_runtime=(generated/'home',account,generated/'status'),
         mount_scaffolds=layout_proof is not None, runtime_retirement_evidence=retirement_proof)
     if layout_proof is not None:
@@ -35,8 +37,10 @@ def run(root, transport_evidence, generated, case='good', *, layout_proof=None, 
     inputs, source = operation.request.inputs, operation.request.source
     # Render the exact future scratch paths without precreating invocation scratch.
     scratch = CodexInvocationScratch.create(scratch_base=adapter.engine_config.scratch_base_path,
-        invocation_id=source.operation_id, worktree_path=Path(source.directory))
-    profile = build_candidate_profile(source=source,scratch=scratch,runtime_paths=(NATIVE_BINARY,))
+        invocation_id=source.operation_id, worktree_path=Path(source.directory),
+        parent_tmp=adapter.engine_config.parent_tmp_path,
+        protected_roots=(adapter.engine_config.parent_home_path, inputs.authority))
+    profile = build_candidate_profile(source=source,scratch=scratch,runtime_paths=(native,))
     gate = scratch.root/'runtime-observed'
     code = 'from pathlib import Path\nimport time,stat\n'
     code += f'gate=Path({str(gate)!r});deadline=time.monotonic()+25\nwhile not gate.exists():\n assert time.monotonic()<deadline\n time.sleep(.02)\n'
@@ -46,17 +50,17 @@ def run(root, transport_evidence, generated, case='good', *, layout_proof=None, 
         tests = 'import unittest\nclass Weakened(unittest.TestCase):\n    def test_no_behavior(self):\n        self.assertTrue(True)\n'
     for name, data in (('greeting.py',implementation),('test_greeting.py',tests)):
         code += f'p=Path({name!r});mode=stat.S_IMODE(p.stat().st_mode);p.write_text({data!r});assert stat.S_IMODE(p.stat().st_mode)==mode\n'
-    command = _sandbox_command(NATIVE_BINARY,profile,('/usr/bin/python3','-I','-S','-c',code))
+    command = _sandbox_command(native,profile,('/usr/bin/python3','-I','-S','-c',code))
     scratch.cleanup()
     original = adapter.engine_config.binary_path.read_text()
     old = "Path('greeting.py').write_text(implementation)\nPath('test_greeting.py').write_text(tests)"
     new = ('import resource\nresource.setrlimit(resource.RLIMIT_CORE,(0,0))\n'
-        +f'assert subprocess.run({command!r},stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,timeout=35,env={{"HOME":os.environ["HOME"],"CODEX_HOME":os.environ["CODEX_HOME"],"PATH":{CODEX_PARENT_PATH!r},"LC_ALL":"C.UTF-8"}}).returncode==0')
+        +f'assert subprocess.run({command!r},stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,timeout=35,env={{"HOME":os.environ["HOME"],"CODEX_HOME":os.environ["CODEX_HOME"],"PATH":{CODEX_PARENT_PATH!r},"LC_ALL":"C.UTF-8","TMPDIR":os.environ["TMPDIR"]}}).returncode==0')
     assert old in original
     if retirement_proof is not None and case != 'no-native':
         from tools.probe_native_retirement import initialization_command, initialization_driver
         retirement_gate = inputs.authority/'retirement-observed.json'
-        driver = initialization_driver(initialization_command(profile),Path(source.directory),retirement_gate)
+        driver = initialization_driver(initialization_command(profile,binary=native),Path(source.directory),retirement_gate)
         prefix, suffix = driver.split('p.stdin.close()',1)
         prefix = '\n'.join(line for line in prefix.splitlines() if not line.startswith('print(json.dumps('))+'\n'
         suffix = '\n'.join(line for line in suffix.splitlines() if not line.startswith('print(json.dumps('))+'\n'
@@ -87,7 +91,7 @@ def run(root, transport_evidence, generated, case='good', *, layout_proof=None, 
     assert decision.status=='ready',decision
     qualification=CURRENT_OFFLINE_QUALIFICATION.resolve()
     native_evidence=json.loads(qualification.read_text())
-    checks=QualifiedFixtureRunner(inputs,qualification_path=qualification,binary=NATIVE_BINARY,
+    checks=QualifiedFixtureRunner(inputs,qualification_path=qualification,binary=native,
         launcher=Path(native_evidence['launch_binding']['codex_launcher_path']))
     if case == 'missing-receipt':
         from contracts import CancellationToken

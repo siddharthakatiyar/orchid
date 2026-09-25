@@ -22,7 +22,8 @@ from execution.candidate_test_completion import completion_code_binding, scoped_
 from providers.codex_smoke import prepare_codex_runtime
 from providers.codex_cli import CodexEngineConfig, build_codex_parent_environment
 from providers.codex_host_qualification import _sandbox_command
-from providers.codex_permissions import CodexInvocationScratch, build_permission_profile, permission_policy_sha256
+from providers.codex_permissions import (CodexInvocationScratch, build_permission_profile, permission_policy_sha256,
+                                         temp_mapping_record, validate_temp_profile)
 from providers.codex_qualification import (
     CodexContainmentQualification, current_qualification_facts, evaluate_qualification,
 )
@@ -41,6 +42,10 @@ class QualifiedFixtureRunner:
         runtime = self.inputs.authority.parent / f"contained-{run_id}"
         scratch = None
         try:
+            from providers.codex_launch import qualified_offline_native
+            selected, selected_hash = qualified_offline_native(self.qualification_path)
+            if self.binary != selected or self.launcher != selected:
+                raise ValueError('fixture_unreviewed_native_selection')
             qualification_bytes = read_trusted_file(self.qualification_path, 65536)
             evidence = CodexContainmentQualification.from_mapping(json.loads(qualification_bytes))
             # Verify approved bytes before even invoking the trusted version command.
@@ -49,16 +54,18 @@ class QualifiedFixtureRunner:
                 raise ValueError("fixture_binary_identity_mismatch")
             runtime.mkdir(mode=0o700)
             home, codex_home = runtime / "home", runtime / "codex"
-            native_sha256 = sha256_hex(self.binary.read_bytes())
+            native_sha256 = selected_hash
+            parent_tmp = runtime / "parent-tmp"
+            parent_tmp.mkdir(mode=0o700)
             bindings = {name: prepare_codex_runtime(runtime / name, self.binary, native_sha256)
                         for name in ("home", "codex")}
             engine = CodexEngineConfig(binary_path=self.binary, version_constraint=None, auth_kind="local_account",
-                                       parent_home_path=home, parent_codex_home_path=codex_home)
+                                       parent_home_path=home, parent_codex_home_path=codex_home, parent_tmp_path=parent_tmp)
             environment = build_codex_parent_environment(engine, {})
             version = subprocess.run((str(self.binary), "--version"), cwd=runtime,
                                      env=environment, capture_output=True, text=True,
                                      timeout=5, check=True, umask=0o077).stdout.strip()
-            hashes = {name: permission_policy_sha256(lifecycle_role=role, trusted_runtime_paths=(self.binary,))
+            hashes = {name: permission_policy_sha256(lifecycle_role=role, trusted_runtime_paths=(self.binary,), prepared_temp=True)
                       for name, role in (("orchid_read_only_v1", "review"), ("orchid_workspace_only_v1", "implement"))}
             facts = current_qualification_facts(adapter_alias="codex_cli_v1", codex_version=version,
                                                codex_binary_path=self.binary, codex_launcher_path=self.launcher,
@@ -68,7 +75,8 @@ class QualifiedFixtureRunner:
             if not ready:
                 return CheckObservation(view.candidate_sha, view.sha256, check.sha256, "not_run", "not_run", reason)
             scratch = CodexInvocationScratch.create(scratch_base=runtime / "scratch",
-                                                    invocation_id=run_id, worktree_path=Path(view.directory))
+                                                    invocation_id=run_id, worktree_path=Path(view.directory),
+                                                    parent_tmp=parent_tmp, protected_roots=(home, codex_home, self.inputs.authority))
             profile = build_permission_profile(lifecycle_role="review", worktree_path=Path(view.directory),
                                                scratch=scratch, trusted_runtime_paths=(self.binary,))
             if profile.policy_sha256 != facts.permission_profile_hashes[profile.name]:
@@ -82,6 +90,7 @@ class QualifiedFixtureRunner:
                 "qualification_sha256": sha256_hex(qualification_bytes), "qualification_facts": facts,
                 "command_sha256": sha256_hex(canonical_json_bytes(command)), "command": command,
                 "profile": profile.canonical_config, "profile_sha256": profile.canonical_sha256,
+                "temp_mapping": temp_mapping_record(profile), "temp_binding_sha256": profile.temp_binding_sha256,
                 "parent_environment": environment, "timeout_seconds": 10, "output_limit_bytes": 1048576,
                 "check_id": check.check_id, "test_command": python_check_command(check),
                 "creation_mask": "0077", "code_binding": completion_code_binding(),
@@ -95,6 +104,7 @@ class QualifiedFixtureRunner:
             }
             self.inputs.persist(view.operation_id, f"contained-intent-{check.check_id}", intent)
             # No changed profile/evidence/binary may cross the spawn boundary.
+            validate_temp_profile(profile)
             current = current_qualification_facts(adapter_alias="codex_cli_v1", codex_version=version,
                                                   codex_binary_path=self.binary, codex_launcher_path=self.launcher,
                                                   permission_profile_hashes=hashes)
