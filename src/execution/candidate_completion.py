@@ -1,7 +1,7 @@
 """Offline, prospective candidate handoff at the trusted completion boundary.
 
-Ordering is recoverable, not atomic across Git, files, and SQLite. The normal
-supervisor does not route here. A recorded fixture assignment precedes generation;
+Ordering is recoverable, not atomic across Git, files, and SQLite. The explicit offline
+supervisor route and standalone C1 bridge share this boundary. Assignment precedes generation;
 reopening uses original evidence and never invokes an adapter or creates a commit.
 """
 from __future__ import annotations
@@ -39,9 +39,14 @@ def _identity(path):
 
 
 @contextmanager
-def _exclusive(store):
+def _exclusive(store, supervisor=None):
     # Same ownership boundary as TruthSliceSupervisor.run: the lifecycle driver
     # cannot concurrently dispatch while this explicit completion is in progress.
+    import threading
+    if (supervisor is not None and supervisor.store is store
+            and getattr(supervisor, '_owned_thread', None) == threading.get_ident()):
+        yield
+        return
     path = store.database_path.resolve().with_name(store.database_path.name + '.supervisor.lock')
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
@@ -104,7 +109,7 @@ class CandidateCompletionBridge:
     def bind(self, source, snapshot):
         """Bind an actual claim, selected snapshot and report destination before edits."""
         inputs = self.inputs
-        with _exclusive(inputs.store):
+        with _exclusive(inputs.store, self.supervisor):
             if inputs.store.get_artifact(inputs._artifact_id(source.operation_id, 'proposal-intent')):
                 raise CandidateError('handoff_assignment_too_late')
             inputs.verify_source(source)
@@ -166,7 +171,7 @@ class CandidateCompletionBridge:
             inputs.persist(source.operation_id, 'assignment', assignment)
             return assignment
 
-    def _assignment(self, source, cancellation):
+    def _assignment(self, source, cancellation, *, completed=False):
         a = self._load(source.operation_id, 'assignment')
         snapshot = load_persisted_execution_snapshot(self.inputs.store, a['snapshot_id'])
         if (a['version'] != 'candidate-assignment/v1' or a['mode'] != 'offline_fixture'
@@ -179,7 +184,14 @@ class CandidateCompletionBridge:
                 or a['branch'] != f'refs/heads/task/{source.task_id}/{source.operation_id}'
                 or a['message'] != self.finalizer._message(source.operation_id)):
             raise CandidateError('handoff_assignment_identity_changed')
-        assignment_owner(self.inputs, a, cancellation)
+        if completed:
+            task = self.inputs.store.get_task(source.task_id)
+            if (task['state'] not in {'RUNNING', 'SELF_TEST', 'REVIEW', 'INTEGRATION', 'DONE'}
+                    or not task['attempts'] or task['attempts'][-1]['id'] != a['attempt_id']
+                    or self.inputs.store.get_worktree(a['execution_id']) != a['worktree_record']):
+                raise CandidateError('handoff_completed_assignment_changed')
+        else:
+            assignment_owner(self.inputs, a, cancellation)
         worktree = Path(a['worktree_record']['path'])
         metadata = self._metadata(worktree, a['branch'])
         report_dir = real_directory(worktree / '.orchid')
@@ -311,9 +323,9 @@ class CandidateCompletionBridge:
     def verify_completion(self, operation_id):
         """Independently reopen a completed chain; missing effects are not repaired."""
         inputs = self.inputs
-        with _exclusive(inputs.store):
+        with _exclusive(inputs.store, self.supervisor):
             source = inputs.load_source(operation_id)
-            assignment, snapshot = self._assignment(source, None)
+            assignment, snapshot = self._assignment(source, None, completed=True)
             intent = self._load(operation_id, 'handoff-intent')
             intent_hash = sha256_hex(canonical_json_bytes(intent))
             completed = self._load(operation_id, 'handoff-receipt')
@@ -430,7 +442,7 @@ class CandidateCompletionBridge:
             raise CandidateError('handoff_interruption_invalid')
         inputs = self.inputs
         token = cancellation or CancellationToken()
-        with _exclusive(inputs.store):
+        with _exclusive(inputs.store, self.supervisor):
             source = inputs.load_source(operation_id)
             assignment, snapshot = self._assignment(source, token)
             existing = inputs.store.get_artifact(inputs._artifact_id(operation_id, 'handoff-intent'))

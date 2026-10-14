@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from execution.candidate import CandidateError
+
 import hashlib
 import json
 import fcntl
@@ -97,6 +99,7 @@ class TruthSliceSupervisor:
         implementation_provider: str | None = None,
         review_provider: str | None = None,
         configured_execution: ConfiguredExecutionService | None = None,
+        offline_candidate=None,
         context_max_bytes: int = 64 * 1024,
         provider_timeout_seconds: float | None = None,
         crash_after_state: str | None = None,
@@ -157,6 +160,12 @@ class TruthSliceSupervisor:
         self.implementation_plan = dict(implementation_plan or {})
         self.review_plan = dict(review_plan or {"summary": "No blocking findings.", "findings": []})
         self.configured_execution = configured_execution
+        self.offline_candidate = offline_candidate
+        self._owned_thread = None
+        if offline_candidate is not None:
+            if configured_execution is None:
+                raise ValueError('offline candidate route requires configured execution')
+            offline_candidate.attach(self)
         self.implementation_provider = implementation_provider or "mock-worker"
         self.review_provider = review_provider or "mock-reviewer"
         self.provider_timeout_seconds = provider_timeout_seconds or 30
@@ -201,12 +210,22 @@ class TruthSliceSupervisor:
                     f"another supervisor is already driving {self.store.database_path}"
                 ) from exc
             try:
+                self._owned_thread = threading.get_ident()
                 return self._run_owned(ticket)
             except ClaimUnavailableError:
                 if self.store.get_control_mode()['mode'] != 'STOPPED':
                     raise
                 return self._outcome(str(ticket['task_id']), reason='STOP_ALL')
+            except CandidateError as exc:
+                if self.offline_candidate is None:
+                    raise
+                task = self.store.get_task(str(ticket['task_id']))
+                if task['state'] == 'CANCELLED':
+                    return self._outcome(str(ticket['task_id']), reason='STOP_ALL')
+                reason = self._block(ticket, evidence=[self._commit_evidence('base', str(ticket['base_sha']))], reason=str(exc))
+                return self._outcome(str(ticket['task_id']), reason=reason)
         finally:
+            self._owned_thread = None
             os.close(descriptor)
 
     def _run_owned(self, ticket: Mapping[str, Any]) -> SupervisorOutcome:
@@ -542,14 +561,17 @@ class TruthSliceSupervisor:
                 self._commit_evidence("candidate", candidate_sha),
             ],
         )
-        self.store.transition_task(
+        transitioned = self.store.transition_task(
             task_id,
             TaskState.SELF_TEST,
             evidence=[
                 self._artifact_evidence(artifact, "execution_result"),
                 self._commit_evidence("candidate", candidate_sha),
             ],
+            unless_stopped=True,
         )
+        if transitioned["state"] != TaskState.SELF_TEST.value:
+            return "STOP_ALL"
         self._after_transition(TaskState.SELF_TEST)
         # RUN_VERIFICATION remains planned until deterministic tests finish.
         assert action["status"] in {"planned", "applied"}
@@ -712,14 +734,17 @@ class TruthSliceSupervisor:
             ],
             details={"review_execution_id": execution_id},
         )
-        self.store.transition_task(
+        transitioned = self.store.transition_task(
             task_id,
             TaskState.REVIEW,
             evidence=[
                 self._artifact_evidence(verification_artifact, "test_result"),
                 self._commit_evidence("candidate", candidate_sha),
             ],
+            unless_stopped=True,
         )
+        if transitioned["state"] != TaskState.REVIEW.value:
+            return None
         self.store.finish_action(
             action["idempotency_key"], details={"review_request_sha256": request_hash}
         )
@@ -831,16 +856,25 @@ class TruthSliceSupervisor:
         review_execution = self._execution_by_external_id(task_id, request_invocation_id)
         blocking_count = sum(1 for finding in findings if finding["blocking"])
         verdict = "APPROVED" if blocking_count == 0 else "CHANGES_REQUESTED"
-        review = self.store.record_review(
-            task_id,
-            verdict=verdict,
-            execution_id=review_execution["id"],
-            candidate_sha=str(candidate),
-            findings=findings,
-            blocking_count=blocking_count,
-            reviewer_org=normalized["provider_org"],
-            require_active=True,
-        )
+        previous_reviews = [r for r in self.store.list_reviews(task_id)
+                            if r['execution_id'] == review_execution['id']]
+        if previous_reviews:
+            expected_review = dict(verdict=verdict, candidate_sha=str(candidate),
+                findings=findings, blocking_count=blocking_count, reviewer_org=normalized['provider_org'])
+            if len(previous_reviews) != 1 or any(previous_reviews[0][k] != v for k,v in expected_review.items()):
+                raise RuntimeError('persisted review differs from verified reviewer output')
+            review = previous_reviews[0]
+        else:
+            review = self.store.record_review(
+                task_id,
+                verdict=verdict,
+                execution_id=review_execution["id"],
+                candidate_sha=str(candidate),
+                findings=findings,
+                blocking_count=blocking_count,
+                reviewer_org=normalized["provider_org"],
+                require_active=True,
+            )
         review_path, review_hash = self._write_json_immutable(
             self._task_artifacts(task_id) / execution_id / "review.json",
             {
@@ -901,7 +935,7 @@ class TruthSliceSupervisor:
             ],
             details={"supervisor_diff_validated": True},
         )
-        self.store.transition_task(
+        transitioned = self.store.transition_task(
             task_id,
             TaskState.INTEGRATION,
             evidence=[
@@ -909,12 +943,18 @@ class TruthSliceSupervisor:
                 self._artifact_evidence(verification, "test_result"),
                 self._commit_evidence("candidate", str(candidate)),
             ],
+            unless_stopped=True,
         )
+        if transitioned["state"] != TaskState.INTEGRATION.value:
+            return "STOP_ALL"
         self.store.finish_action(action["idempotency_key"], details={"review_id": review["id"]})
         self._after_transition(TaskState.INTEGRATION)
         return None
 
     def _integrate(self, task: Mapping[str, Any]) -> str | None:
+        if self.offline_candidate is not None:
+            self.offline_candidate.verify(task)
+            self.offline_candidate.authorize_integration(task)
         task_id = str(task["task_id"])
         candidate = str(self._latest_execution(task_id, roles={"implement", "revise"})["output_sha"])
         execution_id = f"integrate-{task_id}-{candidate[:12]}"
@@ -961,6 +1001,7 @@ class TruthSliceSupervisor:
             and result["fast_forwarded"]
             and result["default_head_verified"]
             and result["integrated_sha"] is not None
+            and (self.offline_candidate is None or result["integrated_sha"] == candidate)
         )
         if not success:
             self.store.finish_action(
@@ -977,6 +1018,8 @@ class TruthSliceSupervisor:
                 evidence=[self._artifact_evidence(integration_artifact, "integration_result")],
                 reason="integration_failed",
             )
+        if self.offline_candidate is not None:
+            self.offline_candidate.verify_integration_result(task, result)
         self.store.finish_action(
             action["idempotency_key"], details={"integration_result_id": result["id"]}
         )
@@ -1004,14 +1047,17 @@ class TruthSliceSupervisor:
                 evidence=[self._commit_evidence("observed-default", observed_default)],
                 reason="default_head_mismatch",
             )
-        self.store.transition_task(
+        transitioned = self.store.transition_task(
             task_id,
             TaskState.DONE,
             evidence=[
                 self._artifact_evidence(integration_artifact, "integration_result"),
                 self._commit_evidence("integrated", integrated_sha),
             ],
+            unless_stopped=True,
         )
+        if transitioned["state"] != TaskState.DONE.value:
+            return "STOP_ALL"
         self.store.finish_action(mark["idempotency_key"], details={"integrated_sha": integrated_sha})
         self._after_transition(TaskState.DONE)
         return "done"
@@ -1139,6 +1185,13 @@ class TruthSliceSupervisor:
             if artifact["id"] not in referenced_snapshot_ids
         ]
         if unresolved_invocations or interrupted_preparations:
+            if self.offline_candidate is not None and role in {'implement', 'revise'}:
+                recovered = self.offline_candidate.recover(self, task, execution_id)
+                if recovered is not None:
+                    return self._recover_configured_result(task, attempt_id=attempt_id,
+                        execution_id=execution_id, role=role, attempt=attempt, branch=branch,
+                        worktree=worktree, input_sha=input_sha, candidate_sha=candidate_sha,
+                        packet=packet, output_path=output_path, artifact=recovered)
             preparation_artifact = (
                 self.store.get_artifact(
                     unresolved_invocations[-1]["payload"]["snapshot_id"]
@@ -1197,6 +1250,12 @@ class TruthSliceSupervisor:
             )
 
         if result_artifacts:
+            if self.offline_candidate is not None and role in {'implement', 'revise'}:
+                persisted = self._read_json_hashed(Path(result_artifacts[-1]['path']), result_artifacts[-1]['sha256'])
+                if persisted['status'] == 'succeeded':
+                    recovered = self.offline_candidate.recover(self, task, execution_id)
+                    if recovered is None or recovered['id'] != result_artifacts[-1]['id']:
+                        raise CandidateError('candidate_route_recovery_completion_missing')
             recovered_result = self._recover_configured_result(
                 task,
                 attempt_id=attempt_id,
@@ -1257,6 +1316,11 @@ class TruthSliceSupervisor:
                 candidate_sha=candidate_sha,
                 packet=packet,
             )
+            if self.offline_candidate is not None:
+                if prepared.snapshot.selection['provider_family'] != 'local_mock':
+                    raise CandidateError('candidate_route_requires_mock_provider')
+                if role in {'implement', 'revise'}:
+                    self.offline_candidate.prepare(self, task, prepared, worker)
             invocation_payload = {
                 "contract_version": "1",
                 "invocation_id": prepared.invocation_id,
@@ -1295,6 +1359,12 @@ class TruthSliceSupervisor:
             try:
                 if token.cancelled:
                     raise ClaimUnavailableError('provider dispatch stopped')
+                if self.offline_candidate is not None and role in {'implement', 'revise'}:
+                    artifact = self.offline_candidate.invoke(self, task, prepared, worker, token)
+                    return self._recover_configured_result(task, attempt_id=attempt_id,
+                        execution_id=execution_id, role=role, attempt=attempt, branch=branch,
+                        worktree=worktree, input_sha=input_sha, candidate_sha=candidate_sha,
+                        packet=packet, output_path=output_path, artifact=artifact)
                 invoked = service.invoke_prepared(
                     prepared,
                     worker,

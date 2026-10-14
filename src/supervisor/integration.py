@@ -30,6 +30,7 @@ class DeterministicIntegrator:
         self.runner = runner
         self.verifier = verifier
         self.git_timeout_seconds = git_timeout_seconds
+        self.exact_candidate = False
 
     def integrate(
         self,
@@ -78,8 +79,8 @@ class DeterministicIntegrator:
                 f"refs/heads/{task['default_branch']}",
             ).strip()
             integrated_sha = self._git(record.path, "rev-parse", "HEAD").strip()
-            rebase_status = "recovered"
-            if current_default == expected_default_sha and integrated_sha == candidate_sha:
+            rebase_status = "exact_candidate" if self.exact_candidate else "recovered"
+            if current_default == expected_default_sha and integrated_sha == candidate_sha and not self.exact_candidate:
                 handle = self.runner.start(
                     ("git", "rebase", expected_default_sha),
                     cwd=record.path,
@@ -119,6 +120,10 @@ class DeterministicIntegrator:
                     False,
                     {"observed_default_sha": current_default},
                 )
+
+            if self.exact_candidate and integrated_sha != candidate_sha:
+                return self._record(task, candidate_sha, expected_default_sha, None,
+                    "candidate_changed", False, False, False, {})
 
             tests = self.verifier.run_required_tests(
                 task,

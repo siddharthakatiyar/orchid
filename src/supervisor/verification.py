@@ -33,6 +33,7 @@ class DeterministicVerifier:
     def __init__(self, store: StateStore, runner: LocalProcessRunner) -> None:
         self.store = store
         self.runner = runner
+        self.contained_tests = None
 
     def verify_candidate(
         self,
@@ -172,6 +173,10 @@ class DeterministicVerifier:
         cancellation: CancellationToken,
     ) -> list[dict[str, Any]]:
         """Run or recover every required test result in contract order."""
+
+        if self.contained_tests is not None:
+            return self.contained_tests(task, stage=stage, candidate_sha=candidate_sha,
+                worktree=worktree, cancellation=cancellation)
 
         existing = {
             result["test_id"]: result

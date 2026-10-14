@@ -1295,7 +1295,7 @@ class StateStore:
         finally:
             conn.close()
 
-    def record_test_result(self, result: Mapping[str, Any]) -> dict[str, Any]:
+    def record_test_result(self, result: Mapping[str, Any], *, require_active: bool = False) -> dict[str, Any]:
         """Persist one deterministic command result for an exact candidate SHA."""
 
         required = {
@@ -1335,7 +1335,10 @@ class StateStore:
                 raise ValidationError(f"test result {name} must be lowercase sha256")
 
         def operation(conn: sqlite3.Connection) -> dict[str, Any]:
-            self._task_row(conn, str(result["task_id"]))
+            task = self._task_row(conn, str(result["task_id"]))
+            if require_active and (task['state'] != {'candidate':'SELF_TEST', 'integration':'INTEGRATION'}[result['stage']]
+                    or conn.execute('SELECT mode FROM control_state WHERE singleton = 1').fetchone()['mode'] == 'STOPPED'):
+                raise ClaimUnavailableError('verification completion no longer owns an active stage')
             row = conn.execute(
                 "SELECT * FROM supervisor_test_results WHERE id = ?", (result["id"],)
             ).fetchone()

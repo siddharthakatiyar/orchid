@@ -219,6 +219,9 @@ class CandidateFinalizer:
                 raise CandidateError('candidate_handoff_transition_conflict')
             expected = {**recorded, 'protected_refs': [
                 [item[0], current, ''] if item == old else item for item in recorded['protected_refs']]}
+            if self._load_record(operation, 'supervisor-route') is not None:
+                from supervisor.candidate_execution import authorized_protected_state
+                expected = authorized_protected_state(self.inputs, operation, expected)
         if canonical_json_bytes(self._protected_state(candidate_ref)) != canonical_json_bytes(expected):
             raise CandidateError("candidate_protected_checkout_changed")
 

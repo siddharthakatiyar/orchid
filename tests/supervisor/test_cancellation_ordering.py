@@ -142,3 +142,31 @@ def test_stop_all_wins_configured_provider_failure_handler(tmp_path, monkeypatch
     assert before[-1]['role'] == role and before[-1]['status'] != 'succeeded'
     assert supervisor.run(fixture.ticket).state == 'CANCELLED'
     assert supervisor.store.list_executions('TS-0001') == before
+
+
+def test_stop_all_rejects_late_contained_test_result(tmp_path, monkeypatch):
+    from state import ClaimUnavailableError
+    fixture=create_demo_fixture(tmp_path)
+    supervisor=fixture.supervisor(crash_after_state='SELF_TEST')
+    with pytest.raises(SupervisorCrash):supervisor.run(fixture.ticket)
+    reached,release=threading.Event(),threading.Event()
+    original=supervisor.store._write
+    def interleave(operation):
+        reached.set()
+        assert release.wait(10)
+        return original(operation)
+    result={'id':'late-contained-result','task_id':'TS-0001','stage':'candidate',
+        'candidate_sha':fixture.base_sha,'test_id':'late','command':['contained-check'],
+        'status':'succeeded','exit_code':0,'duration_seconds':1,
+        'stdout_path':'stdout','stderr_path':'stderr','stdout_sha256':'0'*64,'stderr_sha256':'0'*64}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # Interleave immediately before the transaction which must recheck ownership.
+        with monkeypatch.context() as patch:
+            patch.setattr(supervisor.store,'_write',interleave)
+            late=pool.submit(supervisor.store.record_test_result,result,require_active=True)
+            assert reached.wait(10)
+        supervisor.stop_all()
+        release.set()
+        with pytest.raises(ClaimUnavailableError):late.result(timeout=10)
+    assert supervisor.store.get_task('TS-0001')['state']=='CANCELLED'
+    assert supervisor.store.list_test_results('TS-0001',stage='candidate',candidate_sha=fixture.base_sha)==[]
