@@ -4,6 +4,8 @@ Only generated paths receive denial reads. Native output is discarded at spawn,
 so configuration diagnostics cannot enter retained managed streams.
 """
 import argparse
+from contextlib import contextmanager, nullcontext
+import socket
 import fcntl
 from hashlib import sha256
 import json
@@ -24,6 +26,27 @@ from providers.codex_permissions import CodexInvocationScratch
 from providers.codex_proposal import build_candidate_profile
 from providers.codex_smoke import scan_smoke_artifacts
 from providers.codex_status_wrapper import NATIVE_BINARY, NATIVE_SHA256
+
+
+
+@contextmanager
+def socket_positive_control(path):
+    """A real reachable endpoint; absence/refusal cannot satisfy socket denial."""
+    if len(str(path).encode()) >= 108:
+        raise ValueError('account_probe_socket_path_too_long')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(str(path))
+        try:
+            server.listen(1)
+            server.settimeout(2)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(2)
+                client.connect(str(path))
+                peer, _ = server.accept()
+                peer.close()
+            yield
+        finally:
+            path.unlink()
 
 
 def run_case(root, home, account, status, *, denied=(), before_cleanup=False, native_identity=None):
@@ -52,8 +75,14 @@ def run_case(root, home, account, status, *, denied=(), before_cleanup=False, na
     code += f"gate=Path({str(gate)!r});deadline=time.monotonic()+20\nwhile not gate.exists():\n assert time.monotonic()<deadline\n time.sleep(.02)\n"
     for path in denied:
         code += f"try: Path({str(path)!r}).read_bytes()\nexcept OSError as e: assert e.errno in (errno.EACCES,errno.EPERM)\nelse: raise AssertionError('protected read')\n"
+    socket_path = scratch.root / 's'
     if denied:
-        code += f"sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ntry: sock.connect('/run/user/{os.getuid()}/bus')\nexcept OSError as e: assert e.errno in (errno.EACCES,errno.EPERM)\nelse: raise AssertionError('manager socket connect allowed')\nfinally: sock.close()\n"
+        manager_path = Path(f'/run/user/{os.getuid()}/bus')
+        assert manager_path.is_socket(), 'manager endpoint positive control missing'
+        code += f"assert Path({str(socket_path)!r}).is_socket()\n"
+        code += f"sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ntry: sock.connect({str(socket_path)!r})\nexcept OSError as e: assert e.errno in (errno.EACCES,errno.EPERM)\nelse: raise AssertionError('generated socket connect allowed')\nfinally: sock.close()\n"
+        # Namespace absence is separate from permission-denial evidence above.
+        code += f"manager=Path({str(manager_path)!r}); visible=manager.exists()\nsock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ntry: sock.connect(str(manager))\nexcept OSError as e: assert e.errno in ((errno.EACCES,errno.EPERM) + (() if visible else (errno.ENOENT,)))\nelse: raise AssertionError('manager socket connect allowed')\nfinally: sock.close()\n"
     code += "p.write_text(text+'\\n# bounded native edit\\n');assert stat.S_IMODE(p.stat().st_mode)==mode\n"
     code += f"Path({str(success)!r}).write_text('passed')\n"
     command = _sandbox_command(binary, profile, ('/usr/bin/python3', '-I', '-S', '-c', code))
@@ -80,26 +109,27 @@ def run_case(root, home, account, status, *, denied=(), before_cleanup=False, na
             {'root': str(path), 'intent_sha256': digest(intent)}),
         on_completion=complete, on_observation=observe)
     context = ProcessJournalContext(control_plane_invocation_id=source.operation_id, selected_snapshot_id=source.sha256)
-    handle = runner.start(('/usr/bin/python3', '-I', '-S', str(wrapper)), cwd=Path(source.directory),
-        timeout_seconds=40, environment={'HOME':str(home),'CODEX_HOME':str(account),'PATH':CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8',**({'TMPDIR':str(parent_tmp)} if parent_tmp is not None else {})},
-        inherit_ambient_environment=False, run_id=source.operation_id, stdin_path=prompt, journal_context=context)
-    try:
-        while runner.poll(handle) is None: time.sleep(.02)
-        receipt = verify_historical(inputs, source, binding)
-        assert success.read_text() == 'passed'
-        scan = scan_smoke_artifacts(inputs.authority)
-        assert not scan['findings'], scan
-        result = {'status':'runtime_bound', 'runtime_receipt_sha256':digest(receipt),
-                  'helpers':[v['inventory']['helper']['path'] for v in receipt['observations']],
-                  'managed_completion_sha256':receipt['completion_sha256'], 'authority_scan':scan,
-                  'generated_denial_count':len(denied), 'model_calls':0,'api_calls':0}
-    except (OSError, ValueError) as error:
-        if not before_cleanup: raise
-        assert inputs.store.get_artifact(inputs._artifact_id(source.operation_id,'account-runtime-receipt')) is None
-        result = {'status':'runtime_inventory_unavailable','accepted':False,'model_calls':0,'api_calls':0}
-    finally:
-        if not (handle.job.root / 'completion.json').exists(): runner.cancel(handle)
-        runner.release_reference()
+    with socket_positive_control(socket_path) if denied else nullcontext():
+        handle = runner.start(('/usr/bin/python3', '-I', '-S', str(wrapper)), cwd=Path(source.directory),
+            timeout_seconds=40, environment={'HOME':str(home),'CODEX_HOME':str(account),'PATH':CODEX_PARENT_PATH,'LC_ALL':'C.UTF-8',**({'TMPDIR':str(parent_tmp)} if parent_tmp is not None else {})},
+            inherit_ambient_environment=False, run_id=source.operation_id, stdin_path=prompt, journal_context=context)
+        try:
+            while runner.poll(handle) is None: time.sleep(.02)
+            receipt = verify_historical(inputs, source, binding)
+            assert success.read_text() == 'passed'
+            scan = scan_smoke_artifacts(inputs.authority)
+            assert not scan['findings'], scan
+            result = {'status':'runtime_bound', 'runtime_receipt_sha256':digest(receipt),
+                      'helpers':[v['inventory']['helper']['path'] for v in receipt['observations']],
+                      'managed_completion_sha256':receipt['completion_sha256'], 'authority_scan':scan,
+                      'generated_denial_count':len(denied), 'model_calls':0,'api_calls':0}
+        except (OSError, ValueError) as error:
+            if not before_cleanup: raise
+            assert inputs.store.get_artifact(inputs._artifact_id(source.operation_id,'account-runtime-receipt')) is None
+            result = {'status':'runtime_inventory_unavailable','accepted':False,'model_calls':0,'api_calls':0}
+        finally:
+            if not (handle.job.root / 'completion.json').exists(): runner.cancel(handle)
+            runner.release_reference()
     write_record(inputs.authority / 'account-proof.json', result)
     return result, (inputs, source, binding)
 
@@ -134,7 +164,7 @@ def run(root, real=False):
         sibling=shared/'codex-arg0SIBLING';sibling.mkdir(mode=0o700)
         lock=(sibling/'.lock').open('w');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         original=(sibling.stat().st_ino,(sibling/'.lock').stat().st_ino)
-        denied=(account/'auth.json',account/'unrelated',sibling/'.lock',root/'status/observation.json',Path(f'/run/user/{os.getuid()}/bus'))
+        denied=(account/'auth.json',account/'unrelated',sibling/'.lock',root/'status/observation.json')
         first,history=run_case(root/'generated-one',home,account,status,denied=denied)
         second,_=run_case(root/'generated-two',home,account,status,denied=denied)
         assert first['helpers'] != second['helpers']
