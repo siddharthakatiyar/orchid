@@ -112,3 +112,7 @@ Final verification: all **20 historical allowance files across three controller 
 Zero real model/API calls were made. Native probes remained non-generating; no real credential store was read or modified, no live grant was issued, and no consumed allowance was reused, reset or refunded. Synthetic grants and simulated account observations were confined to disposable test fixtures. Production activation, global installation, system policy, historical fixtures and dependencies remain unchanged.
 
 This checkpoint is committed locally on `integration/mvp-foundation`; its final commit is the owner commit of this report as described above. No push is performed. The final response records the concrete commit and post-commit working-tree status. The incomplete full-suite run and current-host qualification mismatch remain explicit validation limitations, in addition to the live-readiness blockers.
+
+## Follow-up
+
+[Phase 2D2 current-host qualification and live readiness](PHASE2D2_CURRENT_HOST_QUALIFICATION_AND_LIVE_READINESS_REPORT.md) records the subsequent recovery attempt and its terminal validation results. The Phase 2D1 outcomes above remain historical and unchanged.
