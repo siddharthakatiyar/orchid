@@ -1317,8 +1317,7 @@ class TruthSliceSupervisor:
                 packet=packet,
             )
             if self.offline_candidate is not None:
-                if prepared.snapshot.selection['provider_family'] != 'local_mock':
-                    raise CandidateError('candidate_route_requires_mock_provider')
+                self.offline_candidate.validate_selection(self, task, prepared, worker)
                 if role in {'implement', 'revise'}:
                     self.offline_candidate.prepare(self, task, prepared, worker)
             invocation_payload = {

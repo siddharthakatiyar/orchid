@@ -36,9 +36,9 @@ def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capab
     """Use the genuine loader result, resolver, environment builder and persisted snapshot.
 
     Standalone preparation requires the existing implementation-only smoke config.
-    Trusted offline composition may instead pass its already selected local_mock
+    Explicit supervisor composition may instead pass its already selected
     operation and service, preserving reviewer policy and the original snapshot.
-    Production routing and the ordinary completed-worker invocation remain untouched.
+    Real proposal dispatch still requires the existing account qualification and grant.
     """
     from providers.codex_account_runtime import ACCOUNT_MODE, FRESH_MODE
     if (runtime_mode not in (ACCOUNT_MODE, FRESH_MODE) or (runtime_mode == ACCOUNT_MODE and not managed)
@@ -74,7 +74,6 @@ def prepare_candidate_proposal(*, inputs, source, resolved, engine_config, capab
                 or prepared.snapshot.execution_id != source.operation_id
                 or prepared.snapshot.invocation_id != source.operation_id
                 or prepared.snapshot.project_id != source.project_id
-                or prepared.snapshot.selection['provider_family'] != 'local_mock'
                 or prepared.selected_target != selected_target_from_snapshot(prepared.snapshot)
                 or inputs.store.get_artifact(prepared.snapshot.snapshot_id)['task_id'] != source.task_id
                 or service.load_verified_snapshot(prepared.snapshot.snapshot_id) != prepared.snapshot):
@@ -175,8 +174,15 @@ def run_candidate_proposal(operation, *, checks, check_runner=None, cancellation
     inputs, source = request.inputs, request.source
     if inputs.store.get_artifact(inputs._artifact_id(source.operation_id, "proposal-intent")) is not None:
         return {"status": "invocation_already_attempted"}
+    environment = prepared.child_environment
+    if request.authorization is not None:
+        # Supervisor metadata belongs to the immutable snapshot/managed intent,
+        # not the strictly bounded native account environment. Keep that lower
+        # allowlist unchanged and remove only these two controller-local fields.
+        environment = {name: value for name, value in environment.items()
+                       if name not in {'ORCHID_EXECUTION_ID', 'ORCHID_INVOCATION_ROLE'}}
     outcome = operation.gateway.invoke_proposal(request, cancellation, selected_target=prepared.selected_target,
-                                                child_environment=prepared.child_environment)
+                                                child_environment=environment)
     if (outcome.raw.adapter_status is not AdapterStatus.COMPLETED or outcome.proposal is None
             or outcome.proposal.status != "proposed" or outcome.process is None):
         if inputs.store.get_artifact(inputs._artifact_id(source.operation_id, "proposal-rejection")) is None:

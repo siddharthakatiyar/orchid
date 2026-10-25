@@ -128,7 +128,7 @@ if mode == 'terminal-cancel': time.sleep(15)
 
 def prepared(tmp_path, monkeypatch, mode='good', *, qualify=True, timeout=3,
              managed=False, native_binary=None, account_runtime=None, mount_scaffolds=False, runtime_retirement_evidence=None,
-             fixture=None, fixture_identity=False, execution_id=None):
+             fixture=None, fixture_identity=False, execution_id=None, selected_operation=None, configured_service=None):
     inputs, source = fixture or prepare_candidate_fixture(tmp_path / 'run', operation_id='proposal-test', mount_scaffolds=mount_scaffolds)
     binary = inputs.authority / 'fake-codex'
     fake_source = FAKE.replace("'gpt-5.6-luna'", "'deterministic-greeting-fixture'") if fixture_identity else FAKE
@@ -183,7 +183,10 @@ def prepared(tmp_path, monkeypatch, mode='good', *, qualify=True, timeout=3,
     yaml.dump(document, config)
     loaded = load_configuration(config, environment={}, runtime_override_path=None)
     resolved = build_resolved_control_plane_config(loaded, reload_generation=0)
+    if configured_service is not None:
+        resolved = configured_service.resolved
     operation = prepare_candidate_proposal(inputs=inputs, source=source, resolved=resolved, engine_config=engine,
+        selected_operation=selected_operation, configured_service=configured_service,
         capabilities=_capabilities(binary, available_model_ids=(model_id,), supports_skip_git_repo_check=True,
             **({'version':'codex-cli 0.153.4'} if native_binary is not None else {})), managed=managed,
         runtime_retirement_evidence=runtime_retirement_evidence,

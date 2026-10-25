@@ -77,8 +77,8 @@ def assignment_owner(inputs, assignment, cancellation=None):
 class CandidateCompletionBridge:
     """One implementation assignment, one exact candidate, one ordinary result.
 
-    This checkpoint accepts explicit local_mock snapshots only. It neither grants
-    live execution authority nor treats the finalizer as a generation contributor.
+    Local fixtures and explicitly authorized native snapshots share exact handoff.
+    The bridge neither grants live authority nor treats the finalizer as a contributor.
     Assigned worktrees must be outside the protected primary checkout and source.
     """
 
@@ -106,7 +106,7 @@ class CandidateCompletionBridge:
             raise CandidateError('handoff_worktree_git_identity_invalid')
         return metadata
 
-    def bind(self, source, snapshot):
+    def bind(self, source, snapshot, *, authorization=None):
         """Bind an actual claim, selected snapshot and report destination before edits."""
         inputs = self.inputs
         with _exclusive(inputs.store, self.supervisor):
@@ -116,10 +116,17 @@ class CandidateCompletionBridge:
             if inputs.source_inventory(source)[0] != source.files:
                 raise CandidateError('handoff_source_edited_before_assignment')
             snapshot = load_persisted_execution_snapshot(inputs.store, snapshot.snapshot_id)
+            mode = 'offline_fixture'
+            reference = None
+            if snapshot.selection['provider_family'] != 'local_mock':
+                from providers.proposal import ProposalRequest
+                from providers.codex_trial_authorization import verify_request_authorization, authorization_reference
+                verify_request_authorization(ProposalRequest(inputs, source, snapshot, authorization=authorization))
+                reference = authorization_reference(authorization)
+                mode = 'restricted_native'
             task = inputs.store.get_task(source.task_id)
             if (snapshot.execution_id != source.operation_id or snapshot.invocation_id != source.operation_id
                     or snapshot.lifecycle_role != 'implement' or snapshot.project_id != source.project_id
-                    or snapshot.selection['provider_family'] != 'local_mock'
                     or inputs.store.get_artifact(snapshot.snapshot_id)['task_id'] != source.task_id
                     or not task['attempts']):
                 raise CandidateError('handoff_prospective_fixture_assignment_required')
@@ -157,7 +164,7 @@ class CandidateCompletionBridge:
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
-            assignment = dict(version='candidate-assignment/v1', mode='offline_fixture',
+            assignment = dict(version='candidate-assignment/v1', mode=mode,
                 operation_id=source.operation_id, execution_id=snapshot.execution_id,
                 task_id=source.task_id, repository=source.repository, source_sha256=source.sha256,
                 task_sha256=source.task_sha256, snapshot_id=snapshot.snapshot_id,
@@ -167,6 +174,8 @@ class CandidateCompletionBridge:
                 worktree_identity=_identity(worktree), git_metadata=str(metadata),
                 git_metadata_identity=_identity(metadata), report_directory_identity=_identity(report_dir),
                 index_sha256=sha256_hex(read_trusted_file(metadata / 'index', inputs.limits.manifest_bytes)))
+            if reference is not None:
+                assignment['restricted_trial_authorization'] = reference
             assignment_owner(inputs, assignment)
             inputs.persist(source.operation_id, 'assignment', assignment)
             return assignment
@@ -174,13 +183,18 @@ class CandidateCompletionBridge:
     def _assignment(self, source, cancellation, *, completed=False):
         a = self._load(source.operation_id, 'assignment')
         snapshot = load_persisted_execution_snapshot(self.inputs.store, a['snapshot_id'])
-        if (a['version'] != 'candidate-assignment/v1' or a['mode'] != 'offline_fixture'
+        expected_mode = 'offline_fixture' if snapshot.selection['provider_family'] == 'local_mock' else 'restricted_native'
+        if expected_mode == 'restricted_native':
+            reference = self._load(source.operation_id, 'restricted-trial-authorization')
+            if a.get('restricted_trial_authorization') != reference:
+                raise CandidateError('handoff_authorization_changed')
+        if (a['version'] != 'candidate-assignment/v1' or a['mode'] != expected_mode
                 or a['source_sha256'] != source.sha256 or a['task_sha256'] != source.task_sha256
                 or a['repository'] != source.repository or a['base_sha'] != source.base_sha
                 or a['expected_old_sha'] != source.base_sha or a['task_id'] != source.task_id
                 or a['execution_id'] != source.operation_id or snapshot.execution_id != source.operation_id
                 or snapshot.invocation_id != source.operation_id or snapshot.project_id != source.project_id
-                or snapshot.lifecycle_role != 'implement' or snapshot.selection['provider_family'] != 'local_mock'
+                or snapshot.lifecycle_role != 'implement'
                 or a['branch'] != f'refs/heads/task/{source.task_id}/{source.operation_id}'
                 or a['message'] != self.finalizer._message(source.operation_id)):
             raise CandidateError('handoff_assignment_identity_changed')
@@ -209,6 +223,11 @@ class CandidateCompletionBridge:
         intent = self._load(op, 'proposal-intent')
         if intent.get('assignment_sha256') != sha256_hex(canonical_json_bytes(assignment)):
             raise CandidateError('handoff_assignment_not_prospective')
+        if assignment['mode'] == 'restricted_native' and (
+                intent.get('restricted_trial_authorization') != assignment['restricted_trial_authorization']
+                or intent.get('runtime_binding', {}).get('mode') != 'persistent_account_v1'
+                or intent['command'][0] != intent['runtime_binding'].get('pinned_binary')):
+            raise CandidateError('handoff_native_authority_required')
         if not intent.get('managed_required'):
             raise CandidateError('handoff_managed_completion_required')
         # Capture reopening verifies successful process, transport, managed job,
@@ -274,7 +293,8 @@ class CandidateCompletionBridge:
         output = WorkerOutput(execution_id=assignment['execution_id'], task_id=source.task_id,
             role='implement', status='completed', input_sha=source.base_sha, head_sha=receipt.commit_id,
             commit_shas=(receipt.commit_id,), files_changed=verification.changed_paths,
-            summary='Native proposal summary (simulated generator): ' + proposal.summary)
+            summary=('Native proposal summary (simulated generator): ' if assignment['mode'] == 'offline_fixture'
+                     else 'Restricted native proposal summary: ') + proposal.summary)
         # Native free-form commands remain in the proposal. They cannot be
         # truthfully turned into frozen {test_id, argv, claimed_exit_code} entries.
         # Orchid's real tests are bound separately, never copied to tests_claimed.
@@ -511,7 +531,8 @@ class CandidateCompletionBridge:
                 transport_sha256=sha256_hex(canonical_json_bytes(self._load(operation_id, 'proposal-transport'))),
                 commit_origin='orchid_trusted_finalizer', report_origin='trusted_execution_completion',
                 check_disposition_sha256=sha256_hex(canonical_json_bytes(self._load(operation_id, 'test-disposition'))),
-                generation_session_usage='simulated_fixture', handoff_intent_sha256=sha256_hex(canonical_json_bytes(intent)))
+                generation_session_usage=('simulated_fixture' if assignment['mode'] == 'offline_fixture'
+                                          else 'restricted_native_transport'), handoff_intent_sha256=sha256_hex(canonical_json_bytes(intent)))
             inputs.persist(operation_id, 'worker-provenance', provenance)
             normalized, artifact = self.supervisor._persist_configured_result(inputs.task,
                 attempt_id=assignment['attempt_id'], request=request, result=result, output=validated,

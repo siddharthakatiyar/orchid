@@ -41,10 +41,24 @@ class OfflineCandidateExecution:
         return CandidateInputs(task=task, store=self.supervisor.store,
             git=CandidateGit(self.supervisor.repo_path, authority), authority=authority)
 
+    def validate_selection(self, supervisor, task, prepared, worker):
+        if prepared.snapshot.selection['provider_family'] != 'local_mock':
+            raise CandidateError('candidate_route_requires_mock_provider')
+
+    def validate_operation(self, operation):
+        pass
+
+    def bind(self, bridge, source, operation):
+        bridge.bind(source, operation.prepared.snapshot)
+
+    def prepare_source(self, inputs, execution):
+        return inputs.prepare(operation_id=execution,
+            directory=inputs.authority.parent/'editable', read_scope=self.read_scope)
+
     def prepare(self, supervisor, task, prepared, worker):
+        self.validate_selection(supervisor, task, prepared, worker)
         if (worker.role != 'implement' or worker.attempt != 1
                 or task['required_commit']['minimum_count'] != 1 or task['max_retries'] != 0
-                or prepared.snapshot.selection['provider_family'] != 'local_mock'
                 or prepared.invocation_id != worker.execution_id):
             raise CandidateError('candidate_route_operation_unsupported')
         if any(tuple(t['command']) != python_check_command(c) or t['test_id'] != c.check_id
@@ -52,14 +66,14 @@ class OfflineCandidateExecution:
                for t,c in zip(task['required_tests'], self.checks)) or len(task['required_tests']) != len(self.checks):
             raise CandidateError('candidate_route_checks_mismatch')
         inputs = self.inputs(task, worker.execution_id)
-        source = inputs.prepare(operation_id=worker.execution_id,
-            directory=inputs.authority.parent/'editable', read_scope=self.read_scope)
+        source = self.prepare_source(inputs, worker.execution_id)
         operation = self.operation_factory(inputs, source, prepared, supervisor.configured_execution)
         if (operation.prepared != prepared or operation.service is not supervisor.configured_execution
                 or operation.request.inputs is not inputs):
             raise CandidateError('candidate_route_preparation_changed')
+        self.validate_operation(operation)
         bridge = CandidateCompletionBridge(inputs, supervisor)
-        bridge.bind(source, prepared.snapshot)
+        self.bind(bridge, source, operation)
         inputs.persist(source.operation_id, 'supervisor-route', {
             'version': 1, 'snapshot_id': prepared.snapshot.snapshot_id,
             'execution_id': worker.execution_id, 'root': str(self.root)})

@@ -92,13 +92,25 @@ def test_selected_preparation_retains_real_independent_reviewer_resolution(selec
     assert len([a for a in selected['inputs'].store.list_artifacts('TS-0001') if a['kind'] == 'configuration_snapshot']) == 2
 
 
-def test_selected_operation_does_not_authorize_live_provider(tmp_path):
+def test_selected_operation_does_not_authorize_live_provider(tmp_path, monkeypatch):
+    from execution.candidate_proposal import dry_run_candidate_proposal
     template = prepared(tmp_path, None, qualify=False, execution_id='proposal-test')
     assert template.prepared.snapshot.execution_id == template.request.source.operation_id
     assert template.prepared.snapshot.selection['provider_family'] != 'local_mock'
-    with pytest.raises(CandidateError, match='selected_operation_mismatch'):
-        prepare_candidate_proposal(inputs=template.request.inputs, source=template.request.source,
-            resolved=template.service.resolved, engine_config=template.adapter.engine_config,
-            capabilities=template.adapter.capabilities, selected_operation=template.prepared,
-            configured_service=template.service)
+    service = template.service
+    service.composition = build_mock_composition(service.resolved, adapter_factories={}, mock_plans={})
+    operation = prepare_candidate_proposal(inputs=template.request.inputs, source=template.request.source,
+        resolved=service.resolved, engine_config=template.adapter.engine_config,
+        capabilities=template.adapter.capabilities, selected_operation=template.prepared,
+        configured_service=service)
+    assert operation.prepared is template.prepared
+    assert operation.request.authorization is None
+    monkeypatch.setattr(operation.adapter.process_runner, 'start',
+        lambda *a, **k: pytest.fail('selection authorized provider dispatch'))
+    assert dry_run_candidate_proposal(operation).status != 'ready'
+    outcome = operation.gateway.invoke_proposal(operation.request,
+        selected_target=operation.prepared.selected_target,
+        child_environment=operation.prepared.child_environment)
+    assert outcome.proposal is None and outcome.raw.adapter_status.value != 'completed'
     assert template.request.inputs.store.list_executions('TS-0001') == []
+    assert not list((template.request.inputs.authority / 'native').glob('**/spawn-claim'))

@@ -294,6 +294,28 @@ def provision_third_trial(operation, profile, *, account_proofs):
     return attach_restricted_trial(operation, scope)
 
 
+def verify_pending_selection(authorization, snapshot, task_id):
+    """Read-only pre-preparation gate; no account access and no reservation."""
+    from .codex_qualification import _timestamp
+    grant = _grant(authorization)
+    if not _timestamp(grant['issued_at']) <= datetime.now(UTC) < _timestamp(grant['expires_at']):
+        raise CandidateError('restricted_trial_authorization_expired')
+    binding = grant['binding']
+    expected = {'task_id': task_id, 'project_id': snapshot.project_id,
+        'execution_id': snapshot.execution_id, 'operation_id': snapshot.invocation_id,
+        'snapshot_id': snapshot.snapshot_id, 'selection': dict(snapshot.selection),
+        'resolved_config_hash': snapshot.resolved_config_hash}
+    if (snapshot.lifecycle_role != 'implement' or snapshot.logical_role != 'implementation_worker'
+            or any(canonical_json_bytes(binding.get(key)) != canonical_json_bytes(value)
+                   for key, value in expected.items())
+            or binding['limits']['max_invocations'] != 1 or binding['limits']['retries'] != 0
+            or binding['limits']['fallback']):
+        raise CandidateError('restricted_trial_selection_changed')
+    root = controller_root(authorization)
+    if any(os.path.lexists(root / name) for name in ('reservation.json', disposition_name(authorization))):
+        raise CandidateError('restricted_trial_attempt_closed')
+
+
 def attach_restricted_trial(operation, authorization):
     """Bind the issued reference to the existing immutable invocation manifest."""
     grant = _grant(authorization)
