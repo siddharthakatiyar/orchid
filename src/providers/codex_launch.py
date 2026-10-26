@@ -33,7 +33,7 @@ APPROVED_BWRAP_SHA256 = '4d53f83968b8af3e6385dd9f734d136496d9e7907a9a45a5a889745
 APPROVED_BWRAP_VERSION = 'bubblewrap 0.12.0'
 APPROVED_POLICY = '/etc/apparmor.d/orchid-bwrap-012'
 APPROVED_POLICY_SHA256 = 'c88b1d59760d55e168e88c41b55537dded7a546f5a9795b2e6a60597140519a4'
-CURRENT_OFFLINE_QUALIFICATION = Path(__file__).resolve().parents[2] / 'docs/phase2d3_1_installed_helper_qualification.json'
+CURRENT_OFFLINE_QUALIFICATION = Path(__file__).resolve().parents[2] / 'docs/phase2d3_2_installed_helper_qualification.json'
 HISTORICAL_LAUNCH_FIELDS = frozenset({'parent_path', 'bwrap_path', 'bwrap_version', 'bwrap_sha256'})
 CURRENT_LAUNCH_FIELDS = HISTORICAL_LAUNCH_FIELDS | {'bwrap_policy_path', 'bwrap_policy_sha256', 'launch_policy_sha256', 'launch_implementation_sha256'}
 

@@ -72,7 +72,8 @@ def native_fixture(tmp_path, monkeypatch, *, issue=True):
     def status(*a, **k):
         return {'native_binary':str(binary),'native_sha256':sha256(binary.read_bytes()).hexdigest(),
                 'authority':str(tmp_path/'status'),
-                'normalized':{'status':'local_account_label_observed','observed_at':observed_at}}
+                'normalized':{'status':'local_account_label_observed','observed_at':observed_at,
+                              'remote_credentials_verified':False,'generation_qualified':False}}
     monkeypatch.setattr(runtime, 'validate_status', status)
     operation, profile, evidence = fixture(tmp_path,monkeypatch,account_runtime=(home,root,tmp_path/'status'))
     adapter = operation.adapter
