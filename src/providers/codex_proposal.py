@@ -149,8 +149,7 @@ def invoke_codex_proposal(adapter, request, cancellation, child_environment):
                     invocation_id=source.operation_id, worktree_path=source_root,
                     parent_tmp=config.parent_tmp_path,
                     protected_roots=tuple(p for p in (config.parent_home_path, config.parent_codex_home_path, inputs.authority)
-                            if p is not None and (p == config.parent_home_path or config.parent_home_path is None
-                                                  or config.parent_home_path not in p.parents)))
+                            if p is not None))
         profile = build_candidate_profile(source=source, scratch=scratch, runtime_paths=config.trusted_runtime_paths)
         qualified = adapter.qualify_proposal(request, profile)
         if qualified.status != "ready":

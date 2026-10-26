@@ -110,3 +110,58 @@ def test_required_temp_failure_cannot_pass(prepared,key):
     require_temp_checks({'temp_checks':checks},s)
     checks[key]=[] if key=='denials' else False
     with pytest.raises(AssertionError):require_temp_checks({'temp_checks':checks},s)
+
+
+def test_protected_home_projects_only_exact_native_file(tmp_path):
+    source=tmp_path/'source';source.mkdir()
+    home=tmp_path/'home';home.mkdir()
+    account=home/'.codex';account.mkdir()
+    native=home/'native';native.write_text('generated executable')
+    parent=tmp_path/'parent';parent.mkdir(mode=0o700)
+    authority=home/'authority';authority.mkdir()
+    scratch=CodexInvocationScratch.create(scratch_base=tmp_path/'scratch',invocation_id='one',
+        worktree_path=source,parent_tmp=parent,protected_roots=(home,account,authority))
+    p=build_permission_profile(lifecycle_role='review',worktree_path=source,scratch=scratch,
+        trusted_runtime_paths=(native,))
+    validate_temp_profile(p)
+    assert p.filesystem[':root']=='deny'
+    assert str(home) not in p.filesystem  # HOME is not mounted or readable.
+    assert p.filesystem[str(native)]=='read'
+    assert p.filesystem[str(account)]==p.filesystem[str(authority)]=='deny'
+    assert home in p.scratch.protected_roots  # Topology restrictions remain bound.
+    assert p.shell_environment['HOME']==str(scratch.home)
+    for paths,git in (((native,home),()),((native,), (home/'authority',))):
+        with pytest.raises(CodexPermissionError):
+            build_permission_profile(lifecycle_role='review',worktree_path=source,scratch=scratch,
+                trusted_runtime_paths=paths,git_read_paths=git)
+
+
+def test_redundant_child_masks_keep_the_parent_denial(tmp_path):
+    source=tmp_path/'source';source.mkdir()
+    home=tmp_path/'home';home.mkdir()
+    account=home/'.codex';account.mkdir()
+    native=tmp_path/'native';native.write_text('generated')
+    parent=tmp_path/'parent';parent.mkdir(mode=0o700)
+    scratch=CodexInvocationScratch.create(scratch_base=tmp_path/'scratch',invocation_id='one',
+        worktree_path=source,parent_tmp=parent,protected_roots=(home,account))
+    p=build_permission_profile(lifecycle_role='review',worktree_path=source,scratch=scratch,
+        trusted_runtime_paths=(native,))
+    assert p.filesystem[str(home)]=='deny'
+    assert str(account) not in p.filesystem
+    assert home in p.scratch.protected_roots and account in p.scratch.protected_roots
+
+
+def test_projection_rejects_directory_and_system_runtime_exceptions(tmp_path):
+    source=tmp_path/'source';source.mkdir()
+    home=tmp_path/'home';home.mkdir()
+    native=home/'runtime-directory';native.mkdir()
+    parent=tmp_path/'parent';parent.mkdir(mode=0o700)
+    scratch=CodexInvocationScratch.create(scratch_base=tmp_path/'scratch',invocation_id='one',
+        worktree_path=source,parent_tmp=parent,protected_roots=(home,))
+    with pytest.raises(CodexPermissionError,match='protected_runtime_overlap'):
+        build_permission_profile(lifecycle_role='review',worktree_path=source,scratch=scratch,
+            trusted_runtime_paths=(native,))
+    system_scratch=replace(scratch,protected_roots=(source,Path('/usr')))
+    with pytest.raises(CodexPermissionError,match='protected_runtime_overlap'):
+        build_permission_profile(lifecycle_role='review',worktree_path=source,scratch=system_scratch,
+            trusted_runtime_paths=(Path('/usr/bin/env'),))

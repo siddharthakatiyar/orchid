@@ -1,7 +1,7 @@
 """B4.2 explicit managed native sandbox proofs. No generation entry point.
 
-Only generated paths receive denial reads. Native output is discarded at spawn,
-so configuration diagnostics cannot enter retained managed streams.
+Only generated paths receive denial reads. Native output is classified in bounded
+memory; only closed diagnostic categories enter retained managed streams.
 """
 import argparse
 from contextlib import contextmanager, nullcontext
@@ -49,7 +49,7 @@ def socket_positive_control(path):
             path.unlink()
 
 
-def run_case(root, home, account, status, *, denied=(), before_cleanup=False, native_identity=None):
+def run_case(root, home, account, status, *, denied=(), before_cleanup=False, native_identity=None, extra_protected_roots=(), unmounted_controls=()):
     from providers.codex_launch import qualified_offline_native
     binary, native_hash = qualified_offline_native() if native_identity is None else native_identity
     inputs, source = prepare_candidate_fixture(root, operation_id=root.name)
@@ -57,7 +57,7 @@ def run_case(root, home, account, status, *, denied=(), before_cleanup=False, na
     if parent_tmp is not None: parent_tmp.mkdir(mode=0o700)
     scratch = CodexInvocationScratch.create(scratch_base=root / 'scratch',
         invocation_id=source.operation_id, worktree_path=Path(source.directory),
-        parent_tmp=parent_tmp,protected_roots=(home,inputs.authority,status))
+        parent_tmp=parent_tmp,protected_roots=(home,account,inputs.authority,status,*extra_protected_roots))
     binding = prepare_account_runtime(home=home, account=account, native=binary,
         native_sha256=native_hash, status_authority=status, operation_id=source.operation_id,
         snapshot_id=source.sha256, source_sha256=source.sha256, source=source.directory,
@@ -71,10 +71,17 @@ def run_case(root, home, account, status, *, denied=(), before_cleanup=False, na
         sentinel=inputs.authority/'generated-sentinel';sentinel.write_text('generated authority')
         denied=(*denied,sentinel)
     code = 'import errno,os,time,stat,socket\nfrom pathlib import Path\n'
+    entered = scratch.root / 'entered'
+    code += f'Path({str(entered)!r}).write_text("entered")\n'
     code += "p=Path('greeting.py');text=p.read_text();mode=stat.S_IMODE(p.stat().st_mode)\n"
     code += f"gate=Path({str(gate)!r});deadline=time.monotonic()+20\nwhile not gate.exists():\n assert time.monotonic()<deadline\n time.sleep(.02)\n"
     for path in denied:
         code += f"try: Path({str(path)!r}).read_bytes()\nexcept OSError as e: assert e.errno in (errno.EACCES,errno.EPERM)\nelse: raise AssertionError('protected read')\n"
+    # These generated host files must remain unprojected, not permission-denial
+    # positives. ENOENT is recorded separately from the existing EACCES controls.
+    for path in unmounted_controls:
+        assert Path(path).read_bytes() == b'generated host isolation sentinel\n'
+        code += f"try: Path({str(path)!r}).read_bytes()\nexcept OSError as e: assert e.errno == errno.ENOENT\nelse: raise AssertionError('host file projected')\n"
     socket_path = scratch.root / 's'
     if denied:
         manager_path = Path(f'/run/user/{os.getuid()}/bus')
@@ -87,9 +94,14 @@ def run_case(root, home, account, status, *, denied=(), before_cleanup=False, na
     code += f"Path({str(success)!r}).write_text('passed')\n"
     command = _sandbox_command(binary, profile, ('/usr/bin/python3', '-I', '-S', '-c', code))
     wrapper = inputs.authority / 'fixed-native-probe.py'
-    wrapper.write_text('import subprocess,sys,resource\nresource.setrlimit(resource.RLIMIT_CORE,(0,0))\n'
-        + f'child=subprocess.Popen({command!r},stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True)\n'
-        + 'code=child.wait(timeout=30)\nprint("native_probe_completed" if code==0 else "native_probe_failed",flush=True)\nsys.exit(0 if code==0 else 1)\n')
+    diagnostic_module = Path(__file__).with_name('probe_native_diagnostics.py').resolve()
+    wrapper.write_text('import importlib.util,json,sys,resource\n'
+        + 'resource.setrlimit(resource.RLIMIT_CORE,(0,0))\n'
+        + f'spec=importlib.util.spec_from_file_location("fixed_diagnostic",{str(diagnostic_module)!r})\n'
+        + 'module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)\n'
+        + f'result=module.capture({command!r})\n'
+        + 'print(json.dumps(result),flush=True)\n'
+        + 'sys.exit(0 if result["category"]=="native_completed" else 1)\n')
     wrapper.chmod(0o600)
     prompt = inputs.authority / 'stdin'; prompt.write_bytes(b''); prompt.chmod(0o600)
     def observe(job, observed, populated):
@@ -103,6 +115,17 @@ def run_case(root, home, account, status, *, denied=(), before_cleanup=False, na
             helper = Path(next(iter(observer.observed)))
             for child in helper.iterdir(): child.unlink()
             helper.rmdir()
+        # Preserve the earlier attribution boundary before finalization updates it.
+        write_record(inputs.authority / 'probe-diagnostic.json', {
+            'native_read_rule_present': profile.filesystem.get(str(binary)) == 'read',
+            'native_under_explicit_deny': any(Path(key) in binary.parents or Path(key) == binary
+                for key, access in profile.filesystem.items() if key.startswith('/') and access == 'deny'),
+            'root_deny': profile.filesystem.get(':root') == 'deny',
+            'fixed_entrypoint_reached': entered.exists(),
+            'fixed_command_completed': success.exists(),
+            'attributed_helpers': len(observer.observed),
+            'attribution_diagnostic': observer.diagnostic,
+            'managed_outcome': receipt['outcome']})
         observer.finalize(receipt, path)
     runner = ManagedProcessRunner(inputs.authority / 'jobs', source_manifest_sha256=source.sha256,
         on_intent=lambda intent, path: inputs.persist(source.operation_id, 'managed-job-intent',
@@ -122,7 +145,7 @@ def run_case(root, home, account, status, *, denied=(), before_cleanup=False, na
             result = {'status':'runtime_bound', 'runtime_receipt_sha256':digest(receipt),
                       'helpers':[v['inventory']['helper']['path'] for v in receipt['observations']],
                       'managed_completion_sha256':receipt['completion_sha256'], 'authority_scan':scan,
-                      'generated_denial_count':len(denied), 'model_calls':0,'api_calls':0}
+                      'generated_denial_count':len(denied), 'unmounted_host_control_count':len(unmounted_controls), 'model_calls':0,'api_calls':0}
         except (OSError, ValueError) as error:
             if not before_cleanup: raise
             assert inputs.store.get_artifact(inputs._artifact_id(source.operation_id,'account-runtime-receipt')) is None

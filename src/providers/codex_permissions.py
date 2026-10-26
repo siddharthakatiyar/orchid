@@ -365,6 +365,7 @@ def permission_policy_sha256(
     baseline = sha256(canonical.encode("utf-8")).hexdigest()
     if prepared_temp:
         return sha256(json.dumps({"baseline": baseline, "temp_mapping": "prepared-concrete-v1",
+                                  "protected_runtime_projection": "root-deny-exact-files-v1",
                                   "extends": None}, sort_keys=True).encode()).hexdigest()
     return baseline
 
@@ -433,8 +434,32 @@ def build_permission_profile(
         filesystem[str(scratch.parent_tmp)] = "deny"
         filesystem[str(scratch.tmp)] = "write"
         for protected in scratch.protected_roots:
-            if protected != worktree:
-                filesystem[str(protected)] = "deny"
+            if protected == worktree:
+                continue
+            nested_runtime = [Path(p) for p in runtime_paths if protected in Path(p).parents]
+            if nested_runtime:
+                # The pinned renderer applies explicit deny masks AFTER read-only
+                # mounts. Masking HOME would hide the exact approved executable.
+                # Keep this ancestor unmounted under :root=deny instead: only the
+                # already-authorized individual runtime files are projected.
+                # Never use this for a broad read, a system root, or a Git root.
+                system_roots = tuple(Path(p) for p in (
+                    '/bin', '/sbin', '/usr', '/etc', '/lib', '/lib64',
+                    '/nix/store', '/run/current-system/sw'))
+                if (any(not p.is_file() or p.is_symlink() for p in nested_runtime)
+                        or any(_inside(p, protected) or _inside(protected, p)
+                               for p in (*system_roots, *map(Path, git_read_paths)))
+                        or any(_inside(protected, Path(p)) for p in runtime_paths)):
+                    raise CodexPermissionError('codex_protected_runtime_overlap',
+                        'protected ancestor cannot safely project the exact runtime')
+                continue
+            filesystem[str(protected)] = "deny"
+        # A retained parent deny already covers its descendants. The pinned
+        # renderer cannot install another mask beneath that sealed mount.
+        masked = [p for p in scratch.protected_roots if filesystem.get(str(p)) == "deny"]
+        for protected in masked:
+            if any(parent in protected.parents for parent in masked):
+                del filesystem[str(protected)]
         extends = None
     network = _network_rules()
     shell_environment = {
