@@ -33,7 +33,11 @@ APPROVED_BWRAP_SHA256 = '4d53f83968b8af3e6385dd9f734d136496d9e7907a9a45a5a889745
 APPROVED_BWRAP_VERSION = 'bubblewrap 0.12.0'
 APPROVED_POLICY = '/etc/apparmor.d/orchid-bwrap-012'
 APPROVED_POLICY_SHA256 = 'c88b1d59760d55e168e88c41b55537dded7a546f5a9795b2e6a60597140519a4'
-CURRENT_OFFLINE_QUALIFICATION = Path(__file__).resolve().parents[2] / 'docs/phase2d3_2_installed_helper_qualification.json'
+REVIEWED_CODE_MODE_HOST = REVIEWED_CODEX.with_name('codex-code-mode-host')
+REVIEWED_CODE_MODE_HOST_SHA256 = '4811033bfe264a66c641bb813a8bd472e408070819418046692349d6ef330283'
+REVIEWED_HOST_BUILD = Path('/home/siddharthakatiyar/.orchid-d33-20261027/host-build.json')
+REVIEWED_HOST_BUILD_SHA256 = 'd3424c2da96a3871aeb277fd295d9d5b3380834a82357b035e38365246a04c72'
+CURRENT_OFFLINE_QUALIFICATION = Path(__file__).resolve().parents[2] / 'docs/phase2d3_3_installed_helper_qualification.json'
 HISTORICAL_LAUNCH_FIELDS = frozenset({'parent_path', 'bwrap_path', 'bwrap_version', 'bwrap_sha256'})
 CURRENT_LAUNCH_FIELDS = HISTORICAL_LAUNCH_FIELDS | {'bwrap_policy_path', 'bwrap_policy_sha256', 'launch_policy_sha256', 'launch_implementation_sha256'}
 
@@ -46,7 +50,9 @@ def require_ordinary_controller():
 def launch_policy_sha256():
     return hashlib.sha256(json.dumps({'version': 'orchid-native-selection/v2',
         'offline_native': str(REVIEWED_CODEX), 'offline_native_sha256': REVIEWED_CODEX_SHA256,
-        'build_manifest_sha256': REVIEWED_BUILD_SHA256, 'temp_mapping': 'prepared-concrete-v1',
+        'build_manifest_sha256': REVIEWED_BUILD_SHA256,
+        'code_mode_host': str(REVIEWED_CODE_MODE_HOST), 'code_mode_host_sha256': REVIEWED_CODE_MODE_HOST_SHA256,
+        'host_build_manifest_sha256': REVIEWED_HOST_BUILD_SHA256, 'temp_mapping': 'prepared-concrete-v1',
         'candidate': REVIEWED_CANDIDATE.value, 'path': APPROVED_BWRAP,
         'sha256': APPROVED_BWRAP_SHA256, 'policy': APPROVED_POLICY,
         'policy_sha256': APPROVED_POLICY_SHA256, 'parent_path': CODEX_PARENT_PATH,
@@ -135,7 +141,9 @@ def reviewed_offline_identity(candidate=REVIEWED_OFFLINE_CANDIDATE):
     if candidate is not REVIEWED_OFFLINE_CANDIDATE:
         raise ValueError('unreviewed offline native candidate')
     for path, expected in ((REVIEWED_CODEX, REVIEWED_CODEX_SHA256),
-                           (REVIEWED_BUILD_MANIFEST, REVIEWED_BUILD_SHA256)):
+                           (REVIEWED_BUILD_MANIFEST, REVIEWED_BUILD_SHA256),
+                           (REVIEWED_CODE_MODE_HOST, REVIEWED_CODE_MODE_HOST_SHA256),
+                           (REVIEWED_HOST_BUILD, REVIEWED_HOST_BUILD_SHA256)):
         for ancestor in path.parents:
             info = ancestor.lstat()
             if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, 1000)
@@ -150,6 +158,8 @@ def reviewed_offline_identity(candidate=REVIEWED_OFFLINE_CANDIDATE):
                 raise ValueError('unsafe reviewed native file')
             if path == REVIEWED_CODEX and (stat.S_IMODE(before.st_mode) != 0o700 or before.st_size != 1254630232):
                 raise ValueError('reviewed native executable metadata changed')
+            if path == REVIEWED_CODE_MODE_HOST and (stat.S_IMODE(before.st_mode) != 0o700 or before.st_size != 172154496):
+                raise ValueError('reviewed Code Mode host metadata changed')
             with os.fdopen(os.dup(fd), 'rb') as stream:
                 actual = hashlib.file_digest(stream, 'sha256').hexdigest()
             after, current = os.fstat(fd), path.lstat()

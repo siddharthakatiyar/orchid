@@ -44,10 +44,18 @@ REPO = Path(__file__).resolve().parents[1]
 CHECKS = (EDITABLE_UNIT, INDEPENDENT_GREETING)
 
 
-def run(root, proofs_root):
-    if os.path.lexists(FIRST_CONTACT_ROOT) or root.exists():
+def run(root, proofs_root, *, runtime_pair=False):
+    if type(runtime_pair) is not bool:
+        raise ValueError('fixed_controller_scope_required')
+    if runtime_pair:
+        from providers.codex_trial_authorization import RUNTIME_PAIR_ROOT, provision_runtime_pair_trial
+        scope_root, provision = RUNTIME_PAIR_ROOT, provision_runtime_pair_trial
+    else:
+        scope_root, provision = FIRST_CONTACT_ROOT, provision_first_contact
+    if os.path.lexists(scope_root) or root.exists():
         raise ValueError('existing_first_contact_requires_inspection_never_restart')
     native, _ = qualified_offline_native()
+    qualification_root = proofs_root / ('q-current' if runtime_pair else 'q')
     host = read_record(CURRENT_OFFLINE_QUALIFICATION)
     observed = read_record(REPO/'docs/phase2a_codex_cli_capabilities.json')
     observed.update(read_record(REPO/'docs/phase2a1_codex_permission_capabilities.json'))
@@ -65,7 +73,7 @@ def run(root, proofs_root):
     scaffold = read_record(proofs_root/'scaffolds/scaffold-proof.json')
     if scaffold.get('maintenance_only') or scaffold.get('native_binary') != str(native):
         raise ValueError('operational_scaffold_proof_required')
-    fixture = create_demo_fixture(root, task_id="D32-0001")
+    fixture = create_demo_fixture(root, task_id="D33-0001" if runtime_pair else "D32-0001")
     task = fixture.ticket
     task['required_tests'] = [{'test_id':c.check_id,'command':list(python_check_command(c)),
         'timeout_seconds':10,'required':True} for c in CHECKS]
@@ -95,9 +103,9 @@ def run(root, proofs_root):
         op = prepare_candidate_proposal(inputs=inputs,source=source,resolved=resolved,
             engine_config=engine,capabilities=capabilities,managed=True,
             runtime_mode='persistent_account_v1',account_status_authority=proofs_root/'status',
-            runtime_retirement_evidence=proofs_root/'q/retirement/retirement-proof.json',
+            runtime_retirement_evidence=qualification_root/'retirement/retirement-proof.json',
             selected_operation=prepared,configured_service=configured)
-        native_trial_evidence(op,proofs_root/'q/transport')
+        native_trial_evidence(op,qualification_root/'transport')
         # This selector evaluates exactly the offline scope used by the
         # QualifiedFixtureRunner installed by RestrictedCandidateExecution.
         qualified_offline_native()
@@ -116,14 +124,14 @@ def run(root, proofs_root):
             protected_roots=(home,home/'.codex',inputs.authority))
         try:
             profile = build_candidate_profile(source=source,scratch=scratch,runtime_paths=(native,))
-            op = provision_first_contact(op,profile,account_proofs=account_proofs)
+            op = provision(op,profile,account_proofs=account_proofs)
         finally:
             scratch.cleanup()
         decision = dry_run_candidate_proposal(op)
         if decision.status != 'ready':
             close_unreserved_trial(op.request,'first_contact_preflight_failed')
             raise ValueError('first_contact_authorized_gate_failed:'+str(decision.reason_code))
-        grant = read_record(FIRST_CONTACT_ROOT/'authorization.json')
+        grant = read_record(scope_root/'authorization.json')
         write_record(root/'pre-dispatch.json',{'decision':grant['binding']['first_contact'],
             'authorization':authorization_reference(op.request.authorization),
             'binding':grant['binding'],'dispatch_count_before_release':0})
@@ -168,6 +176,14 @@ def run(root, proofs_root):
             recovered = one_step(restarted)
             assert recovered.normalized == result.normalized
             write_record(root/'reopening.json',{'verified':True,'no_redispatch':True,'completion':reopened})
+        elif operations and result.normalized and not result.uncertain:
+            def forbidden(*args): raise AssertionError('terminal_failure_redispatch_forbidden')
+            restarted = TruthSliceSupervisor(store,fixture.repo,root/'supervisor',configured_execution=service,
+                offline_candidate=route(forbidden))
+            recovered = one_step(restarted)
+            assert recovered.normalized == result.normalized and not recovered.uncertain
+            write_record(root/'reopening.json',{'verified':True,'no_redispatch':True,
+                'terminal_failure':True,'worker_output':None})
     finally:
         write_record(root/'supervisor-state.json',{'state':store.get_task(task['task_id'])['state'],
             'executions':store.list_executions(task['task_id']),'reviews':store.list_reviews(task['task_id']),

@@ -87,6 +87,14 @@ class OfflineCandidateExecution:
                 qualification_path=CURRENT_OFFLINE_QUALIFICATION, binary=binary, launcher=binary),
             cancellation=token)
         if not result.get('candidate_accepted'):
+            from execution.candidate_failure import retain_failure, recover_failure
+            outcome = result.get('outcome')
+            kind = ('terminal_blocked_proposal' if result['status'] == 'proposal_rejected'
+                and outcome.proposal is not None and outcome.proposal.status == 'blocked'
+                else 'candidate_admission_rejected' if result['status'] == 'admission_rejected' else None)
+            if kind is not None:
+                retain_failure(operation.request.inputs, worker.execution_id, kind)
+                return recover_failure(operation.request.inputs, supervisor, worker.execution_id)
             raise CandidateError('candidate_route_candidate_rejected')
         bridge = CandidateCompletionBridge(operation.request.inputs, supervisor)
         bridge.complete(worker.execution_id, cancellation=token)
@@ -95,7 +103,8 @@ class OfflineCandidateExecution:
     def recover(self, supervisor, task, execution):
         inputs = self.inputs(task, execution)
         if inputs.store.get_artifact(inputs._artifact_id(execution, 'test-disposition')) is None:
-            return None
+            from execution.candidate_failure import recover_failure
+            return recover_failure(inputs, supervisor, execution)
         bridge = CandidateCompletionBridge(inputs, supervisor)
         if inputs.store.get_artifact(inputs._artifact_id(execution, 'handoff-receipt')) is None:
             bridge.complete(execution)

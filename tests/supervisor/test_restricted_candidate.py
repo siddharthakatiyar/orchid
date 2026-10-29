@@ -328,3 +328,85 @@ def test_FAKE_supervisor_owns_native_dispatch_completion_and_restart(tmp_path,mo
     assert store.list_reviews(task['task_id'])==[] and store.get_integration_result(task['task_id']) is None
     assert not any(a['kind']=='MARK_DONE' for a in store.list_actions(task['task_id']))
     assert operation.request.inputs.git.text('rev-parse','refs/heads/main')==task['base_sha']
+
+
+@pytest.mark.parametrize('mode', ['blocked','admission','incomplete','uncertain'])
+def test_FAKE_terminal_failure_retains_provenance_without_redispatch(tmp_path, monkeypatch, mode):
+    from execution.candidate_demo import prepare_candidate_fixture, EDITABLE_UNIT, INDEPENDENT_GREETING
+    from execution.candidate_completion import CandidateCompletionBridge
+    from supervisor.supervisor import TruthSliceSupervisor
+    from tests.providers import test_managed_proposal_qualification as fixture_module
+    from tests.supervisor.fake_restricted_transport import install
+    from providers.codex_launch import qualified_offline_native
+    qualified_offline_native()
+    original=fixture_module.prepared
+    execution='exec-TS-0001-1'
+    supervisors=[]
+    def claim(inputs):
+        supervisor=TruthSliceSupervisor(inputs.store,inputs.git.repository,inputs.authority/'supervisor',implementation_plan={})
+        supervisor.worktrees.worktree_root=tmp_path/'assigned'
+        supervisor._accept(inputs.task)
+        supervisor._dispatch_implementation(inputs.task,inputs.store.get_task(inputs.task['task_id']))
+        supervisors.append(supervisor)
+    def prepare_assigned(root, patch, **kwargs):
+        fixture=prepare_candidate_fixture(root/execution,operation_id=execution,before_source=claim)
+        return original(root,patch,fixture=fixture,execution_id=execution,**kwargs)
+    monkeypatch.setattr(fixture_module,'prepared',prepare_assigned)
+    operation,_,_,_=native_fixture(tmp_path,monkeypatch)
+    inputs=operation.request.inputs;source=operation.request.source;task=inputs.task
+    supervisor=supervisors[0];supervisor.configured_execution=operation.service
+    selected=RestrictedCandidateExecution(tmp_path,operation_factory=lambda *a:operation,
+        checks=(EDITABLE_UNIT,INDEPENDENT_GREETING),read_scope=('greeting.py','test_greeting.py','README.md'),
+        authorization=operation.request.authorization,implementation_only=True)
+    supervisor.offline_candidate=selected;selected.attach(supervisor)
+    selected.validate_selection(supervisor,task,operation.prepared,SimpleNamespace(role='implement'))
+    selected.validate_operation(operation)
+    bridge=CandidateCompletionBridge(inputs,supervisor)
+    assignment=bridge.bind(source,operation.request.snapshot,authorization=operation.request.authorization)
+    inputs.persist(execution,'supervisor-route',{'version':1,'snapshot_id':assignment['snapshot_id'],
+        'execution_id':execution,'root':str(tmp_path)})
+    selected.operations[execution]=operation
+    from tests.supervisor import fake_restricted_transport as fake
+    program = fake.PROGRAM
+    if mode in ('blocked','admission'):
+        program = '\n'.join(line for line in program.splitlines()
+            if not line.startswith("Path('greeting.py').write_text") and not line.startswith("Path('test_greeting.py').write_text"))
+        program = program.replace("'files_changed':['greeting.py','test_greeting.py']", "'files_changed':[]")
+    if mode == 'blocked':
+        program = program.replace("'status':'proposed'", "'status':'blocked'").replace("'blocking_reason':None", "'blocking_reason':'FAKE terminal blocked'")
+    if mode == 'incomplete':
+        program = '\n'.join(line for line in program.splitlines() if "'type':'turn.completed'" not in line)
+    if mode == 'uncertain':
+        from execution.process import ProcessExecutionError
+        def unavailable(*args, **kwargs): raise ProcessExecutionError('FAKE unknown transport')
+        monkeypatch.setattr(operation.adapter.process_runner, 'start', unavailable)
+        calls = []
+    else:
+        monkeypatch.setattr(fake,'PROGRAM',program)
+        calls=install(monkeypatch,operation)
+    if mode in ('incomplete','uncertain'):
+        with pytest.raises(CandidateError):
+            selected.invoke(supervisor,task,operation.prepared,SimpleNamespace(execution_id=execution),CancellationToken())
+        assert selected.recover(supervisor,task,execution) is None
+        assert inputs.store.list_executions(task['task_id']) == []
+        return
+    artifact=selected.invoke(supervisor,task,operation.prepared,SimpleNamespace(execution_id=execution),CancellationToken())
+    result=supervisor._read_json_hashed(__import__('pathlib').Path(artifact['path']),artifact['sha256'])
+    assert result['status']=='provider_failed' and not result['worker_report']['schema_valid']
+    assert result['failure_kind']==('worker_blocked' if mode=='blocked' else 'worker_failed')
+    failure=bridge._load(execution,'terminal-failure')
+    assert failure['kind']==('terminal_blocked_proposal' if mode=='blocked' else 'candidate_admission_rejected')
+    from providers.proposal import verify_proposal_link
+    if mode=='blocked':
+        with pytest.raises(CandidateError,match='proposal_operation_rejected'):verify_proposal_link(inputs,source)
+    # Clear all in-memory prepared operations: restart may only reopen evidence.
+    selected.operations.clear()
+    assert selected.recover(supervisor,task,execution)==artifact
+    assert selected.recover(supervisor,task,execution)==artifact
+    assert len(calls)==1 and len(inputs.store.list_executions(task['task_id']))==1
+    assert inputs.git.text('rev-parse',assignment['branch'])==source.base_sha
+    assert inputs.store.list_reviews(task['task_id'])==[]
+    assert inputs.store.get_integration_result(task['task_id']) is None
+    from execution.process.managed import read_record
+    disposition=read_record(trial.controller_root(operation.request.authorization)/'disposition.json')
+    assert disposition['actual_dispatch_count']==1 and disposition['allowance_reusable'] is False

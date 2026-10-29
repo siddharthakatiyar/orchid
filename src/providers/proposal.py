@@ -152,8 +152,14 @@ def evidence_file(path: Path, limit: int = MAX_PROPOSAL_BYTES) -> dict:
 
 def verify_proposal_link(inputs: CandidateInputs, source: SourceView, *, terminal: bool = True) -> str:
     """Verify the separate immutable source and genuine snapshot links on every capture use."""
+    return _verify_proposal_link(inputs, source, terminal=terminal)
+
+
+def _verify_proposal_link(inputs, source, *, terminal=True, blocked_failure=False):
+    # Only terminal-failure recovery may inspect a blocked proposal. The public
+    # capture/admission verifier always requires a proposed, unrejected result.
     inputs.verify_source(source)
-    if inputs.store.get_artifact(inputs._artifact_id(source.operation_id, "proposal-rejection")) is not None:
+    if not blocked_failure and inputs.store.get_artifact(inputs._artifact_id(source.operation_id, "proposal-rejection")) is not None:
         raise CandidateError("proposal_operation_rejected")
     artifact = inputs.store.get_artifact(inputs._artifact_id(source.operation_id, "proposal-intent"))
     if artifact is None:
@@ -244,11 +250,11 @@ def verify_proposal_link(inputs: CandidateInputs, source: SourceView, *, termina
             if evidence_file(Path(item["path"]), inputs.limits.manifest_bytes) != item:
                 raise CandidateError("proposal_native_log_changed")
         native = result["native"]
-        if (result["status"] != "proposed" or result["snapshot_id"] != snapshot.snapshot_id
+        if (result["status"] != ("blocked" if blocked_failure else "proposed") or result["snapshot_id"] != snapshot.snapshot_id
                 or result["source_sha256"] != source.sha256
                 or native["path"] != intent["final_output_path"]
                 or evidence_file(Path(native["path"])) != native):
             raise CandidateError("proposal_result_invalid")
-        if validate_proposal(read_trusted_file(Path(native["path"]), MAX_PROPOSAL_BYTES), source).status != "proposed":
+        if validate_proposal(read_trusted_file(Path(native["path"]), MAX_PROPOSAL_BYTES), source).status != ("blocked" if blocked_failure else "proposed"):
             raise CandidateError("proposal_result_invalid")
     return snapshot.snapshot_id

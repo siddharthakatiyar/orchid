@@ -16,7 +16,7 @@ from typing import Any, Mapping
 
 
 CODEX_QUALIFICATION_VERSION = 1
-CODEX_PROBE_SUITE_VERSION = "phase2c2-combined-offline-v6"
+CODEX_PROBE_SUITE_VERSION = "phase2d3-runtime-pair-offline-v7"
 
 MANAGED_PROPOSAL_PROBE_SUITE = 'phase2b2-b3-managed-transport-v1'
 
@@ -24,7 +24,7 @@ MANAGED_PROPOSAL_PROBE_SUITE = 'phase2b2-b3-managed-transport-v1'
 def managed_proposal_code_binding():
     """Bind the exercised transport/launcher/parser/runtime implementations."""
     root = Path(__file__).parents[1]
-    names = ('providers/codex_launch.py', 'providers/codex_host_qualification.py', 'execution/process/managed.py', 'execution/process/managed_launcher.py',
+    names = ('providers/codex_launch.py', 'providers/codex_code_mode_probe.py', 'providers/codex_host_qualification.py', 'execution/process/managed.py', 'execution/process/managed_launcher.py',
              'execution/process/managed_transport.py', 'providers/codex_cli.py',
              'providers/codex_proposal.py', 'providers/codex_failure_diagnostics.py', 'providers/codex_smoke.py',
              'providers/codex_account_runtime.py', 'providers/codex_runtime_retirement.py',
@@ -32,7 +32,7 @@ def managed_proposal_code_binding():
              'providers/codex_permissions.py', 'providers/codex_qualification.py',
              'providers/codex_trial_authorization.py',
              'supervisor/restricted_candidate.py', 'supervisor/candidate_execution.py',
-             'execution/candidate_completion.py',
+             'execution/candidate_completion.py', 'execution/candidate_failure.py',
              'execution/candidate_contained.py', 'execution/candidate_checks.py',
              'execution/candidate_test_completion.py', 'execution/process/runner.py',
              'providers/proposal.py', 'providers/gateway.py', 'execution/candidate.py', 'execution/candidate_proposal.py')
@@ -304,6 +304,7 @@ COMBINED_OFFLINE_PROBES = READ_ONLY_LAUNCH_PROBES + (
     'review_tmpdir_write_allowed', 'review_sibling_read_denied', 'review_runtime_read_denied',
     'review_descriptor_shell_matrix', 'review_native_filesystem_parity',
     'review_native_retirement', 'review_managed_transport', 'review_managed_lifetime_recovery',
+    'review_code_mode_host_protocol',
 )
 
 
@@ -500,7 +501,10 @@ class CodexContainmentQualification:
             # Retained development records precede the strict native patch-error
             # check. The first development matrix also lacked the runtime probe.
             required_read = tuple(n for n in COMBINED_OFFLINE_PROBES
-                if n != 'review_runtime_read_denied' or n in self.probe_results)
+                if n != 'review_code_mode_host_protocol'
+                and (n != 'review_runtime_read_denied' or n in self.probe_results))
+        if self.probe_suite_version == 'phase2c2-combined-offline-v6':
+            required_read = tuple(n for n in COMBINED_OFFLINE_PROBES if n != 'review_code_mode_host_protocol')
         if self.probe_suite_version == CODEX_PROBE_SUITE_VERSION:
             required_read = COMBINED_OFFLINE_PROBES
         read = all(self.probe_results.get(name) is True for name in required_read)

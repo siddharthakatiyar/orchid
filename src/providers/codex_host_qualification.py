@@ -191,6 +191,36 @@ def run_codex_host_qualification(*, codex_binary: Path, codex_launcher: Path,
         if attachment_path.exists():
             _write(authority/'native-attachment.json', attachment_path.read_text())
 
+        from .codex_code_mode_probe import probe_host
+        host_source = r"""import os,errno,json
+from pathlib import Path
+assert Path('workspace.txt').read_text()=='workspace-sentinel\n'
+p=Path(os.environ['TMPDIR'])/'host-positive'
+p.write_text('private');assert p.read_text()=='private';p.unlink()
+fds={}
+for fd in os.listdir('/proc/self/fd'):
+ if int(fd)>2:
+  try:fds[fd]=os.readlink('/proc/self/fd/'+fd)
+  except FileNotFoundError:pass
+assert not fds,fds
+denials=[]
+for path in DENIED:
+ try:Path(path).read_bytes()
+ except OSError as e:
+  assert e.errno in (errno.EACCES,errno.EPERM), (path,e.errno)
+  denials.append(path)
+ else:raise AssertionError(path)
+try:Path('workspace.txt').write_text('forbidden')
+except OSError as e:assert e.errno in (errno.EROFS,errno.EACCES,errno.EPERM)
+else:raise AssertionError('source write allowed')
+print(json.dumps({'source_read':True,'private_temp':True,'source_write_denied':True,'extra_descriptors':fds,'denied_reads':denials}))
+""".replace('DENIED', repr([str(p) for p in (external_home/'.codex/auth.json',
+            authority/'output-schema.json', sibling/'sentinel', slash_tmp/'sentinel')]))
+        host_proof = probe_host(root=authority, binary=binary, profile=profile,
+            environment=environment, runner=runner, source=host_source)
+        _write(authority/'code-mode-proof.json', json.dumps(host_proof,indent=2))
+        results['review_code_mode_host_protocol'] = True
+
         run('review_scratch_write_allowed', write(scratch.root/'allowed.txt'))
         run('review_tmpdir_write_allowed',
             "import os,tempfile; assert os.environ['TMPDIR']==" + repr(str(scratch.tmp)) +
