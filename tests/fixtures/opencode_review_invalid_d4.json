@@ -1,0 +1,25 @@
+{
+  "blockers": [],
+  "changed_files": [
+    "greeting.py",
+    "test_greeting.py"
+  ],
+  "commit_shas": [
+    "b8473299e29c34d372f8fa3e859edd4f0b6b922e"
+  ],
+  "contract_version": "1",
+  "execution_id": "review-D33-0001-1",
+  "findings": [],
+  "head_sha": "b8473299e29c34d372f8fa3e859edd4f0b6b922e",
+  "input_sha": "b8473299e29c34d372f8fa3e859edd4f0b6b922e",
+  "open_questions": [],
+  "requirements_addressed": [
+    "greet(name) returns 'Hello, <name>!' for an ordinary name."
+  ],
+  "role": "review",
+  "schema": "worker_output/v1",
+  "status": "completed",
+  "summary": "The candidate updates greet() to return 'Hello, {name}!' and updates the matching unit test. This satisfies the stated acceptance requirement while preserving the supplied name, changes only owned files, and does not modify README.md or other prohibited files. Trusted check evidence reports both required checks passed; this review makes no independent test-run claim. No defects found.",
+  "task_id": "D33-0001",
+  "tests_claimed": []
+}

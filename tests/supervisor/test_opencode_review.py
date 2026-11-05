@@ -117,3 +117,18 @@ def test_adapter_refuses_missing_altered_or_consumed_grant(tmp_path,monkeypatch,
     result=adapter.preflight_for_request(request)
     assert result.status=='misconfigured'
     assert not (grant/'disposition.json').exists()
+
+
+def test_prompt_distinguishes_candidate_context_from_reviewer_work(tmp_path,monkeypatch):
+    route,supervisor,task,prepared,worker,grants=setup_selection(tmp_path,monkeypatch)
+    route.validate_selection(supervisor,task,prepared,worker)
+    prompt=json.loads((route.review_root/'prompt.txt').read_text())
+    text=prompt['instruction']
+    for instruction in ('files YOU changed','commits YOU created','changed_files: []','commit_shas: []',
+                        'both input_sha and head_sha','must not modify repository files or create commits',
+                        'Do not copy candidate file lists','no mandatory fields omitted','do not fabricate findings'):
+        assert instruction in text
+    assert prompt['output_template']['changed_files']==[]
+    assert prompt['output_template']['commit_shas']==[]
+    assert prompt['output_template']['head_sha']==CANDIDATE
+    assert prompt['output_template']['input_sha']==CANDIDATE
