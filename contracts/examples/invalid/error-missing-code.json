@@ -1,0 +1,5 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "error",
+  "message": "something failed"
+}

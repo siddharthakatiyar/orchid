@@ -15,6 +15,15 @@ code.
 
 ### Added
 
+- Execution API v1 over HTTP (`docs/EXECUTION_API.md`): `orchidctl serve` serves `POST /v1/tasks`,
+  `GET /v1/tasks/{id}`, `POST /v1/tasks/{id}/actions`, `GET /v1/events?since=<cursor>` and `GET /v1/capacity` on a
+  loopback address only, with a bearer token (token file mode `0600` or `$ORCHID_API_TOKEN`, constant-time compare,
+  non-loopback binds and `Host` headers refused). It is a thin layer over the service functions `orchidctl` uses: submit
+  writes a `READY` task into intake (idempotent on `correlation_id` + `revision`) and the supervisor reconciles;
+  `cancel` goes through the transition table; `revise`, `approve`, `continue_review`, per-task `pause`/`resume` and
+  `retry` answer `501 not_implemented`. The contract (`contracts/execution-api.v1.json`) is now `v1`: it gains an
+  `error` document, and `orchidctl capacity` prints the `capacity` document. Contract tests check every document the
+  CLI and the server emit against the schema and against each other. Standard library only, no new dependency.
 - `t3_thread_v1` engine (`docs/T3_ENGINE.md`): runs an attempt as a thread on a T3 Code server over its WebSocket
   orchestration API, behind the provider gateway (the native Codex adapter stays). Launches with an explicit instance and
   model, `approval-required` runtime mode and the attempt worktree (verified after launch, aborted otherwise), follows
