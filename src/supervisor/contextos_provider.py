@@ -1,0 +1,607 @@
+"""Optional ContextOS retrieval for the ContextBuilder: ContextOS ranks, Orchid verifies.
+
+``ContextOSProvider.fetch`` asks the ``contextos`` CLI for a deterministic context pack pinned to the task's
+``base_sha`` (``contextos pack``, schema ``contextos.pack/v1``) and then re-checks **every** claim in the packet
+itself, in Python, against the task's pinned checkout or mirror, using Git objects only:
+
+* the packet bytes are the canonical JSON serialisation and its ``digest`` matches its body;
+* the schema is closed (unknown fields, wrong types and duplicate keys are rejected) and the echoed request,
+  project, commit and index agree with what Orchid asked for;
+* each item's path is a regular file at ``base_sha`` whose blob id is the item's ``blob``, the blob bytes hash to
+  that id and to ``fileSha256``, the byte range lies in the blob on line boundaries with matching line numbers,
+  ``chunkHash`` is the SHA-256 of the range bytes and ``content`` equals those bytes exactly;
+* ranks are the item positions and no chunk or range appears twice.
+
+It fails closed: any mismatch, schema error, timeout, missing binary or non-zero exit gives *no* ContextOS
+context and an explicit diagnostic (``ProviderResult.diagnostic``); unverified content is never returned.
+Nothing here widens what a worker may touch: retrieved ranges are supplementary read-only context, and the
+mandatory task fields stay Orchid-owned. ContextOS ``budget.used`` is a token count (o200k_base) that needs ContextOS's
+tokenizer, so the Python checks bound it by ``budget.tokens`` only; set ``cli_verify`` to also run
+``contextos pack verify`` for the exact recount.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from policy.context_provider import MAX_TOKEN_BUDGET, MIN_TOKEN_BUDGET, ContextProviderSettings
+
+REQUEST_SCHEMA = "contextos.pack.request/v1"
+PACKET_SCHEMA = "contextos.pack/v1"
+ROLES = ("implement", "review", "debug", "test", "explore")
+TOKENIZER = "gpt-tokenizer/o200k_base"
+MAX_OUTPUT_BYTES = 8 * 1024 * 1024
+MAX_QUERY_CHARS = 20000
+GIT_TIMEOUT_SECONDS = 30.0
+_DEFAULT_PORTS = {"22", "80", "443", "9418"}
+
+_OID = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+_VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$")
+
+# Fixed, value-free texts: a diagnostic must be byte-stable for the same failure.
+REASONS = {
+    "config_invalid": "ContextOS provider is enabled but its configuration cannot produce a request",
+    "binary_missing": "the contextos binary was not found or is not executable",
+    "timeout": "contextos pack did not finish within the configured timeout",
+    "process_error": "contextos pack could not be run",
+    "nonzero_exit": "contextos pack exited with a non-zero status",
+    "output_too_large": "contextos pack output exceeded the size limit",
+    "output_not_json": "contextos pack output is not valid JSON",
+    "not_canonical": "the packet bytes are not its canonical JSON serialisation",
+    "schema": "the packet does not satisfy contextos.pack/v1",
+    "request_mismatch": "the packet does not answer the request Orchid sent",
+    "digest": "the packet digest does not match its body",
+    "commit_unavailable": "the pinned commit is not available in the task checkout",
+    "path": "an item path is not a regular file at the pinned commit",
+    "blob": "an item blob id does not match the pinned tree or its bytes",
+    "file_sha256": "an item fileSha256 does not match the blob bytes",
+    "range": "an item byte range or line numbers do not match the blob",
+    "chunk_hash": "an item chunkHash does not match the range bytes",
+    "content": "an item content is not the blob bytes of its range",
+    "duplicate": "the packet repeats a chunk or range",
+    "rank": "item ranks are not the item positions",
+    "budget": "the packet budget accounting is inconsistent",
+    "knowledge_unverifiable": "the packet carries facts or links that cannot be verified offline",
+    "cli_verify_failed": "contextos pack verify rejected the packet",
+}
+
+
+class ContextProviderFailure(Exception):
+    """A fail-closed rejection. ``code`` is a key of ``REASONS``; ``detail`` locates the problem."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class VerifiedItem:
+    """One packet item that passed every check. ``content`` is None for reference (``ref``) items."""
+
+    path: str
+    blob: str
+    file_sha256: str
+    chunk_hash: str
+    start_byte: int
+    end_byte: int
+    start_line: int
+    end_line: int
+    rank: int
+    tier: str
+    symbol: str | None
+    content: str | None
+    content_sha256: str | None
+
+
+@dataclass(frozen=True)
+class ProviderResult:
+    """Verified items (empty on failure) plus a deterministic diagnostic describing the outcome."""
+
+    items: tuple[VerifiedItem, ...]
+    diagnostic: dict[str, Any]
+
+    @property
+    def ok(self) -> bool:
+        return self.diagnostic.get("status") == "ok"
+
+
+def canonical_json(value: Any) -> str:
+    """ContextOS canonical JSON: sorted keys, no whitespace, UTF-8 (no ASCII escaping)."""
+
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def project_identity(task: Mapping[str, Any], settings: ContextProviderSettings) -> str:
+    """The ContextOS project the request names: configured verbatim, else ``remote:v1:<host>/<path>`` from a remote URL."""
+
+    if settings.project:
+        return settings.project
+    url = settings.remote_url or task.get("repo_url")
+    if not isinstance(url, str) or not url.strip():
+        raise ContextProviderFailure("config_invalid", "no project, remote_url or task repo_url")
+    raw = url.strip()
+    try:
+        scp = re.fullmatch(r"(?:[^@/\s]+@)?(?P<host>[^:/\s]+):(?P<path>(?!//).+)", raw) if "://" not in raw else None
+        if scp:
+            host, port, path = scp["host"], None, scp["path"]
+        else:
+            parts = urlsplit(raw)
+            if parts.scheme not in {"https", "http", "ssh", "git"}:
+                raise ValueError("unsupported scheme")
+            host, port, path = parts.hostname or "", parts.port, parts.path
+    except ValueError as error:
+        raise ContextProviderFailure("config_invalid", f"remote URL not usable: {error}") from None
+    host = host.lower()
+    segments = [segment for segment in path.split("/") if segment]
+    if segments and segments[-1].endswith(".git"):
+        segments[-1] = segments[-1][: -len(".git")]
+    if not host or not segments or any(segment in {".", ".."} or not segment for segment in segments):
+        raise ContextProviderFailure("config_invalid", "remote URL has no usable host or path")
+    authority = host if port is None or str(port) in _DEFAULT_PORTS else f"{host}:{port}"
+    return f"remote:v1:{authority}/{'/'.join(segments)}"
+
+
+def task_query(task: Mapping[str, Any]) -> str:
+    """The retrieval query: the task's objective and requirements, bounded."""
+
+    parts = [str(task.get("objective", "")).strip()]
+    requirements = task.get("requirements")
+    if isinstance(requirements, str):
+        parts.append(requirements.strip())
+    elif isinstance(requirements, Sequence):
+        parts.extend(str(item).strip() for item in requirements)
+    return "\n".join(part for part in parts if part)[:MAX_QUERY_CHARS]
+
+
+def build_request(task: Mapping[str, Any], settings: ContextProviderSettings, *, role: str) -> dict[str, Any]:
+    base_sha = str(task.get("base_sha", ""))
+    if not _OID.fullmatch(base_sha):
+        raise ContextProviderFailure("config_invalid", "task base_sha is not a full object id")
+    if role not in ROLES:
+        raise ContextProviderFailure("config_invalid", f"role {role!r} is not a ContextOS role")
+    query = task_query(task)
+    if not query:
+        raise ContextProviderFailure("config_invalid", "the task has no objective text to query with")
+    return {
+        "schema": REQUEST_SCHEMA,
+        "project": project_identity(task, settings),
+        "commit": base_sha,
+        "query": query,
+        "role": role,
+        "budget": {"tokens": settings.token_budget},
+        "include": {"facts": False, "links": False, "content": True},
+    }
+
+
+# --- the closed schema (contracts/context-pack.v1.json), enforced without third-party packages ---------------
+
+
+def _fail(detail: str) -> ContextProviderFailure:
+    return ContextProviderFailure("schema", detail)
+
+
+def _is_int(value: Any, minimum: int | None = None, maximum: int | None = None) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    return (minimum is None or value >= minimum) and (maximum is None or value <= maximum)
+
+
+def _object(value: Any, where: str, required: set[str], optional: set[str] = frozenset()) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise _fail(f"{where} must be an object")
+    missing = required - set(value)
+    extra = set(value) - required - optional
+    if missing:
+        raise _fail(f"{where} is missing {sorted(missing)}")
+    if extra:
+        raise _fail(f"{where} has unknown fields {sorted(extra)}")
+    return value
+
+
+def _string(value: Any, where: str, *, pattern: re.Pattern[str] | None = None, max_length: int | None = None, min_length: int = 0) -> str:
+    if not isinstance(value, str) or len(value) < min_length or (max_length is not None and len(value) > max_length):
+        raise _fail(f"{where} must be a string")
+    if pattern is not None and not pattern.fullmatch(value):
+        raise _fail(f"{where} has an invalid format")
+    return value
+
+
+def _valid_path(path: str) -> bool:
+    return (
+        0 < len(path) <= 1024
+        and "\x00" not in path
+        and "\\" not in path
+        and not path.startswith("/")
+        and "//" not in path
+        and not any(segment == ".." for segment in path.split("/"))
+    )
+
+
+def _check_request(value: Any, where: str) -> dict[str, Any]:
+    request = _object(value, where, {"schema", "project", "commit", "query", "role", "budget", "include"})
+    if request["schema"] != REQUEST_SCHEMA:
+        raise _fail(f"{where}.schema is not {REQUEST_SCHEMA}")
+    _string(request["project"], f"{where}.project", max_length=512, min_length=1)
+    _string(request["commit"], f"{where}.commit", pattern=_OID)
+    _string(request["query"], f"{where}.query", max_length=MAX_QUERY_CHARS, min_length=1)
+    if request["role"] not in ROLES:
+        raise _fail(f"{where}.role is not a ContextOS role")
+    budget = _object(request["budget"], f"{where}.budget", {"tokens"})
+    if not _is_int(budget["tokens"], MIN_TOKEN_BUDGET, MAX_TOKEN_BUDGET):
+        raise _fail(f"{where}.budget.tokens is out of range")
+    include = _object(request["include"], f"{where}.include", {"facts", "links", "content"})
+    if not all(isinstance(flag, bool) for flag in include.values()):
+        raise _fail(f"{where}.include flags must be booleans")
+    return request
+
+
+def validate_packet_schema(packet: Any) -> dict[str, Any]:
+    """Raise ``ContextProviderFailure('schema')`` unless ``packet`` is a closed, well-typed ``contextos.pack/v1``."""
+
+    document = _object(
+        packet, "packet",
+        {"schema", "request", "project", "engine", "index", "budget", "items", "knowledge", "omitted", "digest"},
+    )
+    if document["schema"] != PACKET_SCHEMA:
+        raise _fail(f"packet.schema is not {PACKET_SCHEMA}")
+    _check_request(document["request"], "packet.request")
+    project = _object(document["project"], "packet.project", {"identity", "commit"})
+    _string(project["identity"], "packet.project.identity", max_length=512, min_length=1)
+    _string(project["commit"], "packet.project.commit", pattern=_OID)
+    engine = _object(document["engine"], "packet.engine", {"contextos", "ranker", "chunker", "tokenizer"})
+    _string(engine["contextos"], "packet.engine.contextos", pattern=_VERSION)
+    if not _is_int(engine["ranker"], 1) or not _is_int(engine["chunker"], 1):
+        raise _fail("packet.engine ranker and chunker must be integers >= 1")
+    if engine["tokenizer"] != TOKENIZER:
+        raise _fail(f"packet.engine.tokenizer must be {TOKENIZER}")
+    index = document["index"]
+    if isinstance(index, dict) and index.get("mode") == "commit":
+        _object(index, "packet.index", {"mode", "commit", "indexer"})
+        _string(index["commit"], "packet.index.commit", pattern=_OID)
+        _string(index["indexer"], "packet.index.indexer", max_length=64, min_length=1)
+    elif isinstance(index, dict) and index.get("mode") == "view":
+        # A working-tree view is not a commit-pinned index; Orchid only accepts packets built from the commit.
+        raise _fail("packet.index.mode 'view' is not accepted (only commit-pinned packets)")
+    else:
+        raise _fail("packet.index must be a commit-pinned index")
+    budget = _object(document["budget"], "packet.budget", {"tokens", "used"})
+    if not _is_int(budget["tokens"], MIN_TOKEN_BUDGET, MAX_TOKEN_BUDGET) or not _is_int(budget["used"], 0):
+        raise _fail("packet.budget values are out of range")
+    if not isinstance(document["items"], list):
+        raise _fail("packet.items must be an array")
+    for position, item in enumerate(document["items"]):
+        _check_item(item, f"packet.items[{position}]")
+    knowledge = _object(document["knowledge"], "packet.knowledge", {"facts", "links"})
+    if not isinstance(knowledge["facts"], list) or not isinstance(knowledge["links"], list):
+        raise _fail("packet.knowledge facts and links must be arrays")
+    omitted = _object(document["omitted"], "packet.omitted", {"candidates", "byReason"})
+    by_reason = _object(omitted["byReason"], "packet.omitted.byReason", {"budget", "duplicate"}, {"evidence"})
+    if not _is_int(omitted["candidates"], 0) or not all(_is_int(count, 0) for count in by_reason.values()):
+        raise _fail("packet.omitted counts must be integers >= 0")
+    _string(document["digest"], "packet.digest", pattern=_DIGEST)
+    return document
+
+
+def _check_item(item: Any, where: str) -> None:
+    value = _object(
+        item, where, {"kind", "path", "range", "blob", "fileSha256", "chunkHash", "tier"}, {"symbol", "reason", "content"}
+    )
+    if value["kind"] != "chunk":
+        raise _fail(f"{where}.kind must be 'chunk'")
+    path = _string(value["path"], f"{where}.path")
+    if not _valid_path(path):
+        raise _fail(f"{where}.path is not a safe repository-relative path")
+    span = _object(value["range"], f"{where}.range", {"startByte", "endByte", "startLine", "endLine"})
+    if not (_is_int(span["startByte"], 0) and _is_int(span["endByte"], 1) and _is_int(span["startLine"], 1) and _is_int(span["endLine"], 1)):
+        raise _fail(f"{where}.range values are out of range")
+    _string(value["blob"], f"{where}.blob", pattern=_OID)
+    _string(value["fileSha256"], f"{where}.fileSha256", pattern=_SHA256)
+    _string(value["chunkHash"], f"{where}.chunkHash", pattern=_SHA256)
+    if "symbol" in value:
+        _string(value["symbol"], f"{where}.symbol", min_length=1, max_length=512)
+    if value["tier"] not in {"full", "ref"}:
+        raise _fail(f"{where}.tier must be 'full' or 'ref'")
+    if "reason" in value:
+        reason = _object(value["reason"], f"{where}.reason", {"rank", "score", "signals"})
+        signals = reason["signals"]
+        if not _is_int(reason["rank"], 1) or not _is_int(reason["score"]):
+            raise _fail(f"{where}.reason rank/score must be integers")
+        if not isinstance(signals, list) or not all(isinstance(s, str) and 0 < len(s) <= 256 for s in signals):
+            raise _fail(f"{where}.reason.signals must be an array of strings")
+    elif value["tier"] == "full":
+        raise _fail(f"{where}.reason is required for full items")
+    if "content" in value:
+        if value["tier"] == "ref":
+            raise _fail(f"{where}: a ref item cannot carry content")
+        _string(value["content"], f"{where}.content")
+
+
+# --- Git object access (reads objects only; never executes repository code) ---------------------------------
+
+
+def _git(repo: Path, *args: str, binary: bool = False) -> Any:
+    command = ["git", "-C", str(repo), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull, *args]
+    try:
+        done = subprocess.run(command, check=False, capture_output=True, timeout=GIT_TIMEOUT_SECONDS, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ContextProviderFailure("commit_unavailable", f"git {args[0]} failed: {type(error).__name__}") from None
+    if done.returncode != 0:
+        raise ContextProviderFailure("commit_unavailable", f"git {args[0]} exited {done.returncode}")
+    return done.stdout if binary else done.stdout.decode("utf-8", "surrogateescape")
+
+
+def _pinned_tree(repo: Path, commit: str) -> dict[str, tuple[str, str]]:
+    kind = _git(repo, "cat-file", "-t", commit).strip()
+    resolved = _git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}").strip() if kind == "commit" else ""
+    if resolved != commit:
+        raise ContextProviderFailure("commit_unavailable", "base_sha is not a commit in the task checkout")
+    tree: dict[str, tuple[str, str]] = {}
+    for record in _git(repo, "ls-tree", "-r", "-z", "--full-tree", commit).split("\x00"):
+        if not record:
+            continue
+        meta, _, name = record.partition("\t")
+        mode, object_type, oid = meta.split(" ")
+        if object_type == "blob" and mode in {"100644", "100755"}:
+            tree[name] = (mode, oid)
+    return tree
+
+
+def _read_blob(repo: Path, oid: str) -> bytes:
+    data: bytes = _git(repo, "cat-file", "blob", oid, binary=True)
+    algorithm = hashlib.sha1 if len(oid) == 40 else hashlib.sha256
+    if algorithm(b"blob %d\x00" % len(data) + data).hexdigest() != oid:
+        raise ContextProviderFailure("blob", "blob bytes do not hash to the object id")
+    return data
+
+
+def _line_at(blob: bytes, byte: int) -> int:
+    return 1 + blob.count(b"\n", 0, byte)
+
+
+def verify_items(packet: Mapping[str, Any], repo: Path) -> tuple[VerifiedItem, ...]:
+    """Check every item against Git objects of the pinned commit. Raises ``ContextProviderFailure`` on the first problem."""
+
+    commit = packet["project"]["commit"]
+    tree = _pinned_tree(repo, commit)
+    blobs: dict[str, bytes] = {}
+    seen_hashes: set[str] = set()
+    seen_ranges: set[tuple[str, int, int]] = set()
+    verified: list[VerifiedItem] = []
+    for position, item in enumerate(packet["items"]):
+        at = f"items[{position}]"
+        span = item["range"]
+        start, end = span["startByte"], span["endByte"]
+        range_key = (item["path"], start, end)
+        if item["chunkHash"] in seen_hashes or range_key in seen_ranges:
+            raise ContextProviderFailure("duplicate", at)
+        seen_hashes.add(item["chunkHash"])
+        seen_ranges.add(range_key)
+        if "reason" in item and item["reason"]["rank"] != position + 1:
+            raise ContextProviderFailure("rank", at)
+        entry = tree.get(item["path"])
+        if entry is None:
+            raise ContextProviderFailure("path", at)
+        if entry[1] != item["blob"]:
+            raise ContextProviderFailure("blob", f"{at}: not the blob at the pinned commit")
+        if item["blob"] not in blobs:
+            blobs[item["blob"]] = _read_blob(repo, item["blob"])
+        blob = blobs[item["blob"]]
+        if _sha256(blob) != item["fileSha256"]:
+            raise ContextProviderFailure("file_sha256", at)
+        if end <= start or end > len(blob):
+            raise ContextProviderFailure("range", f"{at}: bytes outside the blob")
+        last = _line_at(blob, end - 1)
+        # The chunker counts the empty line after a final newline, so a range ending right after one may name it.
+        last_ok = span["endLine"] == last or (blob[end - 1] == 0x0A and span["endLine"] == last + 1)
+        on_lines = (start == 0 or blob[start - 1] == 0x0A) and (end == len(blob) or blob[end - 1] == 0x0A or blob[end] == 0x0A)
+        if not on_lines or _line_at(blob, start) != span["startLine"] or not last_ok:
+            raise ContextProviderFailure("range", f"{at}: not on line boundaries or line numbers differ")
+        piece = blob[start:end]
+        trimmed = piece[:-1] if blob[end - 1] == 0x0A else piece
+        extended = blob[start : end + 1] if end < len(blob) and blob[end] == 0x0A else piece
+        if item["chunkHash"] not in {_sha256(piece), _sha256(trimmed), _sha256(extended)}:
+            raise ContextProviderFailure("chunk_hash", at)
+        try:
+            text = piece.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ContextProviderFailure("content", f"{at}: range is not valid UTF-8") from None
+        if item["tier"] == "full":
+            if "content" not in item or item["content"] != text:
+                raise ContextProviderFailure("content", at)
+        verified.append(
+            VerifiedItem(
+                path=item["path"], blob=item["blob"], file_sha256=item["fileSha256"], chunk_hash=item["chunkHash"],
+                start_byte=start, end_byte=end, start_line=span["startLine"], end_line=span["endLine"],
+                rank=position + 1, tier=item["tier"], symbol=item.get("symbol"),
+                content=text if item["tier"] == "full" else None,
+                content_sha256=_sha256(piece) if item["tier"] == "full" else None,
+            )
+        )
+    return tuple(verified)
+
+
+def check_packet_text(text: str, request: Mapping[str, Any], repo: Path) -> tuple[dict[str, Any], tuple[VerifiedItem, ...]]:
+    """The whole Python verification of a packet's raw bytes. Returns the parsed packet and its verified items."""
+
+    def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        keys = [key for key, _ in pairs]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate object key")
+        return dict(pairs)
+
+    def reject_constant(name: str) -> Any:
+        raise ValueError(f"non-JSON constant {name}")
+
+    try:
+        parsed = json.loads(text, object_pairs_hook=reject_duplicates, parse_constant=reject_constant, parse_float=lambda s: (_ for _ in ()).throw(ValueError("float")))
+    except (ValueError, RecursionError):
+        raise ContextProviderFailure("output_not_json") from None
+    packet = validate_packet_schema(parsed)
+    body = text[:-1] if text.endswith("\n") else text
+    if canonical_json(packet) != body:
+        raise ContextProviderFailure("not_canonical")
+    without_digest = {key: value for key, value in packet.items() if key != "digest"}
+    if f"sha256:{_sha256(canonical_json(without_digest).encode('utf-8'))}" != packet["digest"]:
+        raise ContextProviderFailure("digest")
+    commit = request["commit"]
+    if (
+        packet["request"] != request
+        or packet["project"]["commit"] != commit
+        or packet["index"]["commit"] != commit
+        or packet["budget"]["tokens"] != request["budget"]["tokens"]
+    ):
+        raise ContextProviderFailure("request_mismatch")
+    if packet["knowledge"]["facts"] or packet["knowledge"]["links"]:
+        raise ContextProviderFailure("knowledge_unverifiable")
+    omitted = packet["omitted"]
+    by_reason = omitted["byReason"]
+    if omitted["candidates"] != len(packet["items"]) + by_reason["budget"] + by_reason["duplicate"] + by_reason.get("evidence", 0):
+        raise ContextProviderFailure("budget", "omitted candidates do not add up")
+    if packet["budget"]["used"] > packet["budget"]["tokens"]:
+        raise ContextProviderFailure("budget", "used exceeds the token budget")
+    return packet, verify_items(packet, repo)
+
+
+# --- the provider -------------------------------------------------------------------------------------------
+
+
+@dataclass
+class ContextOSProvider:
+    """Fetches and verifies a ContextOS pack for one task. Never raises for provider-side failures."""
+
+    settings: ContextProviderSettings
+    env: Mapping[str, str] | None = None
+    last_diagnostic: dict[str, Any] = field(default_factory=dict)
+
+    def fetch(self, task: Mapping[str, Any], *, role: str = "implement") -> ProviderResult:
+        if not self.settings.enabled:  # defensive: callers build a provider only when enabled
+            return ProviderResult((), {"provider": "contextos", "status": "disabled"})
+        try:
+            request = build_request(task, self.settings, role=role)
+            text = self._run(["pack", "-"], input_text=json.dumps(request, sort_keys=True))
+            packet, items = check_packet_text(text, request, Path(str(task["repo_path"])).resolve())
+            if self.settings.cli_verify:
+                self._cli_verify(text, Path(str(task["repo_path"])).resolve())
+        except ContextProviderFailure as failure:
+            result = ProviderResult((), self._failure_diagnostic(failure))
+        else:
+            result = ProviderResult(items, self._ok_diagnostic(packet, items))
+        self.last_diagnostic = result.diagnostic
+        return result
+
+    # -- subprocess ----------------------------------------------------------------------------------------
+
+    def _run(self, args: Sequence[str], *, input_text: str | None = None) -> str:
+        command = [self.settings.binary, *args]
+        env = {**os.environ, **(self.env or {})}
+        try:
+            process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                start_new_session=True,  # so a timeout can stop ContextOS's whole process group
+            )
+        except FileNotFoundError:
+            raise ContextProviderFailure("binary_missing") from None
+        except PermissionError:
+            raise ContextProviderFailure("binary_missing", "not executable") from None
+        except OSError as error:
+            raise ContextProviderFailure("process_error", type(error).__name__) from None
+        try:
+            stdout, _stderr = process.communicate(input_text.encode("utf-8") if input_text is not None else None, timeout=self.settings.timeout_seconds)
+        except subprocess.TimeoutExpired:
+            self._kill(process)
+            raise ContextProviderFailure("timeout") from None
+        except OSError as error:
+            self._kill(process)
+            raise ContextProviderFailure("process_error", type(error).__name__) from None
+        if process.returncode != 0:
+            raise ContextProviderFailure("nonzero_exit", self._error_code(stdout))
+        if len(stdout) > MAX_OUTPUT_BYTES:
+            raise ContextProviderFailure("output_too_large")
+        try:
+            return stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ContextProviderFailure("output_not_json", "not UTF-8") from None
+
+    @staticmethod
+    def _kill(process: subprocess.Popen[bytes]) -> None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            process.kill()
+        try:
+            process.communicate(timeout=5)
+        except Exception:  # noqa: BLE001 - best effort reaping
+            pass
+
+    @staticmethod
+    def _error_code(stdout: bytes) -> str:
+        """ContextOS prints ``{"error": {"code": ...}}`` on failure; keep only a sanitised code."""
+
+        try:
+            code = json.loads(stdout.decode("utf-8"))["error"]["code"]
+        except Exception:  # noqa: BLE001
+            return ""
+        return code if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,64}", code) else ""
+
+    def _cli_verify(self, text: str, repo: Path) -> None:
+        with tempfile.TemporaryDirectory(prefix="orchid-pack-") as directory:
+            packet_file = Path(directory) / "packet.json"
+            packet_file.write_text(text, encoding="utf-8")
+            try:
+                self._run(["pack", "verify", str(packet_file), "--repo", str(repo)])
+            except ContextProviderFailure as failure:
+                raise ContextProviderFailure("cli_verify_failed", failure.code) from None
+
+    # -- diagnostics ---------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _failure_diagnostic(failure: ContextProviderFailure) -> dict[str, Any]:
+        diagnostic: dict[str, Any] = {
+            "provider": "contextos",
+            "status": "unavailable",
+            "code": failure.code,
+            "reason": REASONS.get(failure.code, "context provider failed"),
+            "context": "none: the task proceeds without ContextOS context",
+        }
+        if failure.detail:
+            diagnostic["detail"] = failure.detail
+        return diagnostic
+
+    @staticmethod
+    def _ok_diagnostic(packet: Mapping[str, Any], items: Sequence[VerifiedItem]) -> dict[str, Any]:
+        return {
+            "provider": "contextos",
+            "status": "ok",
+            "pack_digest": packet["digest"],
+            "commit": packet["project"]["commit"],
+            "contextos_version": packet["engine"]["contextos"],
+            "verified_items": len(items),
+            "reference_items": sum(1 for item in items if item.tier == "ref"),
+        }
+
+
+def provider_from_policy(policy: Any, *, env: Mapping[str, str] | None = None) -> ContextOSProvider | None:
+    """The provider for a standing policy, or None (the default) unless it opts in with ``context_provider.enabled``."""
+
+    settings = getattr(policy, "context_provider", None)
+    if settings is None or not settings.enabled:
+        return None
+    return ContextOSProvider(settings, env=env)

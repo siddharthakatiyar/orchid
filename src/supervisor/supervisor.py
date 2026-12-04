@@ -108,6 +108,7 @@ class TruthSliceSupervisor:
         configured_execution: ConfiguredExecutionService | None = None,
         offline_candidate=None,
         context_max_bytes: int = 64 * 1024,
+        context_provider=None,
         provider_timeout_seconds: float | None = None,
         crash_after_state: str | None = None,
         mirror_refresh: Callable[[], object] | None = None,
@@ -165,7 +166,9 @@ class TruthSliceSupervisor:
                 runtime_limits.context_max_bytes
                 if runtime_limits is not None
                 else context_max_bytes
-            )
+            ),
+            # Opt-in ContextOS retrieval (a ContextOSProvider, or None = exactly the pre-existing behaviour).
+            provider=context_provider,
         )
         self.implementation_plan = dict(implementation_plan or {})
         self.review_plan = dict(review_plan or {"summary": "No blocking findings.", "findings": []})
@@ -477,14 +480,19 @@ class TruthSliceSupervisor:
         )
         if revision is not None:
             extra["operator_feedback"] = wrap_operator_feedback(revision)
-        packet = self.context_builder.build(
-            task,
-            manifest_id=f"ctx-{execution_id}",
-            extra=extra,
-        )
-        context_path, context_hash = self.context_builder.write(
-            packet, self._task_artifacts(task_id) / execution_id / "context.json"
-        )
+        context_target = self._task_artifacts(task_id) / execution_id / "context.json"
+        if self.context_builder.provider is not None and context_target.exists():
+            # Recovery re-runs dispatch with the same execution id. Reuse the recorded packet rather than ask
+            # ContextOS again: a different answer would otherwise change the packet the worker already saw.
+            packet = json.loads(context_target.read_text(encoding="utf-8"))
+        else:
+            packet = self.context_builder.build(
+                task,
+                manifest_id=f"ctx-{execution_id}",
+                extra=extra,
+                role="implement",
+            )
+        context_path, context_hash = self.context_builder.write(packet, context_target)
         self.store.record_artifact(
             artifact_id=f"context-{execution_id}",
             task_id=task_id,
@@ -497,6 +505,19 @@ class TruthSliceSupervisor:
                 "context_bytes": packet["context_bytes"],
             },
         )
+        if "contextos" in packet:
+            # Explicit, durable record of what the ContextOS provider did (ok, or why it gave no context).
+            diagnostic = packet["contextos"]
+            self.store.record_artifact(
+                artifact_id=f"context-provider-{execution_id}",
+                task_id=task_id,
+                kind="context_provider",
+                stage="implementation",
+                sha256=hashlib.sha256(
+                    json.dumps(diagnostic, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).hexdigest(),
+                payload=diagnostic,
+            )
         return execution_id, context_path, packet
 
     def _execute_implementation(self, task: Mapping[str, Any]) -> str | None:

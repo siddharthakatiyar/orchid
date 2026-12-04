@@ -1,0 +1,15 @@
+{
+  "budget": {
+    "tokens": 2000
+  },
+  "commit": "dea62f593d0f04ec91ed6493852e5c247d748967",
+  "include": {
+    "content": true,
+    "facts": false,
+    "links": false
+  },
+  "project": "remote:v1:example.com/orchid/fixture",
+  "query": "how are refresh tokens rotated",
+  "role": "implement",
+  "schema": "contextos.pack.request/v1"
+}
