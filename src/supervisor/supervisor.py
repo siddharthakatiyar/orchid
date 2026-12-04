@@ -253,6 +253,9 @@ class TruthSliceSupervisor:
         self._create_or_load(task)
 
         while True:
+            # Level-triggered cancel intake: the API only records a pending cancellation; applying or refusing
+            # it (through the transition table) is the supervisor's job. Honoured even while paused.
+            self.store.reconcile_cancellations(str(task["task_id"]))
             if not self._checkpoint():
                 return self._outcome(str(task["task_id"]), reason="STOP_ALL")
             durable = self.store.get_task(str(task["task_id"]))

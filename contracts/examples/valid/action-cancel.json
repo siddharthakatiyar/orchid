@@ -1,0 +1,7 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "action_request",
+  "idempotency_key": "slack-cancel-812-1",
+  "action": "cancel",
+  "reason": "Superseded by FRIDAY-1430."
+}

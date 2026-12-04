@@ -1,0 +1,11 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "action_result",
+  "action": "cancel",
+  "task_id": "FRIDAY-1422-r1",
+  "accepted": true,
+  "status": "pending",
+  "state": "RUNNING",
+  "event_sequence": 9051,
+  "reason": "cancellation queued; the supervisor will apply or refuse it"
+}
