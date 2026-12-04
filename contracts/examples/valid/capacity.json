@@ -1,0 +1,53 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "capacity",
+  "observed_at": "2026-12-04T10:04:00Z",
+  "workers": {
+    "slots_total": 4,
+    "slots_free": 1,
+    "running": 3
+  },
+  "providers": [
+    {
+      "key": { "engine": "codex_cli", "provider": "openai", "account": "primary", "model": "gpt_5_codex" },
+      "status": "READY",
+      "last_probe_at": "2026-12-04T09:59:12Z",
+      "probe_count": 2,
+      "window_used_pct": 41
+    },
+    {
+      "key": { "engine": "claude_code", "provider": "anthropic", "account": "work", "model": "claude_sonnet_4_5" },
+      "status": "COOLDOWN",
+      "reason_code": "session_limit",
+      "retry_at": "2026-12-04T14:20:00Z",
+      "last_probe_at": "2026-12-04T09:20:00Z",
+      "probe_count": 1,
+      "window_used_pct": 100
+    },
+    {
+      "key": { "engine": "api", "provider": "deepseek", "account": "prepaid", "model": "deepseek_chat" },
+      "status": "CREDITS_EXHAUSTED",
+      "reason_code": "billing_unavailable",
+      "retry_at": "2026-12-04T10:19:00Z",
+      "credit_balance": 0
+    },
+    {
+      "key": { "engine": "api", "provider": "gemini", "account": "prepaid" },
+      "status": "AUTH_REQUIRED",
+      "reason_code": "unavailable"
+    },
+    {
+      "key": { "engine": "api", "provider": "openai", "account": "prepaid" },
+      "status": "CIRCUIT_OPEN",
+      "reason_code": "transient_failure",
+      "retry_at": "2026-12-04T10:34:00Z",
+      "probe_count": 4
+    }
+  ],
+  "budget": {
+    "window": "day",
+    "cap_usd": 25,
+    "used_usd": 6.42,
+    "resets_at": "2026-12-05T00:00:00Z"
+  }
+}

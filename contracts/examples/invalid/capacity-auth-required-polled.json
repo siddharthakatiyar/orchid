@@ -1,0 +1,14 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "capacity",
+  "observed_at": "2026-12-04T10:04:00Z",
+  "workers": { "slots_total": 4, "slots_free": 1, "running": 3 },
+  "providers": [
+    {
+      "key": { "engine": "api", "provider": "gemini", "account": "prepaid" },
+      "status": "AUTH_REQUIRED",
+      "reason_code": "unavailable",
+      "retry_at": "2026-12-04T10:34:00Z"
+    }
+  ]
+}

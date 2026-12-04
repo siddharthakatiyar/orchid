@@ -1,0 +1,52 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "task",
+  "task_id": "FRIDAY-1421-r1",
+  "project_id": "acme-api",
+  "title": "auth: rotate refresh tokens on use",
+  "correlation_id": "FRIDAY-1421",
+  "revision": 2,
+  "state": "BLOCKED",
+  "state_reason": "review requested a narrower change to the token store",
+  "attempts": {
+    "limit": 3,
+    "used": 3,
+    "items": [
+      {
+        "attempt_number": 1,
+        "status": "BLOCKED",
+        "worker_id": "worker-2",
+        "candidate_sha": "7a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+        "started_at": "2026-12-04T09:35:00Z",
+        "finished_at": "2026-12-04T10:02:44Z"
+      }
+    ]
+  },
+  "candidate": {
+    "sha": "7a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+    "branch": "task/FRIDAY-1421/a2",
+    "attempt_number": 2
+  },
+  "pull_request": {
+    "url": "https://github.com/acme/api/pull/812",
+    "number": 812,
+    "draft": true
+  },
+  "provider": {
+    "engine": "codex_cli",
+    "provider": "openai",
+    "model": "gpt_5_codex"
+  },
+  "gates": [
+    { "gate": "scope", "status": "passed" },
+    { "gate": "required_tests", "status": "passed", "report_sha256": "9f2c1b7d4e6a8c0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a4c6e8b" },
+    { "gate": "independent_review", "status": "blocked" }
+  ],
+  "cost": {
+    "usd": 1.17,
+    "input_tokens": 401000,
+    "output_tokens": 22300
+  },
+  "created_at": "2026-12-04T09:05:02Z",
+  "updated_at": "2026-12-04T10:03:01Z"
+}
