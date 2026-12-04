@@ -1,0 +1,145 @@
+# orchidctl and remote repositories
+
+`orchidctl` is the Phase 1 transport of the [Execution API v1 draft](../contracts/execution-api.v1.json):
+the same documents an HTTP server would exchange, over a local command line, so the contract is fixed before a
+network listener exists. It reads and writes Orchid's durable state through `state.StateStore`; it does not
+duplicate transition rules, and it adds no migration.
+
+Run it with `uv run --frozen orchidctl …` (console script from `[project.scripts]`) or
+`python -m orchidctl …` (with `src` importable). It runs from a checkout: the state store and the contract
+schema are read from the repository's `migrations/` and `contracts/` directories.
+
+## Durable root
+
+State and mirrors live under one private root: `--root`, else `$ORCHID_HOME`, else `~/.orchid` (home from
+the passwd database, not `$HOME`). It is created with mode `0700`; a root that is group- or world-writable
+is refused (exit 6) with the `chmod` to run.
+
+```
+~/.orchid/
+  state/orchid.db                 SQLite state (override with --db)
+  mirrors/<host>/<path>.git       bare mirrors, one per remote
+  worktrees/<host>/<path>/<task>  task worktrees cut from a mirror
+```
+
+## Commands
+
+Every command accepts `--json`, `--root` and `--db`.
+
+| Command | What it does | `--json` document |
+| --- | --- | --- |
+| `submit <file\|-\|json>` | Validate a `task_submission`, fetch the mirror, verify the base, persist a `READY` task. | `task` |
+| `status <task_id>` | Current state, attempts, gates, candidate. | `task` |
+| `events <task_id> [--since CURSOR] [--follow]` | The task's event log. | `event_page` (one per line with `--follow`) |
+| `list [--project P] [--state S]` | All tasks, oldest first. | `task_list` (extension: `tasks[]` are `task` documents) |
+| `cancel <task_id> [--reason R]` | The `cancel` action. | `action_result` |
+| `pause [--reason R]` / `resume [--reason R]` | Set Orchid's global control mode (`PAUSED` / `RUNNING`). | `control_mode` (extension) |
+| `provider-wait-tick` | Run one `PROVIDER_WAIT` reconcile pass: the existing `orchid-state provider-wait-tick` implementation. | `provider_wait_tick` (extension) |
+
+Documents carry `schema_version: "orchid.execution-api/v1"`. The `task`, `event_page` and `action_result`
+documents validate against the contract schema; `task_list`, `control_mode`, `provider_wait_tick` and `error`
+are orchidctl-local shapes the draft does not define (the contract has no list, global-control or error
+document). `capacity` is not implemented yet.
+
+Without `--json` the output is stable text for people and scripts:
+
+- `status`: `key: value` lines in a fixed order (`task`, `state`, `correlation`, `project`, `title`, `revision`,
+  `attempts`, `created`, `updated`, then optional `candidate` and `gate` lines).
+- `list`: one tab-separated row per task: `task_id`, `state`, `project`, `title`.
+- `events`: one tab-separated row per event: `sequence`, `timestamp`, `type`, summary.
+- `submit`: `submitted <task_id>` (or `already submitted <task_id>`), then the `status` text.
+- Errors go to stderr as `error: <message>`. With `--json` they go to stdout as
+  `{"kind":"error","code":…,"message":…,"details":[…],"exit_code":N}` so a caller parses one stream.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success (including a `cancel` of an already-cancelled task, and a `submit` replay). |
+| 1 | Unexpected internal error. |
+| 2 | Invalid input: usage error, document violates the schema or a server-side check, bad cursor/state/id. |
+| 3 | Task not found. |
+| 4 | Refused: the action is illegal in the current state (`accepted: false`), the idempotency key was reused with a different document, or the store rejected the change. |
+| 5 | Repository error: fetch failed, `base_ref` missing, `base_sha` missing after fetch or not reachable from `base_ref`. |
+| 6 | Durable root or state database unusable. |
+
+### submit
+
+The input is a `task_submission` JSON file, `-` for stdin, or an inline JSON object. `submit` checks, in order:
+the JSON Schema (all violations are listed in `details`), then the checks the schema cannot express (duplicate
+`test_id`, a concrete `owned_files` path matched by `prohibited_files`), then the idempotency key.
+
+- **Idempotency.** `(correlation_id, revision)` is the key. The task id is derived deterministically:
+  `<correlation_id>-r<revision>` (a correlation id with unsafe characters or over 100 characters gets a short
+  hash suffix). Resubmitting the identical document returns the existing task (exit 0); a different document
+  under the same pair is refused (exit 4). A new `revision` is a new task.
+- **Nothing is persisted on failure.** The mirror is fetched and the base verified before the task is written.
+- **Mapping.** `budget.attempts` becomes the attempt limit (`max_retries = attempts - 1`). The whole accepted
+  document is stored in the task's `contract` under `execution_api`, with `repo.url` reduced to its
+  credential-free canonical form. A project is registered per remote, with the mirror as its `repo_path`.
+- **Dispatch is separate.** `submit` leaves the task `READY`. A supervisor driver picks it up (the
+  "API writes an intake table, the supervisor reconciles" axiom). Integration into the base branch of a
+  mirror-backed project (`local_ff`) is not defined; the `pull_request` integration mode is future work.
+
+### events
+
+`events` maps Orchid's durable events onto the contract's event types. The cursor is opaque to callers (today
+the decimal sequence): pass a page's `next_cursor` as `--since` to resume. `next_cursor` is `null` only for a
+first read that found nothing.
+
+| Orchid event | Contract event |
+| --- | --- |
+| `task_created` | `accepted` (`revision`, `resolved_base_sha`) |
+| transition to `DONE` | `done` (with `integrated_sha` when recorded) |
+| transition to `BLOCKED`, `ESCALATED`, `PROVIDER_WAIT` | `blocked` (`reason`) |
+| transition to `RETRYABLE` | `failed` (`retryable: true`) |
+| any other transition or claim | `state_changed` |
+| `review_recorded` | `gate_result` (gate `review`) |
+
+Other internal events (supervisor action journal, executions) have no contract form and are skipped; sequence
+numbers therefore may have gaps. `--follow` polls every `--interval` seconds (default 1), prints new events as
+they arrive, and **exits 0 once the task is terminal (`DONE`/`CANCELLED`) and drained**, on Ctrl-C, or after
+`--idle-timeout` seconds without events. With `--json` it prints one compact `event_page` per line.
+
+### cancel, pause, resume
+
+`cancel` goes through `StateStore.transition_task`, so the transition table decides. A refused action still
+prints an `action_result` (`accepted: false`, with the reason) and exits 4. Cancel is idempotent by state: an
+already-cancelled task reports `accepted: true`. `--idempotency-key` is accepted for contract compatibility and
+has no extra effect.
+
+`pause` and `resume` are the global control mode (`PAUSED`/`RUNNING`), not per-task actions. While paused,
+`provider-wait-tick` skips (`skipped: control_mode:PAUSED`), exactly as `orchid-state provider-wait-tick` does.
+
+## Remote repositories (`repo_url`)
+
+A task may name a remote (`repo.url`, https or ssh) instead of a local path. Orchid then owns the checkout:
+
+1. **Normalise.** `https://GitHub.com/acme/api.git/`, `https://user:token@github.com/acme/api` and
+   `https://github.com/acme/api` are one repository, canonical form `https://github.com/acme/api`. ssh
+   spellings (`ssh://git@host/a/b.git`, `git@host:a/b`) normalise to `ssh://git@host/a/b`; only the ssh user
+   name is kept. Ports become part of the host key (`host-2222`). Paths with `..`, empty segments or unusual
+   characters are rejected (exit 2).
+2. **Mirror.** `~/.orchid/mirrors/<host>/<path>.git` is a bare repository, created on first use. Remote
+   branches are fetched into `refs/remotes/origin/*` and tags into `refs/tags/*`, with `--prune`, under an
+   inter-process lock. Branches Orchid creates (`agent/...`) live in the same repository and are never touched
+   by a fetch.
+3. **Fetch before use.** The mirror is fetched when the task is submitted and again immediately before the
+   implementation worktree is created (`TruthSliceSupervisor(mirror_refresh=…)`).
+4. **Verify the base.** With `base_sha`, the commit must exist in the mirror after the fetch (otherwise
+   `base_sha_missing`, exit 5) and be reachable from `base_ref` (otherwise `base_sha_not_reachable`). Without
+   it, `base_ref` is resolved to its tip when submitted (`resolved_base_sha` on the `accepted` event). A missing
+   branch is `base_ref_missing`.
+5. **Worktree.** `MirrorStore.create_task_worktree` cuts the worktree from the mirror at the verified sha under
+   `<root>/worktrees/…`, branch `agent/<domain>/<task_id>`. `WorktreeManager` accepts a bare repository and an
+   explicit `worktree_root` for this; its behaviour for a normal checkout is unchanged.
+
+**Credentials.** Orchid never stores or logs credentials in URLs. Userinfo is dropped from https URLs before
+anything is persisted, printed or written to the mirror's git config, and git's stderr is redacted in every
+message. Authenticate with a git credential helper or ssh keys; `GIT_TERMINAL_PROMPT=0` makes a missing
+credential a fast failure instead of a prompt.
+
+**Local repositories are unchanged.** `repo_path` tickets, `orchid-state` and the supervisor demo work exactly
+as before. The Execution API contract only carries `repo.url`; `file://` and absolute-path remotes are accepted
+by `MirrorStore` (this is how the tests use local bare repositories as remotes) but are not valid in a
+`task_submission`.

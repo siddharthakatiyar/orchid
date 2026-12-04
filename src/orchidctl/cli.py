@@ -1,0 +1,279 @@
+"""``orchidctl`` command line: the Execution API v1 contract over local durable state."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from git.mirror import redact
+from state import StateStoreError, ValidationError
+
+from . import service
+from .service import CliError, Context
+
+PROG = "orchidctl"
+
+
+def _common() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="machine-readable JSON on stdout")
+    common.add_argument("--root", help="durable root (default: $ORCHID_HOME or ~/.orchid)")
+    common.add_argument("--db", help="SQLite state database (default: <root>/state/orchid.db)")
+    return common
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="Orchid Execution API v1 as a CLI. Exit codes: 0 ok, 1 unexpected error, 2 invalid input, "
+        "3 not found, 4 refused/conflict, 5 repository error, 6 durable root unusable.",
+    )
+    commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+    common = _common()
+
+    submit = commands.add_parser("submit", parents=[common], help="submit a task_submission document")
+    submit.add_argument("task", help="path to a JSON file, '-' for stdin, or an inline JSON object")
+
+    status = commands.add_parser("status", parents=[common], help="show one task")
+    status.add_argument("task_id")
+
+    events = commands.add_parser("events", parents=[common], help="show a task's event log")
+    events.add_argument("task_id")
+    events.add_argument("--since", help="cursor from a previous page's next_cursor (default: from the start)")
+    events.add_argument("--follow", action="store_true", help="keep polling until the task is terminal")
+    events.add_argument("--interval", type=float, default=1.0, help="seconds between polls with --follow")
+    events.add_argument("--idle-timeout", type=float, help="with --follow, stop after this many seconds without events")
+
+    listing = commands.add_parser("list", parents=[common], help="list tasks")
+    listing.add_argument("--project")
+    listing.add_argument("--state")
+
+    cancel = commands.add_parser("cancel", parents=[common], help="cancel a task")
+    cancel.add_argument("task_id")
+    cancel.add_argument("--reason")
+    cancel.add_argument("--idempotency-key", help="accepted for contract compatibility; cancel is idempotent by state")
+
+    pause = commands.add_parser("pause", parents=[common], help="pause the supervisor (global control mode)")
+    pause.add_argument("--reason")
+    resume = commands.add_parser("resume", parents=[common], help="resume the supervisor (global control mode)")
+    resume.add_argument("--reason")
+
+    commands.add_parser("provider-wait-tick", parents=[common], help="run one PROVIDER_WAIT reconcile pass")
+    return parser
+
+
+# --- rendering ------------------------------------------------------------------------------
+
+
+def _dump(document: dict[str, Any], *, compact: bool = False) -> str:
+    if compact:
+        return json.dumps(document, sort_keys=True, separators=(",", ":"))
+    return json.dumps(document, indent=2, sort_keys=True)
+
+
+def _task_text(task: dict[str, Any]) -> str:
+    lines = [
+        f"task: {task['task_id']}",
+        f"state: {task['state']}" + (f" ({task['state_reason']})" if task.get("state_reason") else ""),
+        f"project: {task['project_id']}",
+        f"title: {task['title']}",
+        f"revision: {task['revision']}",
+        f"attempts: {task['attempts']['used']}/{task['attempts']['limit']}",
+        f"created: {task['created_at']}",
+        f"updated: {task['updated_at']}",
+    ]
+    if task.get("correlation_id"):
+        lines.insert(2, f"correlation: {task['correlation_id']}")
+    if task.get("candidate"):
+        lines.append(f"candidate: {task['candidate']['branch']} @ {task['candidate']['sha']}")
+    for gate in task.get("gates", []):
+        lines.append(f"gate: {gate['gate']} {gate['status']}")
+    return "\n".join(lines)
+
+
+def _event_line(event: dict[str, Any]) -> str:
+    payload = event["payload"]
+    if event["type"] == "state_changed":
+        summary = f"{payload['from']} -> {payload['to']}"
+    elif event["type"] == "accepted":
+        summary = f"revision {payload['revision']}"
+    elif event["type"] == "gate_result":
+        summary = f"{payload['gate']} {payload['status']}"
+    else:
+        summary = str(payload.get("reason") or payload.get("summary") or "")
+    return "\t".join([str(event["sequence"]), event["timestamp"], event["type"], summary]).rstrip("\t")
+
+
+def _out(text: str) -> None:
+    print(text, flush=True)
+
+
+# --- commands -------------------------------------------------------------------------------
+
+
+def _read_submission(argument: str) -> Any:
+    try:
+        if argument == "-":
+            text = sys.stdin.read()
+        elif argument.lstrip().startswith("{"):
+            text = argument
+        else:
+            with open(argument.removeprefix("@"), encoding="utf-8") as handle:
+                text = handle.read()
+    except OSError as error:
+        raise CliError("unreadable_input", f"cannot read {argument!r}: {error.strerror}", service.EXIT_INVALID) from None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as error:
+        raise CliError("invalid_json", f"submission is not valid JSON: {error.msg} (line {error.lineno})", service.EXIT_INVALID) from None
+
+
+def _cmd_submit(ctx: Context, args: argparse.Namespace) -> int:
+    task, created = service.submit(ctx, _read_submission(args.task))
+    if args.json:
+        _out(_dump(task))
+    else:
+        _out(("submitted " if created else "already submitted ") + task["task_id"])
+        _out(_task_text(task))
+    return service.EXIT_OK
+
+
+def _cmd_status(ctx: Context, args: argparse.Namespace) -> int:
+    task = service.task_document(ctx, args.task_id)
+    _out(_dump(task) if args.json else _task_text(task))
+    return service.EXIT_OK
+
+
+def _cmd_list(ctx: Context, args: argparse.Namespace) -> int:
+    listing = service.task_list(ctx, project=args.project, state=args.state)
+    if args.json:
+        _out(_dump(listing))
+    else:
+        for task in listing["tasks"]:
+            _out("\t".join([task["task_id"], task["state"], task["project_id"], task["title"]]))
+    return service.EXIT_OK
+
+
+def _cmd_events(ctx: Context, args: argparse.Namespace) -> int:
+    cursor = service.parse_cursor(args.since)
+    if not args.follow:
+        page = service.event_page(ctx, args.task_id, cursor)
+        if args.json:
+            _out(_dump(page))
+        else:
+            for event in page["events"]:
+                _out(_event_line(event))
+        return service.EXIT_OK
+    if args.interval <= 0:
+        raise CliError("invalid_interval", "--interval must be positive", service.EXIT_INVALID)
+    idle_since = time.monotonic()
+    try:
+        while True:
+            # Sample "terminal" before reading, so events written just before the final
+            # transition are drained rather than missed.
+            finished = service.is_terminal(ctx, args.task_id)
+            page = service.event_page(ctx, args.task_id, cursor)
+            if page["next_cursor"] is not None:
+                cursor = int(page["next_cursor"])
+            if page["events"]:
+                idle_since = time.monotonic()
+                if args.json:
+                    _out(_dump(page, compact=True))  # one event_page per line
+                else:
+                    for event in page["events"]:
+                        _out(_event_line(event))
+            elif finished:
+                return service.EXIT_OK
+            if args.idle_timeout is not None and time.monotonic() - idle_since >= args.idle_timeout:
+                return service.EXIT_OK
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        return service.EXIT_OK
+
+
+def _cmd_cancel(ctx: Context, args: argparse.Namespace) -> int:
+    result = service.cancel(ctx, args.task_id, reason=args.reason)
+    if args.json:
+        _out(_dump(result))
+    elif result["accepted"]:
+        _out(f"cancelled {result['task_id']} (state {result['state']})")
+    else:
+        _out(f"refused: {result.get('reason', 'action refused')} (state {result['state']})")
+    return service.EXIT_OK if result["accepted"] else service.EXIT_REFUSED
+
+
+def _control(mode: str) -> Callable[[Context, argparse.Namespace], int]:
+    def run(ctx: Context, args: argparse.Namespace) -> int:
+        result = service.set_control(ctx, mode, reason=args.reason)
+        _out(_dump(result) if args.json else f"control mode: {result['mode']}")
+        return service.EXIT_OK
+
+    return run
+
+
+def _cmd_tick(ctx: Context, args: argparse.Namespace) -> int:
+    result = service.provider_wait_tick(ctx)
+    if args.json:
+        _out(_dump(result))
+    elif result.get("skipped"):
+        _out(f"skipped: {result['skipped']}")
+    else:
+        _out(
+            f"probes: {len(result['probes'])} released: {len(result['released'])} "
+            f"still waiting: {len(result['still_waiting'])} recovered: {len(result['recovered'])} "
+            f"errors: {len(result['errors'])}"
+        )
+    return service.EXIT_OK
+
+
+_COMMANDS: dict[str, Callable[[Context, argparse.Namespace], int]] = {
+    "submit": _cmd_submit,
+    "status": _cmd_status,
+    "events": _cmd_events,
+    "list": _cmd_list,
+    "cancel": _cmd_cancel,
+    "pause": _control("PAUSED"),
+    "resume": _control("RUNNING"),
+    "provider-wait-tick": _cmd_tick,
+}
+
+
+def _report(error: CliError, as_json: bool) -> None:
+    message = redact(str(error))
+    if as_json:
+        _out(_dump({"schema_version": service.schema.SCHEMA_VERSION, "kind": "error", "code": error.code,
+                    "message": message, "details": [redact(item) for item in error.details],
+                    "exit_code": error.exit_code}))
+    else:
+        print(f"error: {message}", file=sys.stderr)
+        for item in error.details:
+            print(f"  {redact(item)}", file=sys.stderr)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        ctx = service.open_context(args.root, args.db)
+        return _COMMANDS[args.command](ctx, args)
+    except CliError as error:
+        _report(error, args.json)
+        return error.exit_code
+    except ValidationError as error:
+        _report(CliError("invalid_argument", str(error), service.EXIT_INVALID), args.json)
+        return service.EXIT_INVALID
+    except StateStoreError as error:
+        _report(CliError("state_error", str(error), service.EXIT_REFUSED), args.json)
+        return service.EXIT_REFUSED
+    except BrokenPipeError:  # e.g. `orchidctl events --follow | head`
+        return service.EXIT_OK
+    except Exception as error:  # noqa: BLE001 - last-resort: stable code, no traceback, no secrets
+        _report(CliError("internal_error", f"{type(error).__name__}: {error}", service.EXIT_ERROR), args.json)
+        return service.EXIT_ERROR
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

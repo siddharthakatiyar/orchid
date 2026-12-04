@@ -18,6 +18,7 @@ self-contained with explicit cross-references to siblings.
 | [`repository-layout.md`](repository-layout.md) | 1146 | Control-plane tree, product-repo relationship, `var/` runtime layout, naming conventions, git model (worktrees, branches, hooks, history policy), policy/config files, database files/migrations, artifact/log layout, `.gitignore`/`.gitattributes`. |
 | [`implementation-plan.md`](implementation-plan.md) | 864 | Milestones M0–M9 with exit criteria, sequencing strategy, dependency graph, first 28 build tasks, risk register, success metrics, kill criteria, autonomy ramp schedule. |
 | [`PROVIDER_AVAILABILITY.md`](PROVIDER_AVAILABILITY.md) | 82 | Implemented provider availability tracker, limit-signal parsing and the `PROVIDER_WAIT` reconciler with its polling policy. A status report, not a design document. |
+| [`ORCHIDCTL.md`](ORCHIDCTL.md) | 145 | The `orchidctl` CLI (Execution API v1 over the state store), its exit codes, and `repo_url` bare-mirror support. A status report. |
 
 ## Key concepts
 

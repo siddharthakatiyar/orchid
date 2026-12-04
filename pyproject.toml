@@ -11,11 +11,27 @@ dependencies = ["ruamel.yaml==0.19.1"]
 [project.urls]
 Repository = "https://github.com/siddharthakatiyar/orchid"
 
+[project.scripts]
+orchidctl = "orchidctl.cli:main"
+
 [dependency-groups]
-dev = ["pytest"]
+dev = ["pytest", "jsonschema"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# Orchid's modules are top-level packages under src/. It is installed editable from a checkout
+# (`uv sync`), because the state store and contract schema are read from the repository's
+# migrations/ and contracts/ directories.
+[tool.hatch.build.targets.wheel]
+packages = [
+    "src/config", "src/contracts", "src/execution", "src/git", "src/host",
+    "src/orchidctl", "src/providers", "src/state", "src/supervisor", "src/tmux",
+]
 
 [tool.uv]
-package = false
+package = true
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]

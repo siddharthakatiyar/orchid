@@ -113,10 +113,9 @@ python -m pip install -r requirements.txt
 PYTHONPATH=src python -m supervisor.demo
 ```
 
-`uv` works as well. This checkout is metadata only (`package = false` in
-`pyproject.toml`); it is not installed as an importable distribution. Imports
-use `PYTHONPATH=src` (`supervisor`, `state`, `config`, `providers`, and the
-other top-level packages under `src/`).
+`uv` works as well. `uv sync` installs this checkout editable (it provides the
+`orchidctl` command and puts the top-level packages under `src/` on the import path),
+so `PYTHONPATH=src` is only needed for the plain-`python` route above.
 
 ```sh
 uv sync --group dev --frozen
@@ -133,6 +132,25 @@ fixture on disk.
 The process prints one JSON object and exits 0 when `outcome.state` is `DONE`.
 Any other terminal state exits 1. The demo needs no network, no API key, and no
 Bubblewrap. It does need `ruamel.yaml` and `git`.
+
+## orchidctl quick start
+
+`orchidctl` is the [Execution API v1 contract](contracts/execution-api.v1.json) as a CLI. State and
+repository mirrors live under one private durable root (`$ORCHID_HOME`, default `~/.orchid`).
+
+```sh
+uv sync --frozen --group dev
+uv run --frozen orchidctl submit task.json          # a task_submission document; repo.url may be https or ssh
+uv run --frozen orchidctl list --json
+uv run --frozen orchidctl status FRIDAY-1421-r1
+uv run --frozen orchidctl events FRIDAY-1421-r1 --follow
+uv run --frozen orchidctl cancel FRIDAY-1421-r1 --reason "superseded"
+uv run --frozen python -m orchidctl pause           # same CLI as a module
+```
+
+Every command takes `--json`; exit codes are documented. Orchid keeps a bare mirror per remote
+(`~/.orchid/mirrors/<host>/<path>.git`), fetches it before accepting and dispatching a task and
+verifies `base_sha`. See [`docs/ORCHIDCTL.md`](docs/ORCHIDCTL.md).
 
 ## Tests
 
@@ -165,9 +183,10 @@ python -m compileall -q src tools
 | `src/providers/` | Mock providers, Codex CLI adapter, OpenCode review adapter |
 | `src/execution/` | Candidate layout, contained checks, managed processes |
 | `src/state/` | SQLite state store |
+| `src/orchidctl/` | `orchidctl` CLI (Execution API v1 over the state store) |
 | `src/host/` | Host capability detection (`python -m host qualify`) and sandbox refusal |
 | `src/config/` | YAML loader and resolved configuration |
-| `src/git/`, `src/tmux/`, `src/contracts/` | Worktrees, session helpers, frozen task shapes |
+| `src/git/`, `src/tmux/`, `src/contracts/` | Worktrees and bare mirrors, session helpers, frozen task shapes |
 | `config/` | Control-plane YAML and profiles |
 | `migrations/` | Forward SQL migrations |
 | `tests/` | Pytest suite |

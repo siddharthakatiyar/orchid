@@ -15,6 +15,20 @@ code.
 
 ### Added
 
+- `orchidctl`: the Execution API v1 contract as a CLI (`submit`, `status`, `events [--follow] [--since]`,
+  `list`, `cancel`, `pause`/`resume`, `provider-wait-tick`), installed as a console script and runnable
+  as `python -m orchidctl`. Every command takes `--json`, emits documents that validate against
+  `contracts/execution-api.v1.json`, and uses documented exit codes (`docs/ORCHIDCTL.md`). It reuses
+  `StateStore` and the existing `provider-wait-tick` implementation; no migration.
+- `repo_url` support: Orchid keeps a managed bare mirror per remote under its durable root
+  (`~/.orchid/mirrors/<host>/<path>.git`), fetches it before a task is accepted and before dispatch,
+  verifies `base_sha` (present after fetch, reachable from `base_ref`) and cuts the task worktree from the
+  mirror. URLs are normalised and credentials are stripped and never logged. Local `repo_path` tasks are
+  unchanged. `WorktreeManager` accepts a bare repository and an explicit `worktree_root`;
+  `TruthSliceSupervisor` takes an optional `mirror_refresh` callback.
+- Packaging: `pyproject.toml` now builds with hatchling (`package = true`) so `uv sync` installs the
+  checkout editable and provides the `orchidctl` entry point. `jsonschema` joins the dev group for
+  contract tests; there is no new runtime dependency.
 - Live provider availability and `PROVIDER_WAIT` reconciliation. A per-provider,
   per-account tracker (migration `0003`), limit-signal parsing into `retry_at`, and
   a reconciler that resumes parked tasks after the reset with no human action, never probes

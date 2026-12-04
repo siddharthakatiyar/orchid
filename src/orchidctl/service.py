@@ -1,0 +1,468 @@
+"""Execution API v1 operations over Orchid's existing state store.
+
+Every function returns plain JSON documents shaped like ``contracts/execution-api.v1.json``
+(``task``, ``event_page``, ``action_result``) so the CLI is a thin renderer. All durable state
+goes through ``state.StateStore``; nothing here duplicates its transition rules.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import os
+import pwd
+import re
+import sqlite3
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from git.mirror import (
+    BaseRefMissingError,
+    BaseShaMissingError,
+    BaseShaNotReachableError,
+    InvalidRepoUrlError,
+    MirrorError,
+    MirrorFetchError,
+    MirrorStore,
+    normalize_repo_url,
+)
+from state import InvalidTransitionError, NotFoundError, StateStore, StateStoreError, TaskState
+from state.models import TERMINAL_STATES
+
+from . import schema
+
+# Documented exit codes (see docs/ORCHIDCTL.md).
+EXIT_OK = 0
+EXIT_ERROR = 1  # unexpected failure
+EXIT_INVALID = 2  # usage error, invalid document or invalid argument
+EXIT_NOT_FOUND = 3
+EXIT_REFUSED = 4  # action refused by the transition table, or idempotency conflict
+EXIT_REPOSITORY = 5  # mirror fetch failed, base_ref/base_sha missing
+EXIT_ROOT = 6  # durable root unusable
+
+ROOT_ENV = "ORCHID_HOME"
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_GIT_OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+_GLOB_CHARS = set("*?[")
+_ACTOR_MAP = {"supervisor": "supervisor", "worker": "worker", "operator": "operator", "orchidctl": "operator"}
+
+
+class CliError(Exception):
+    """An error with a stable machine code and exit code."""
+
+    def __init__(self, code: str, message: str, exit_code: int, details: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.exit_code = exit_code
+        self.details = details or []
+
+
+def default_root() -> Path:
+    """``$ORCHID_HOME`` or ``<passwd home>/.orchid`` (not ``$HOME``, which sandboxes rewrite)."""
+
+    configured = os.environ.get(ROOT_ENV)
+    return Path(configured) if configured else Path(pwd.getpwuid(os.getuid()).pw_dir) / ".orchid"
+
+
+@dataclass
+class Context:
+    root: Path
+    store: StateStore
+    mirrors: MirrorStore
+
+
+def open_context(root: str | Path | None = None, db: str | Path | None = None) -> Context:
+    """Open (creating, mode 0700) the durable root and its state database."""
+
+    path = Path(root) if root is not None else default_root()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        mode = path.stat().st_mode & 0o777
+    except OSError as error:
+        raise CliError("root_unusable", f"cannot use durable root {path}: {error.strerror}", EXIT_ROOT) from None
+    if mode & 0o022:
+        raise CliError(
+            "root_unsafe",
+            f"durable root {path} is group- or world-writable (mode {mode:04o}); run: chmod 700 {path}",
+            EXIT_ROOT,
+        )
+    database = Path(db) if db is not None else path / "state" / "orchid.db"
+    try:
+        store = StateStore(database)
+    except (OSError, sqlite3.Error, StateStoreError) as error:
+        raise CliError("state_unusable", f"cannot open state database {database}: {error}", EXIT_ROOT) from None
+    return Context(root=path, store=store, mirrors=MirrorStore(path))
+
+
+# --- submit ---------------------------------------------------------------------------------
+
+
+def derive_task_id(correlation_id: str, revision: int) -> str:
+    """Deterministic task id for the idempotency key ``(correlation_id, revision)``."""
+
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", correlation_id).strip("-._")
+    if slug != correlation_id or not slug or len(slug) > 100 or ".." in slug:
+        digest = hashlib.sha256(correlation_id.encode()).hexdigest()[:8]
+        slug = f"{(slug[:80].strip('-._') or 'task')}-{digest}".replace("..", ".")
+    return f"{slug}-r{revision}"
+
+
+def _canonical_submission(document: Mapping[str, Any]) -> dict[str, Any]:
+    """The document as stored: repo.url reduced to its credential-free canonical form."""
+
+    stored = {key: value for key, value in document.items()}
+    repo = dict(stored["repo"])
+    repo["url"] = normalize_repo_url(repo["url"]).canonical
+    stored["repo"] = repo
+    return stored
+
+
+def _semantic_errors(document: Mapping[str, Any]) -> list[str]:
+    """Server-side checks the JSON Schema cannot express (contracts/README.md)."""
+
+    errors: list[str] = []
+    task = document.get("task", {})
+    test_ids = [item.get("test_id") for item in task.get("required_tests", [])]
+    for test_id in sorted({value for value in test_ids if test_ids.count(value) > 1}):
+        errors.append(f"$.task.required_tests: duplicate test_id {test_id!r}")
+    prohibited = task.get("prohibited_files", [])
+    for owned in task.get("owned_files", []):
+        if not _GLOB_CHARS & set(owned) and any(fnmatch.fnmatchcase(owned, pattern) for pattern in prohibited):
+            errors.append(f"$.task.owned_files: {owned!r} is matched by a prohibited_files pattern")
+    return errors
+
+
+def _project_id(slug: str) -> str:
+    if len(slug) <= 100:
+        return slug
+    return f"{slug[:80]}-{hashlib.sha256(slug.encode()).hexdigest()[:12]}"
+
+
+def _title(objective: str) -> str:
+    first = next((line.strip() for line in objective.splitlines() if line.strip()), "task")
+    return first[:500]
+
+
+def _commit_evidence(base_sha: str) -> list[dict[str, Any]]:
+    return [{"kind": "commit", "id": "base_sha", "sha256": None, "git_sha": base_sha, "path": None}]
+
+
+def submit(ctx: Context, document: Any) -> tuple[dict[str, Any], bool]:
+    """Accept a ``task_submission``. Returns ``(task document, created)``.
+
+    The mirror is fetched and ``base_ref``/``base_sha`` verified *before* anything is persisted,
+    so a failed submit leaves no task behind. A replay of the same ``(correlation_id, revision)``
+    with an identical document returns the existing task; a different document is refused.
+    """
+
+    errors = schema.validate(document, "task_submission") if isinstance(document, dict) else ["$: must be an object"]
+    if not errors:
+        errors = _semantic_errors(document)
+    if errors:
+        raise CliError("invalid_submission", "submission does not satisfy execution-api.v1", EXIT_INVALID, errors)
+    try:
+        stored = _canonical_submission(document)
+        normalized = normalize_repo_url(document["repo"]["url"])
+    except InvalidRepoUrlError as error:
+        raise CliError("invalid_repo_url", str(error), EXIT_INVALID) from None
+
+    task_id = derive_task_id(document["correlation_id"], document["revision"])
+    existing = _find_task(ctx, task_id)
+    if existing is not None:
+        return _replay(ctx, existing, stored), False
+
+    repo = stored["repo"]
+    try:
+        base = ctx.mirrors.prepare_base(repo["url"], repo["base_ref"], repo.get("base_sha"))
+    except BaseRefMissingError as error:
+        raise CliError("base_ref_missing", str(error), EXIT_REPOSITORY) from None
+    except BaseShaMissingError as error:
+        raise CliError("base_sha_missing", str(error), EXIT_REPOSITORY) from None
+    except BaseShaNotReachableError as error:
+        raise CliError("base_sha_not_reachable", str(error), EXIT_REPOSITORY) from None
+    except MirrorFetchError as error:
+        raise CliError("fetch_failed", str(error), EXIT_REPOSITORY) from None
+    except MirrorError as error:
+        raise CliError("mirror_failed", str(error), EXIT_REPOSITORY) from None
+
+    project_id = _project_id(normalized.slug)
+    try:
+        ctx.store.get_project(project_id)
+    except NotFoundError:
+        try:
+            ctx.store.create_project(
+                project_id,
+                str(base.mirror_path),
+                repo.get("default_branch") or repo["base_ref"],
+                metadata={"repo_url": base.repo_url, "mirror": True},
+            )
+        except sqlite3.IntegrityError:  # another submit registered the project first
+            pass
+    try:
+        ctx.store.create_task(
+            task_id,
+            project_id,
+            _title(document["task"]["objective"]),
+            base.base_sha,
+            contract={"execution_api": stored},
+            max_retries=document["budget"]["attempts"] - 1,
+            actor="orchidctl",
+        )
+        created = True
+    except sqlite3.IntegrityError:  # lost a race with an identical concurrent submit
+        created = False
+    task = ctx.store.get_task(task_id)
+    if created or task["state"] == TaskState.DRAFT.value:
+        _make_ready(ctx, task)
+    return task_document(ctx, task_id), created
+
+
+def _replay(ctx: Context, existing: dict[str, Any], stored: Mapping[str, Any]) -> dict[str, Any]:
+    previous = existing["contract"].get("execution_api")
+    if previous != dict(stored):
+        raise CliError(
+            "idempotency_conflict",
+            f"task {existing['id']} already exists for this correlation_id and revision with a different document; "
+            "bump `revision` to submit a changed contract",
+            EXIT_REFUSED,
+        )
+    if existing["state"] == TaskState.DRAFT.value:
+        _make_ready(ctx, existing)
+    return task_document(ctx, existing["id"])
+
+
+def _make_ready(ctx: Context, task: Mapping[str, Any]) -> None:
+    ctx.store.transition_task(
+        task["id"], TaskState.READY, evidence=_commit_evidence(task["base_sha"]), actor="orchidctl"
+    )
+
+
+def _find_task(ctx: Context, task_id: str) -> dict[str, Any] | None:
+    try:
+        return ctx.store.get_task(task_id)
+    except NotFoundError:
+        return None
+
+
+# --- task documents -------------------------------------------------------------------------
+
+_TEST_STATUS = {"succeeded": "passed", "failed": "failed", "timed_out": "failed", "start_failed": "failed", "cancelled": "blocked"}
+_REVIEW_STATUS = {"APPROVED": "passed", "CHANGES_REQUESTED": "failed", "REJECTED": "failed", "BLOCKED": "blocked"}
+
+
+def _require_task(ctx: Context, task_id: str) -> dict[str, Any]:
+    if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
+        raise CliError("invalid_task_id", f"invalid task id {task_id!r}", EXIT_INVALID)
+    task = _find_task(ctx, task_id)
+    if task is None:
+        raise CliError("not_found", f"task {task_id} not found", EXIT_NOT_FOUND)
+    return task
+
+
+def task_document(ctx: Context, task_id: str) -> dict[str, Any]:
+    """The ``task`` document (GET /v1/tasks/{id})."""
+
+    task = _require_task(ctx, task_id)
+    submission = task["contract"].get("execution_api", {})
+    attempts = [
+        {
+            "attempt_number": item["attempt_number"],
+            "status": item["status"],
+            "worker_id": item["worker_id"],
+            "candidate_sha": None,
+            "started_at": item["started_at"],
+            "finished_at": item["finished_at"],
+        }
+        for item in task["attempts"]
+    ]
+    document: dict[str, Any] = {
+        "schema_version": schema.SCHEMA_VERSION,
+        "kind": "task",
+        "task_id": task["id"],
+        "project_id": task["project_id"],
+        "title": task["title"],
+        "revision": submission.get("revision", 1),
+        "state": task["state"],
+        "state_reason": task["state_reason"],
+        "attempts": {"limit": task["max_retries"] + 1, "used": len(attempts), "items": attempts},
+        "candidate": _candidate(ctx, task_id, attempts),
+        "created_at": task["created_at"],
+        "updated_at": task["updated_at"],
+    }
+    if "correlation_id" in submission:
+        document["correlation_id"] = submission["correlation_id"]
+    gates = _gates(ctx, task_id)
+    if gates:
+        document["gates"] = gates
+    return document
+
+
+def _candidate(ctx: Context, task_id: str, attempts: list[dict[str, Any]]) -> dict[str, Any] | None:
+    worktrees = [w for w in ctx.store.list_worktrees(task_id) if w["role"] in {"implement", "revise"}]
+    shas = [
+        e["output_sha"]
+        for e in ctx.store.list_executions(task_id)
+        if e["role"] in {"implement", "revise"} and e["output_sha"] and _GIT_OID_RE.fullmatch(e["output_sha"])
+    ]
+    if not worktrees or not shas:
+        return None
+    candidate = {"sha": shas[-1], "branch": worktrees[-1]["branch"]}
+    if attempts:
+        candidate["attempt_number"] = attempts[-1]["attempt_number"]
+    return candidate
+
+
+def _gates(ctx: Context, task_id: str) -> list[dict[str, Any]]:
+    gates = [
+        {"gate": f"test:{r['test_id']}", "status": _TEST_STATUS.get(r["status"], "failed")}
+        for r in ctx.store.list_test_results(task_id)
+    ]
+    reviews = ctx.store.list_reviews(task_id)
+    if reviews:
+        gates.append({"gate": "review", "status": _REVIEW_STATUS.get(reviews[-1]["verdict"], "blocked")})
+    return gates
+
+
+def task_list(ctx: Context, *, project: str | None = None, state: str | None = None) -> dict[str, Any]:
+    """``{"kind": "task_list", "tasks": [<task document>...]}`` (an orchidctl extension)."""
+
+    if state is not None:
+        state = state.upper()
+        if state not in {member.value for member in TaskState}:
+            raise CliError("invalid_state", f"unknown state {state!r}", EXIT_INVALID)
+    tasks = ctx.store.list_tasks(project_id=project, state=state)
+    return {"schema_version": schema.SCHEMA_VERSION, "kind": "task_list", "tasks": [task_document(ctx, t["id"]) for t in tasks]}
+
+
+# --- events ---------------------------------------------------------------------------------
+
+
+def parse_cursor(value: str | None) -> int:
+    if value is None or value == "":
+        return 0
+    if not value.isdigit():
+        raise CliError("invalid_cursor", f"invalid cursor {value!r}: expected the next_cursor of a previous page", EXIT_INVALID)
+    return int(value)
+
+
+def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> dict[str, Any] | None:
+    kind = event["event_type"]
+    details = event.get("details") or {}
+    reason = details.get("reason")
+    if kind == "task_created":
+        base = next((e.get("git_sha") for e in event["evidence"] if e.get("git_sha")), None)
+        payload: dict[str, Any] = {"revision": revision}
+        if base:
+            payload["resolved_base_sha"] = base
+        contract_type = "accepted"
+    elif kind in {"task_transitioned", "task_claimed"} and event["from_state"] and event["to_state"]:
+        target = event["to_state"]
+        if target == "DONE":
+            contract_type, payload = "done", {"summary": reason or "task completed"}
+            integration = ctx.store.get_integration_result(event["task_id"])
+            if integration and integration.get("integrated_sha") and _GIT_OID_RE.fullmatch(integration["integrated_sha"]):
+                payload["integrated_sha"] = integration["integrated_sha"]
+        elif target in {"BLOCKED", "ESCALATED", "PROVIDER_WAIT"}:
+            contract_type, payload = "blocked", {"reason": reason or target.lower()}
+        elif target == "RETRYABLE":
+            contract_type, payload = "failed", {"reason": reason or "attempt failed", "retryable": True}
+        else:
+            contract_type = "state_changed"
+            payload = {"from": event["from_state"], "to": target, "reason": reason}
+    elif kind == "review_recorded":
+        contract_type = "gate_result"
+        payload = {"gate": "review", "status": _REVIEW_STATUS.get(details.get("verdict", ""), "blocked")}
+    else:
+        return None
+    return {
+        "sequence": event["sequence"],
+        "id": event["id"],
+        "type": contract_type,
+        "task_id": event["task_id"],
+        "timestamp": event["created_at"],
+        "actor": _ACTOR_MAP.get(event["actor"], "system"),
+        "payload": payload,
+    }
+
+
+def event_page(ctx: Context, task_id: str, since: int = 0) -> dict[str, Any]:
+    """The ``event_page`` document (GET /v1/events?since=<cursor>), filtered to one task."""
+
+    task = _require_task(ctx, task_id)
+    revision = task["contract"].get("execution_api", {}).get("revision", 1)
+    events = []
+    last = since
+    for raw in ctx.store.list_events(task_id=task_id):
+        if raw["sequence"] <= since:
+            continue
+        last = raw["sequence"]  # advance past events with no contract form too
+        converted = _contract_event(ctx, raw, revision)
+        if converted is not None:
+            events.append(converted)
+    cursor = str(last) if events or since else None
+    return {"schema_version": schema.SCHEMA_VERSION, "kind": "event_page", "next_cursor": cursor, "events": events}
+
+
+def is_terminal(ctx: Context, task_id: str) -> bool:
+    return TaskState(_require_task(ctx, task_id)["state"]) in TERMINAL_STATES
+
+
+# --- actions --------------------------------------------------------------------------------
+
+
+def _latest_sequence(ctx: Context, task_id: str) -> int:
+    events = ctx.store.list_events(task_id=task_id)
+    return events[-1]["sequence"] if events else 1
+
+
+def cancel(ctx: Context, task_id: str, *, reason: str | None = None) -> dict[str, Any]:
+    """The ``cancel`` action. Cancelling an already-cancelled task is an accepted no-op."""
+
+    task = _require_task(ctx, task_id)
+    if reason is not None and not reason.strip():
+        raise CliError("invalid_reason", "reason must be non-empty when provided", EXIT_INVALID)
+    if task["state"] == TaskState.CANCELLED.value:
+        return _action_result("cancel", task, True, "already cancelled", _latest_sequence(ctx, task_id))
+    try:
+        updated = ctx.store.transition_task(
+            task_id, TaskState.CANCELLED, evidence=_commit_evidence(task["base_sha"]), actor="operator", reason=reason
+        )
+    except InvalidTransitionError as error:
+        return _action_result("cancel", task, False, str(error), _latest_sequence(ctx, task_id))
+    return _action_result("cancel", updated, True, reason, _latest_sequence(ctx, task_id))
+
+
+def _action_result(action: str, task: Mapping[str, Any], accepted: bool, reason: str | None, sequence: int) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "schema_version": schema.SCHEMA_VERSION,
+        "kind": "action_result",
+        "action": action,
+        "task_id": task["id"],
+        "accepted": accepted,
+        "state": task["state"],
+        "event_sequence": sequence,
+    }
+    if reason:
+        result["reason"] = reason[:2000]
+    return result
+
+
+def set_control(ctx: Context, mode: str, *, reason: str | None = None) -> dict[str, Any]:
+    """``pause``/``resume``: Orchid's global control mode (an orchidctl extension document)."""
+
+    if reason is not None and not reason.strip():
+        raise CliError("invalid_reason", "reason must be non-empty when provided", EXIT_INVALID)
+    control = ctx.store.set_control_mode(mode, reason=reason, actor="operator")
+    return {"schema_version": schema.SCHEMA_VERSION, "kind": "control_mode", **control}
+
+
+def provider_wait_tick(ctx: Context) -> dict[str, Any]:
+    """Delegate to the existing ``orchid-state provider-wait-tick`` implementation."""
+
+    from state.cli import _provider_wait_tick
+
+    return {"schema_version": schema.SCHEMA_VERSION, "kind": "provider_wait_tick", **_provider_wait_tick(ctx.store, None)}

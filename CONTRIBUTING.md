@@ -24,9 +24,10 @@ python -m pip install pytest
 uv sync --group dev
 ```
 
-The project metadata marks this checkout as a non-package (`package = false`).
-Run code from the repository with `PYTHONPATH=src`. Do not add a build backend
-that installs `src` under a different import layout.
+`uv sync` installs this checkout editable (hatchling, `package = true`) so the
+`orchidctl` console script exists; the top-level packages under `src/` keep their
+import names. `PYTHONPATH=src` still works without installing. Do not change the
+build configuration so that `src` is installed under a different import layout.
 
 ## Tests
 
