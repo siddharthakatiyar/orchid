@@ -2,7 +2,10 @@
 
 An optional engine that runs an Orchid worker as a thread in a [T3 Code](https://github.com/pingdotgg/t3code) server,
 behind the same provider gateway the native Codex adapter uses. The native Codex adapter stays. Pinned T3 version:
-**0.1.13** (tag `v0.1.13`, commit `bc0f04da94f6`, orchestration protocol 2).
+**0.1.13** (tag `v0.1.13`, commit `bc0f04da94f6`, orchestration protocol 2). **Verified live on 2026-12-04:** the wire layer
+was corrected to the shapes recorded from a live 0.1.13 server (`tests/fixtures/t3/protocol-0.1.13.json`) and a tiny task
+went to `DONE` through the supervisor path with approvals judged by the standing policy. Not verified live: a real `usage_limit`,
+Linux headless and the wrapper launch (see the checklist at the end).
 
 What stays in Orchid: the task contract, routing, the availability tracker, reviewer independence, the deterministic
 gates on the resulting worktree (scope, required tests, independent review, rebased retest), integration and audit.
@@ -52,28 +55,36 @@ Code: `src/providers/t3_adapter.py` (engine), `t3_client.py` (WebSocket client),
 ## Scoped session (required)
 
 Never give Orchid the owner's T3 session. The owner issues a dedicated credential with `t3 auth pairing create` (pairing
-link) or `t3 auth session issue`, limited to the `orchestration:operate` scope plus the read scopes the thread and config
-calls need. Check the exact scope names with `t3 auth session issue --help` on 0.1.13. Revoke it from T3 when you stop
+link) or `t3 auth session issue`, limited to `--scope orchestration:operate --scope orchestration:read`, which was enough for `server.getConfig`, launch, subscribe,
+dispatch, approvals and interrupt (verified). Check the scope names with `t3 auth session issue --help`. Revoke it from T3 when you stop
 using the engine. A leaked scoped token can launch threads and answer approvals; a leaked owner session can do everything
 the owner can.
 
 ## What one attempt does
 
 1. `server.getConfig`: refuse (`MISCONFIGURED`, `t3_auto_routing_enabled`) if `loadBalancingEnabled`,
-   `snoozeLimitedThreads` or `autoResumeLimitedThreads` is on anywhere in the visible config. If the config cannot be
+   `snoozeLimitedThreads` or `autoResumeLimitedThreads` is on anywhere in the visible config. **Live:** `settings` shows
+   `snoozeLimitedThreads` and `autoResumeLimitedThreads` (and `serverVersion` under `environment`), so those two are guarded; but
+   `loadBalancingEnabled` is a *client* setting and is absent from the server config, so the guard cannot see it and the owner
+   must keep it off. If the config cannot be
    read the attempt is refused unless `require_server_config = false`. A reported `serverVersion` other than the pin is
    refused (`t3_version_not_pinned`).
 2. `orchestration.launchThread` with an explicit `instanceId` and model, `runtimeMode: "approval-required"`,
-   `workspaceStrategy: existing_worktree` on the attempt worktree, the attempt id (`execution_id`) as `commandId`, and
-   `reuseExistingThread`. No environment selection is ever sent, so the thread is never launched with the Auto
+   `workspaceStrategy: existing_worktree` on the attempt worktree and the attempt id (`execution_id`) as `commandId`: launching again
+   with the same `commandId` returns the same thread (`resumed: true`), so no `reuseExistingThread` is sent (at 0.1.13 that flag
+   means "reuse the thread named by `threadId`" and fails without one). No environment selection is ever sent, so the thread is never launched with the Auto
    environment. The returned `thread.runtimeMode` must be `approval-required` and the instance must match, or the attempt
    is aborted before any prompt is sent (`t3_runtime_mode_mismatch`, `t3_instance_mismatch`).
-3. `message.dispatch` (`start_immediately`) with the prompt and `outputSchema` = Orchid's `worker_output/v1` schema. At 0.1.13
+3. `message.dispatch` (`start_immediately`, `createdBy: "user"`, `creationSource: "mcp"`, both required) with the prompt and `outputSchema` = Orchid's `worker_output/v1` schema. At 0.1.13
    `launchThread`'s `initialMessage` has no `outputSchema`, so the engine launches empty and dispatches the message.
 4. `orchestration.subscribeThread` with `afterSequence` from the persisted cursor (`<state_dir>/<execution_id>.json`),
    written after each processed event. A restart resumes from the cursor, does not relaunch (same `commandId`), does not
    re-send the prompt, and keeps per-turn usage.
-5. Each pending runtime request goes through the project's standing policy (`policy.gate.authorize`, never a per-call grant):
+5. Each pending runtime request (`runtime-request.updated`, `status: pending`; it carries only its `kind`) goes through the project's standing policy (`policy.gate.authorize`, never a per-call grant):
+   - What the request asks about is on turn items, not on the request: `command_execution.input` / `file_change.fileName` of the
+     tool item with the request's `nativeRequestRef.nativeId` (just before the request) or the `approval_request` item's `prompt`
+     (just after, so the engine waits up to 3 s for it). The response `commandId` is a digest of the request id (ids are ~300
+     characters with `%` and `:`).
    - `command`: accepted only if the plain argv is covered by `allowed_commands` / `test_commands`; shell syntax
      (`; & | \` $ < >` or newlines) never matches.
    - `file-read` / `file-change`: accepted only for a known path inside the worktree, outside `.git`/`.orchid` and the
@@ -83,7 +94,8 @@ the owner can.
      command text.
 6. The terminal run's `output.value` is validated with `validate_worker_output` and written to the request's output path for
    the gateway. A missing or invalid report is `INVALID_OUTPUT`.
-7. `providerFailure.class == "usage_limit"` becomes a `LimitSignal` (`usage_window`, `retry_at = resetAt` when it is in the
+7. A failure is an `error` turn item with `failure {class, message, code, retryable, resetAt?}` (a run has no failure field at
+   0.1.13); `failure.class == "usage_limit"` becomes a `LimitSignal` (`usage_window`, `retry_at = resetAt` when it is in the
    future and within 14 days), is recorded in the tracker under **`t3/<instance>/<model>`**, and the attempt returns
    `RATE_LIMITED`, which parks the task in `PROVIDER_WAIT` through the existing supervisor path.
 8. Per-turn token usage (preferring `turnTokenUsage`) is summed into `ProviderUsage` (`input_tokens` includes cached input,
@@ -122,30 +134,36 @@ handshake headers) is routed to a logger that emits nothing.
 record the messages from the new version against a throwaway project, replace the fixture, change the pin and this page,
 run the suite, then run the live checklist.
 
-## Live-verification checklist (not done yet)
+## Live-verification checklist
 
-The engine was built and tested against a fake T3 server written from the public 0.1.13 source. Nothing has run against a
-real T3 server. Before relying on it, with a scoped session, a throwaway project and a throwaway worktree:
+Done on 2026-12-04 against the owner's T3 Code 0.1.13 with a scoped session, a scratch project and a scratch worktree, on `claudeAgent`
+(`claude-haiku-5-5`). The recorded, redacted frames are `tests/fixtures/t3/protocol-0.1.13.json`.
 
-- [ ] Auth: the WebSocket upgrade accepts `Authorization: Bearer <scoped token>`. The server code also knows a short-lived
-      `wsTicket` query parameter issued over HTTP; if the bearer header is refused, exchange the token for a ticket first.
-- [ ] Framing: the Effect RPC JSON envelope (`Request` / `Chunk` / `Exit` / `Ack` / `Ping`) matches `t3_client.py`, and the
-      recorded fixture is replaced with real captured frames.
-- [ ] `launchThread` accepts the payload as built (`modelSelection` options shape, `interactionMode: "default"`, omitted
-      `initialMessage`), returns `thread.runtimeMode == "approval-required"`, and honours `reuseExistingThread` with the same
-      `commandId`.
-- [ ] `message.dispatch` with `outputSchema` and `start_immediately` starts a run and produces `run.output-submitted`; the
-      schema dialect T3 accepts.
-- [ ] Approvals: a tool use in `approval-required` mode produces a `runtime-request.updated` with `status: pending`; which
-      fields carry the command and path for `command`, `file-change` and `file-read` (the engine looks for `command`,
-      `path`, `filePath`, `paths`, also under `input` / `detail` and on the request's node, and declines when it finds
-      none); `runtime-request.respond` with `accept` and with `decline` + `feedback` takes effect.
-- [ ] Events: `subscribeThread` with `afterSequence` replays missed events after a restart (kill Orchid mid-run).
-- [ ] A deliberately exhausted instance yields `providerFailure.class == "usage_limit"` with `resetAt`, and the location
-      of `providerFailure` (run vs attempt) matches what `read_provider_failure` finds.
-- [ ] `server.getConfig` exposes the three auto-routing/resume settings (they may be client-side only, in which case the
-      guard is blind and the owner must keep them off) and a version field, if any; the scoped session may read it.
-- [ ] `turnTokenUsage` / `tokenUsage` arrive on `provider-turn.updated` with cache fields.
-- [ ] The scoped session cannot do more than `orchestration:operate` plus reads.
-- [ ] Reboot and T3 restart behaviour with a task in `PROVIDER_WAIT`.
-- [ ] Linux headless (`t3 serve` / systemd user service) and the wrapper launch (`binaryPath`) for per-attempt isolation.
+- [x] Auth: the WebSocket upgrade accepts `Authorization: Bearer <scoped token>`; no `wsTicket` is needed. The upgrade also needs
+      `?orchestrationProtocol=2`.
+- [x] Framing: Effect RPC JSON (`Request` / `Chunk` / `Exit` / `Ack`; `Interrupt` ends a stream) matches `t3_client.py`; the
+      server also sends `Pong` frames. A failed call is `Failure` with a list of `Fail{error}` / `Die{defect}`. Real fixture recorded.
+- [x] `launchThread` accepts the payload and returns `thread.runtimeMode == "approval-required"` although the server default is
+      `full-access`. **Fixed:** `reuseExistingThread` without `threadId` fails; the same `commandId` is idempotent (`resumed: true`).
+- [x] `message.dispatch` with `outputSchema` and `start_immediately` starts a run and produces `run.output-submitted` (then
+      `run.updated` with `output`). **Fixed:** `createdBy` and `creationSource` are required.
+- [x] Approvals: `runtime-request.updated` with `status: pending`; accept and decline (+ feedback) take effect (the file was created /
+      not created). **Fixed:** the command and path are on turn items (see step 5 above), not on the request. `ls` raised no request.
+- [x] Events: `subscribeThread` with `afterSequence` replays that thread's later events; a cursor beyond the head returns a snapshot.
+      Restart-in-the-middle is covered by the fake-server tests; the live replay was checked by reconnecting with an older cursor.
+- [ ] A deliberately exhausted instance yields `usage_limit` with `resetAt`: **not verified** (no account was exhausted). The reader now
+      follows the schema (`error` turn item, `failure`), not the guessed `providerFailure` on a run.
+- [x] `server.getConfig` exposes `snoozeLimitedThreads` and `autoResumeLimitedThreads` and `environment.serverVersion`, but **not**
+      `loadBalancingEnabled` (client-side). On the owner's machine the first two are on, so the engine correctly refuses
+      (`t3_auto_routing_enabled`); the live end-to-end run bypassed the guard in its harness only, no setting was changed.
+- [x] `turnTokenUsage` / `tokenUsage` arrive on `provider-turn.updated` with cache fields (`cachedInputTokens` is part of
+      `inputTokens`; `cacheCreationTokens` separate).
+- [x] The scoped session (`orchestration:read` + `orchestration:operate`) was enough for everything the engine does; no extra scope
+      was needed. `server.getUsageSummary` and `server.getProviderRuntimeModeLimits` pass the scope check too (payload needed).
+- [ ] Reboot and T3 restart behaviour with a task in `PROVIDER_WAIT`: not tested.
+- [ ] Linux headless (`t3 serve` / systemd user service) and the wrapper launch (`binaryPath`): not tested (macOS only).
+
+End to end (supervisor path, demo ticket `Punctuate greeting`, real `claudeAgent` worker, mock reviewer): `DONE` in ~17 s; the
+worker's file edits and the test run were accepted by the standing policy, a `cd && git ...` commit was declined as
+`command_unreadable`, and the next prompt wording (plain argv, `--trailer`, no `cd`, no attribution trailers) made the worker comply.
+T3 writes its own checkpoint commits under `refs/t3/orchestration-v2/checkpoints/` into the repository.

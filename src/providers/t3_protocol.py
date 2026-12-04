@@ -126,7 +126,9 @@ def launch_payload(
         selection["options"] = option_list
     return {
         "commandId": safe_id(command_id, label="commandId"),
-        "reuseExistingThread": True,
+        # No `reuseExistingThread`: at 0.1.13 it means "reuse the thread named by `threadId`" and fails without one
+        # ("Reusing an existing thread requires a thread id"). Launching again with the same `commandId` is already
+        # idempotent: it returns the same thread with `resumed: true`.
         "projectId": project_id,
         "title": title,
         "modelSelection": selection,
@@ -151,6 +153,9 @@ def message_dispatch_payload(
         "threadId": thread_id,
         "messageId": safe_id(message_id, label="messageId"),
         "text": text,
+        # Required by the 0.1.13 command schema (the server answers `Missing key createdBy` without them).
+        "createdBy": "user",
+        "creationSource": "mcp",
         "attachments": [],
         "outputSchema": dict(output_schema),
         "dispatchMode": {"type": "start_immediately"},
@@ -363,9 +368,27 @@ class ProviderFailure:
 
 
 def read_provider_failure(value: Any) -> ProviderFailure | None:
-    """The typed ``providerFailure`` of a run (or attempt), without its free-text message."""
+    """The typed failure of a run, without its free-text message.
 
-    failure = find_key(value, "providerFailure")
+    Recorded at 0.1.13: a run and its attempts carry no failure field. A provider failure is an
+    ``error`` turn item, ``{"type": "error", "failure": {class, message, code, retryable, resetAt?}}``
+    (``OrchestrationV2ProviderFailure``). ``providerFailure`` is also accepted for older/newer shapes.
+    ``value`` may be one item, or a list or mapping of items.
+    """
+
+    failure: Any = None
+    if isinstance(value, Mapping) and value.get("type") == "error" and isinstance(value.get("failure"), Mapping):
+        failure = value["failure"]
+    elif isinstance(value, Mapping) and isinstance(value.get("failure"), Mapping) and "class" in value["failure"]:
+        failure = value["failure"]
+    else:
+        failure = find_key(value, "providerFailure")
+        if not isinstance(failure, Mapping):
+            for child in (value.values() if isinstance(value, Mapping) else value if isinstance(value, list) else ()):
+                found = read_provider_failure(child) if isinstance(child, (Mapping, list)) else None
+                if found is not None:
+                    return found
+            return None
     if not isinstance(failure, Mapping):
         return None
     failure_class = failure.get("class")
@@ -386,6 +409,9 @@ class ThreadView:
     nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
     turns: dict[str, TurnUsage] = field(default_factory=dict)
     attempts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Turn items by id. The command or path an approval asks about is NOT on the runtime request: it is
+    # the ``prompt`` of the ``approval_request`` item with the same ``requestId`` (recorded, 0.1.13).
+    items: dict[str, dict[str, Any]] = field(default_factory=dict)
     runtime_mode: str | None = None
     instance_id: str | None = None
 
@@ -401,6 +427,44 @@ class ThreadView:
                     store[item["id"]] = dict(item)
         for item in _items(projection.get("providerTurns")):
             self._turn(item)
+        for key in ("turnItems", "visibleTurnItems"):
+            for item in _items(projection.get(key)):
+                self._item(item)
+
+    def _item(self, item: Any) -> None:
+        if isinstance(item, Mapping) and isinstance(item.get("id"), str):
+            self.items[item["id"]] = dict(item)
+
+    def approval_prompt(self, request_id: str, request: Mapping[str, Any] | None = None) -> tuple[str, str] | None:
+        """``(requestKind, text)`` for a request: the command, or the file path.
+
+        Recorded at 0.1.13: the runtime request carries only its ``kind`` and ``nativeRequestRef.nativeId``. The text is on
+        turn items: the tool item (``command_execution.input``, ``file_change.fileName``) with the same native id, which
+        arrives *before* the request, and the ``approval_request`` item (``prompt``) with the same ``requestId``, which
+        arrives one event *after* it. The tool item is preferred (it has the absolute file path).
+        """
+
+        native = None
+        if isinstance(request, Mapping) and isinstance(request.get("nativeRequestRef"), Mapping):
+            native = request["nativeRequestRef"].get("nativeId")
+        if isinstance(native, str):
+            for item in self.items.values():
+                ref = item.get("nativeItemRef")
+                if not isinstance(ref, Mapping) or ref.get("nativeId") != native:
+                    continue
+                if item.get("type") == "command_execution" and isinstance(item.get("input"), str) and item["input"]:
+                    return "command", item["input"]
+                if item.get("type") == "file_change" and isinstance(item.get("fileName"), str) and item["fileName"]:
+                    return "file-change", item["fileName"]
+        for item in self.items.values():
+            if item.get("type") == "approval_request" and item.get("requestId") == request_id:
+                prompt = item.get("prompt")
+                if isinstance(prompt, str) and prompt:
+                    return str(item.get("requestKind") or ""), prompt
+        return None
+
+    def failures(self) -> list[Mapping[str, Any]]:
+        return [item for item in self.items.values() if item.get("type") == "error"]
 
     def _turn(self, item: Any) -> None:
         if isinstance(item, Mapping):
@@ -427,6 +491,8 @@ class ThreadView:
             self.requests[payload["id"]] = dict(payload)
         elif kind == "node.updated" and isinstance(payload.get("id"), str):
             self.nodes[payload["id"]] = dict(payload)
+        elif kind == "turn-item.updated":
+            self._item(payload)
         elif kind == "provider-turn.updated":
             self._turn(payload)
         elif kind == "thread.runtime-mode-updated":

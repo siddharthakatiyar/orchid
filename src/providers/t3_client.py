@@ -20,9 +20,11 @@ from .t3_protocol import ack_frame, interrupt_frame, pong_frame, request_frame, 
 class T3Error(Exception):
     """A T3 call failed. ``code`` is a short stable identifier safe to persist; ``str()`` is too."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, detail: str | None = None) -> None:
         super().__init__(code)
         self.code = code
+        # Only server-side error *tags* (e.g. ``OrchestrationV2ThreadLaunchError``), never messages or payloads.
+        self.detail = detail
 
 
 class Secret:
@@ -128,7 +130,7 @@ class T3Client:
             if isinstance(exit_value, Mapping) and exit_value.get("_tag") == "Success":
                 queue.put_nowait(("exit", exit_value.get("value")))
             else:
-                queue.put_nowait(("failure", None))
+                queue.put_nowait(("failure", _failure_tags(exit_value)))
         elif tag in ("Defect", "ClientProtocolError"):
             queue.put_nowait(("failure", None))
 
@@ -153,7 +155,7 @@ class T3Client:
             self._queues.pop(request_id, None)
         if kind == "exit":
             return value
-        raise T3Error("t3_connection_closed" if kind == "closed" else "t3_call_failed")
+        raise T3Error("t3_connection_closed" if kind == "closed" else "t3_call_failed", value if kind == "failure" else None)
 
     async def stream(self, tag: str, payload: Mapping[str, Any], *, poll: float = 0.2) -> AsyncIterator[Any]:
         """Yield stream values; yield ``None`` every ``poll`` seconds of silence so the caller can
@@ -179,6 +181,28 @@ class T3Client:
                 await self._send(interrupt_frame(request_id))
             except Exception:
                 pass
+
+
+def _failure_tags(exit_value: Any) -> str | None:
+    """The ``_tag`` names inside a failed Exit (``Fail``/``Die`` and the typed error), as a short safe string."""
+
+    tags: list[str] = []
+
+    def walk(value: Any, depth: int) -> None:
+        if depth < 0:
+            return
+        if isinstance(value, Mapping):
+            tag = value.get("_tag")
+            if isinstance(tag, str) and tag.replace("_", "").isalnum() and len(tag) <= 80:
+                tags.append(tag)
+            for key in ("cause", "error"):
+                walk(value.get(key), depth - 1)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child, depth - 1)
+
+    walk(exit_value, 4)
+    return ">".join(dict.fromkeys(tags)) or None
 
 
 def _connect_code(error: Exception) -> str:
