@@ -322,11 +322,8 @@ def test_cancel_action_and_its_refusal(api, env) -> None:
 
 
 @pytest.mark.parametrize("extra", [
-    {"action": "revise", "feedback": "tighten the tests"},
     {"action": "approve", "gate": "merge", "decision": "approve"},
     {"action": "continue_review"},
-    {"action": "pause"},
-    {"action": "resume"},
     {"action": "retry"},
 ])
 def test_actions_the_engine_cannot_do_are_501_not_implemented(api, env, extra) -> None:
@@ -336,6 +333,30 @@ def test_actions_the_engine_cannot_do_are_501_not_implemented(api, env, extra) -
     assert status == 501 and error["code"] == "not_implemented" and extra["action"] in error["message"]
     assert_valid(error, "error")
     assert env.store.get_task(TASK)["state"] == "READY"  # nothing changed
+
+
+def test_revise_pause_resume_over_http(api, env) -> None:
+    api.post("/v1/tasks", _submission(env))
+    base = {"schema_version": "orchid.execution-api/v1", "kind": "action_request"}
+    status, paused = api.post(f"/v1/tasks/{TASK}/actions", {**base, "idempotency_key": "p", "action": "pause", "reason": "hold"})
+    assert status == 200 and paused["accepted"] is True and paused["state"] == "READY"
+    assert_valid(paused, "action_result")
+    assert env.store.is_task_paused(TASK)
+    status, resumed = api.post(f"/v1/tasks/{TASK}/actions", {**base, "idempotency_key": "r", "action": "resume"})
+    assert status == 200 and resumed["accepted"] is True and not env.store.is_task_paused(TASK)
+    # revise on a READY task: refused with 409 and an action_result that names the allowed states
+    revise = {**base, "idempotency_key": "v", "action": "revise", "feedback": "tighten the tests"}
+    status, refused = api.post(f"/v1/tasks/{TASK}/actions", revise)
+    assert status == 409 and refused["accepted"] is False and "READY" in refused["reason"] and "DONE" in refused["reason"]
+    assert_valid(refused, "action_result")
+    env.sql("UPDATE tasks SET state = 'DONE' WHERE id = ?", TASK)
+    status, queued = api.post(f"/v1/tasks/{TASK}/actions", revise)
+    assert status == 200 and queued["accepted"] is True and queued["state"] == "DONE"
+    assert api.post(f"/v1/tasks/{TASK}/actions", revise) == (200, queued)  # a replay returns the stored result
+    status, conflict = api.post(f"/v1/tasks/{TASK}/actions", {**revise, "feedback": "other"})
+    assert status == 409 and conflict["code"] == "idempotency_conflict"
+    assert_valid(conflict, "error")
+    assert env.store.get_task(TASK)["state"] == "DONE"  # intake only; no supervisor ran
 
 
 @pytest.mark.parametrize("request_body", [

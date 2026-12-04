@@ -562,7 +562,7 @@
         "kind": { "const": "action_request" },
         "idempotency_key": {
           "$ref": "#/$defs/opaque_id",
-          "description": "Deduplicates a retried action. Two POSTs with the same key apply the action once."
+          "description": "Deduplicates a retried action. Two POSTs with the same key and the same body apply the action once and return the same result; the same key with a different body is `409 idempotency_conflict`. Applies to `revise`, `pause` and `resume` (a ledger); `cancel` is idempotent by state."
         },
         "action": {
           "type": "string",
@@ -590,7 +590,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 20000,
-          "description": "Revision instructions. Required for `revise`."
+          "description": "Revision instructions. Required for `revise`. Untrusted text: Orchid passes it to the worker as data inside a framed context field and never as instructions, and never copies it into events."
         },
         "reason": { "type": "string", "minLength": 1, "maxLength": 2000 }
       },
@@ -653,7 +653,7 @@
         "task_id": { "$ref": "#/$defs/task_id" },
         "accepted": {
           "type": "boolean",
-          "description": "False when the action was queued but refused by the transition table. A refused action is still reported, with the reason."
+          "description": "False when the action was refused: by the transition table, or because the task is in a state the action does not apply to (for `revise`: not DONE, BLOCKED or ESCALATED, or a revision is already pending). A refused action is still reported, with the reason, and changes nothing. True for `revise` means the request was queued as intake: `state` is still the pre-revision state and the supervisor starts the new attempt."
         },
         "state": {
           "$ref": "#/$defs/task_state",

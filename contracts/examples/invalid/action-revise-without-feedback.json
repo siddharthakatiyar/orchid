@@ -1,0 +1,6 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "action_request",
+  "idempotency_key": "slack-revise-812-2",
+  "action": "revise"
+}

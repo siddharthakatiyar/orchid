@@ -1,0 +1,7 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "action_request",
+  "idempotency_key": "slack-pause-812-2",
+  "action": "pause",
+  "feedback": "pause takes no feedback"
+}

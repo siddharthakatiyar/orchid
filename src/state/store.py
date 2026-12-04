@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -36,6 +37,10 @@ class DependencyBlockedError(StateStoreError):
 
 class ClaimUnavailableError(StateStoreError):
     """Raised when another worker or the global cap owns the available work."""
+
+
+class IdempotencyConflictError(StateStoreError):
+    """Raised when an action idempotency key is reused with a different request."""
 
 
 class RetryExhaustedError(StateStoreError):
@@ -322,6 +327,8 @@ class StateStore:
             task = self._task_row(conn, task_id)
             if self._continuations(conn, task_id):
                 raise ClaimUnavailableError("review-only continuation forbids implementation claims")
+            if conn.execute("SELECT 1 FROM task_holds WHERE task_id = ?", (task_id,)).fetchone():
+                raise ClaimUnavailableError(f"task {task_id} is paused")
             if task["state"] != TaskState.READY.value:
                 raise ClaimUnavailableError(
                     f"task {task_id} is {task['state']}, not {TaskState.READY.value}"
@@ -1662,6 +1669,192 @@ class StateStore:
             )
 
         self._write(operation)
+
+    # --- revise intake, per-task hold and the action ledger (migration 0005) -----------------------
+
+    REVISABLE_STATES = frozenset({TaskState.DONE, TaskState.BLOCKED, TaskState.ESCALATED})
+
+    @staticmethod
+    def _ledger_replay(
+        conn: sqlite3.Connection, task_id: str, key: str, request_sha256: str
+    ) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT * FROM api_action_ledger WHERE task_id = ? AND idempotency_key = ?", (task_id, key)
+        ).fetchone()
+        if row is None:
+            return None
+        if row["request_sha256"] != request_sha256:
+            raise IdempotencyConflictError(
+                f"idempotency key {key!r} was already used for a different request on task {task_id}"
+            )
+        return _json_from_db(row["result_json"])
+
+    @staticmethod
+    def _ledger_put(
+        conn: sqlite3.Connection, task_id: str, key: str, action: str, request_sha256: str, result: Mapping[str, Any]
+    ) -> None:
+        conn.execute(
+            "INSERT INTO api_action_ledger(task_id, idempotency_key, action, request_sha256, result_json, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (task_id, key, action, request_sha256, _json(result), _utc_now()),
+        )
+
+    @staticmethod
+    def _last_sequence(conn: sqlite3.Connection, task_id: str) -> int:
+        return conn.execute("SELECT MAX(sequence) AS s FROM events WHERE task_id = ?", (task_id,)).fetchone()["s"] or 1
+
+    def request_revision(
+        self, task_id: str, *, idempotency_key: str, request_sha256: str, feedback: str, actor: str = "operator"
+    ) -> dict[str, Any]:
+        """Write revise intake. Never changes the task state; the supervisor reconciles it.
+
+        Returns ``{accepted, state, reason, event_sequence, replayed}``. Refusals (state, pending revision)
+        are reported with ``accepted: False`` and are not recorded in the ledger, so a retry after the
+        task reaches a revisable state works under the same key.
+        """
+
+        self._require_non_empty("idempotency_key", idempotency_key)
+        self._require_non_empty("feedback", feedback)
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            task = self._task_row(conn, task_id)
+            replay = self._ledger_replay(conn, task_id, idempotency_key, request_sha256)
+            if replay is not None:
+                return {**replay, "replayed": True}
+            state = self._parse_state(task["state"])
+
+            def refused(reason: str) -> dict[str, Any]:
+                return {"accepted": False, "state": state.value, "reason": reason,
+                        "event_sequence": self._last_sequence(conn, task_id), "replayed": False}
+
+            if state not in self.REVISABLE_STATES:
+                allowed = ", ".join(sorted(s.value for s in self.REVISABLE_STATES))
+                return refused(f"cannot revise a task in state {state.value}; revise needs one of: {allowed}")
+            if conn.execute(
+                "SELECT 1 FROM task_revisions WHERE task_id = ? AND status = 'pending'", (task_id,)
+            ).fetchone():
+                return refused("a revision is already pending for this task")
+            digest = hashlib.sha256(feedback.encode("utf-8")).hexdigest()
+            now = _utc_now()
+            cursor = conn.execute(
+                "INSERT INTO task_revisions(task_id, idempotency_key, feedback, feedback_sha256, requested_from_state,"
+                " requested_by, requested_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (task_id, idempotency_key, feedback, digest, state.value, actor, now),
+            )
+            self._append_event(
+                conn, task_id=task_id, event_type="revision_requested", from_state=state, to_state=state,
+                actor=actor, evidence=self._task_evidence(task),
+                details={"revision_id": cursor.lastrowid, "feedback_sha256": digest, "feedback_bytes": len(feedback.encode("utf-8"))},
+            )
+            result = {"accepted": True, "state": state.value,
+                      "reason": "revision queued; the supervisor will start a new attempt",
+                      "event_sequence": self._last_sequence(conn, task_id)}
+            self._ledger_put(conn, task_id, idempotency_key, "revise", request_sha256, result)
+            return {**result, "replayed": False}
+
+        return self._write(operation)
+
+    def begin_revision(self, task_id: str, *, actor: str = "supervisor") -> dict[str, Any] | None:
+        """Reconcile the oldest pending revision into READY, atomically.
+
+        Returns the revision (with ``attempt_number``, the attempt that will carry its feedback) or ``None``
+        when there is nothing to do: no pending revision, the task is paused, or its state is not revisable.
+        DONE/BLOCKED/ESCALATED -> READY is an edge only this method may take. The retry budget restarts.
+        """
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            task = self._task_row(conn, task_id)
+            row = conn.execute(
+                "SELECT * FROM task_revisions WHERE task_id = ? AND status = 'pending' ORDER BY id LIMIT 1", (task_id,)
+            ).fetchone()
+            if row is None or conn.execute("SELECT 1 FROM task_holds WHERE task_id = ?", (task_id,)).fetchone():
+                return None
+            source = self._parse_state(task["state"])
+            if source not in self.REVISABLE_STATES or self._continuations(conn, task_id):
+                return None
+            self._assert_dependencies_satisfied(conn, task_id)
+            now = _utc_now()
+            attempt = conn.execute(
+                "SELECT COALESCE(MAX(attempt_number), 0) + 1 AS n FROM task_attempts WHERE task_id = ?", (task_id,)
+            ).fetchone()["n"]
+            conn.execute(
+                "UPDATE tasks SET state = 'READY', state_reason = NULL, retry_count = 0, claimed_by = NULL,"
+                " claimed_at = NULL, updated_at = ?, version = version + 1 WHERE id = ?",
+                (now, task_id),
+            )
+            conn.execute(
+                "UPDATE task_revisions SET status = 'applied', applied_at = ?, attempt_number = ? WHERE id = ?",
+                (now, attempt, row["id"]),
+            )
+            self._append_event(
+                conn, task_id=task_id, event_type="task_transitioned", from_state=source, to_state=TaskState.READY,
+                actor=actor, evidence=self._task_evidence(task),
+                details={"reason": "revision", "revision_id": row["id"], "attempt_number": attempt,
+                         "retry_count": 0, "feedback_sha256": row["feedback_sha256"]},
+            )
+            return {**dict(row), "status": "applied", "attempt_number": attempt}
+
+        return self._write(operation)
+
+    def list_revisions(self, task_id: str) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            self._task_row(conn, task_id)
+            return [dict(r) for r in conn.execute("SELECT * FROM task_revisions WHERE task_id = ? ORDER BY id", (task_id,))]
+        finally:
+            conn.close()
+
+    def set_task_hold(
+        self, task_id: str, *, hold: bool, idempotency_key: str, request_sha256: str,
+        reason: str | None = None, actor: str = "operator",
+    ) -> dict[str, Any]:
+        """Per-task pause (``hold=True``) or resume. Idempotent by key and by state."""
+
+        self._require_non_empty("idempotency_key", idempotency_key)
+        action = "pause" if hold else "resume"
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            task = self._task_row(conn, task_id)
+            replay = self._ledger_replay(conn, task_id, idempotency_key, request_sha256)
+            if replay is not None:
+                return {**replay, "replayed": True}
+            state = self._parse_state(task["state"])
+            held = conn.execute("SELECT 1 FROM task_holds WHERE task_id = ?", (task_id,)).fetchone() is not None
+            if hold and state is TaskState.CANCELLED:
+                return {"accepted": False, "state": state.value, "replayed": False,
+                        "reason": "cannot pause a CANCELLED task",
+                        "event_sequence": self._last_sequence(conn, task_id)}
+            if held == hold:
+                result = {"accepted": True, "state": state.value, "reason": f"already {'paused' if hold else 'not paused'}",
+                          "event_sequence": self._last_sequence(conn, task_id)}
+            else:
+                if hold:
+                    conn.execute("INSERT INTO task_holds(task_id, reason, actor, created_at) VALUES (?, ?, ?, ?)",
+                                 (task_id, reason, actor, _utc_now()))
+                else:
+                    conn.execute("DELETE FROM task_holds WHERE task_id = ?", (task_id,))
+                self._append_event(
+                    conn, task_id=task_id, event_type="task_paused" if hold else "task_resumed",
+                    from_state=state, to_state=state, actor=actor, evidence=self._task_evidence(task),
+                    details={"reason": reason},
+                )
+                result = {"accepted": True, "state": state.value, "reason": reason,
+                          "event_sequence": self._last_sequence(conn, task_id)}
+            self._ledger_put(conn, task_id, idempotency_key, action, request_sha256, result)
+            return {**result, "replayed": False}
+
+        return self._write(operation)
+
+    def get_task_hold(self, task_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM task_holds WHERE task_id = ?", (task_id,)).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def is_task_paused(self, task_id: str) -> bool:
+        return self.get_task_hold(task_id) is not None
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(

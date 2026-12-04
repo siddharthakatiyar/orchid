@@ -15,13 +15,23 @@ code.
 
 ### Added
 
+- `revise` and per-task `pause`/`resume` in the Execution API and `orchidctl` (`orchidctl revise`, `orchidctl pause|resume
+  --task`), no longer `501`. `revise {feedback}` is accepted for `DONE`, `BLOCKED` and `ESCALATED` tasks (any other state is
+  refused with the allowed states), writes a `task_revisions` intake row and never changes the state itself; the
+  supervisor reconciles it into `READY` plus a new `revise` attempt that runs every gate again, with the feedback in the
+  worker context as framed untrusted data (`operator_feedback`) and only its digest in events. Pause is a per-task hold
+  (`task_holds`): no claim and no new stage for the task, an in-flight attempt finishes its stage and the supervisor stops at
+  the boundary. New migration `0005` adds `task_revisions`, `task_holds` and the `api_action_ledger` that makes `revise`,
+  `pause` and `resume` idempotent per action id (same key and body replays the stored result; a different body is `409
+  idempotency_conflict`). The `MARK_DONE` decision key now includes the attempt number for attempts after the first.
+  Contract descriptions and examples updated. Deferred: a real `REVISING` state and revising from the previous candidate.
 - Execution API v1 over HTTP (`docs/EXECUTION_API.md`): `orchidctl serve` serves `POST /v1/tasks`,
   `GET /v1/tasks/{id}`, `POST /v1/tasks/{id}/actions`, `GET /v1/events?since=<cursor>` and `GET /v1/capacity` on a
   loopback address only, with a bearer token (token file mode `0600` or `$ORCHID_API_TOKEN`, constant-time compare,
   non-loopback binds and `Host` headers refused). It is a thin layer over the service functions `orchidctl` uses: submit
   writes a `READY` task into intake (idempotent on `correlation_id` + `revision`) and the supervisor reconciles;
-  `cancel` goes through the transition table; `revise`, `approve`, `continue_review`, per-task `pause`/`resume` and
-  `retry` answer `501 not_implemented`. The contract (`contracts/execution-api.v1.json`) is now `v1`: it gains an
+  `cancel` goes through the transition table; `approve`, `continue_review` and `retry` answer `501 not_implemented`
+  (`revise` and per-task `pause`/`resume` were added afterwards, see above). The contract (`contracts/execution-api.v1.json`) is now `v1`: it gains an
   `error` document, and `orchidctl capacity` prints the `capacity` document. Contract tests check every document the
   CLI and the server emit against the schema and against each other. Standard library only, no new dependency.
 - `t3_thread_v1` engine (`docs/T3_ENGINE.md`): runs an attempt as a thread on a T3 Code server over its WebSocket

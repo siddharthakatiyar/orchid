@@ -36,7 +36,7 @@ from host.root import (
     load_host_root_setting,
     resolve_root,
 )
-from state import InvalidTransitionError, NotFoundError, StateStore, StateStoreError, TaskState
+from state import IdempotencyConflictError, InvalidTransitionError, NotFoundError, StateStore, StateStoreError, TaskState
 from state.models import TERMINAL_STATES
 
 from . import schema
@@ -460,6 +460,11 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
         else:
             contract_type = "state_changed"
             payload = {"from": event["from_state"], "to": target, "reason": reason}
+    elif kind in {"revision_requested", "task_paused", "task_resumed"} and event["to_state"]:
+        contract_type = "state_changed"
+        label = {"revision_requested": "revision requested", "task_paused": "task paused", "task_resumed": "task resumed"}[kind]
+        payload = {"from": event["to_state"], "to": event["to_state"],
+                   "reason": f"{label}: {reason}" if reason else label}
     elif kind == "review_recorded":
         contract_type = "gate_result"
         payload = {"gate": "review", "status": _REVIEW_STATUS.get(details.get("verdict", ""), "blocked")}
@@ -563,6 +568,63 @@ def cancel(ctx: Context, task_id: str, *, reason: str | None = None) -> dict[str
     return _action_result("cancel", updated, True, reason, _latest_sequence(ctx, task_id))
 
 
+def _digest(action: str, **fields: Any) -> str:
+    import json
+
+    return hashlib.sha256(json.dumps({"action": action, **fields}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _new_key() -> str:
+    import uuid
+
+    return f"cli-{uuid.uuid4().hex}"
+
+
+def _from_ledger(ctx: Context, action: str, task_id: str, outcome: Mapping[str, Any]) -> dict[str, Any]:
+    task = _require_task(ctx, task_id)
+    return _action_result(action, task, outcome["accepted"], outcome.get("reason"), outcome["event_sequence"])
+
+
+def revise(ctx: Context, task_id: str, *, feedback: str, idempotency_key: str | None = None) -> dict[str, Any]:
+    """The ``revise`` action: write revise intake. The supervisor turns it into a new attempt.
+
+    Accepted for DONE, BLOCKED and ESCALATED tasks; any other state is refused (``accepted: false``) with the
+    allowed states in ``reason``. The task state does not change here. ``feedback`` is untrusted text.
+    """
+
+    _require_task(ctx, task_id)
+    if not isinstance(feedback, str) or not feedback.strip():
+        raise CliError("invalid_feedback", "feedback must be non-empty", EXIT_INVALID)
+    if len(feedback) > 20000:
+        raise CliError("invalid_feedback", "feedback is limited to 20000 characters", EXIT_INVALID)
+    key = idempotency_key or _new_key()
+    try:
+        outcome = ctx.store.request_revision(
+            task_id, idempotency_key=key, request_sha256=_digest("revise", feedback=feedback), feedback=feedback
+        )
+    except IdempotencyConflictError as error:
+        raise CliError("idempotency_conflict", str(error), EXIT_REFUSED) from None
+    return _from_ledger(ctx, "revise", task_id, outcome)
+
+
+def hold(ctx: Context, task_id: str, *, paused: bool, reason: str | None = None,
+         idempotency_key: str | None = None) -> dict[str, Any]:
+    """The per-task ``pause`` / ``resume`` actions (intake only; see docs/EXECUTION_API.md)."""
+
+    _require_task(ctx, task_id)
+    if reason is not None and not reason.strip():
+        raise CliError("invalid_reason", "reason must be non-empty when provided", EXIT_INVALID)
+    action = "pause" if paused else "resume"
+    try:
+        outcome = ctx.store.set_task_hold(
+            task_id, hold=paused, idempotency_key=idempotency_key or _new_key(),
+            request_sha256=_digest(action, reason=reason), reason=reason,
+        )
+    except IdempotencyConflictError as error:
+        raise CliError("idempotency_conflict", str(error), EXIT_REFUSED) from None
+    return _from_ledger(ctx, action, task_id, outcome)
+
+
 def _action_result(action: str, task: Mapping[str, Any], accepted: bool, reason: str | None, sequence: int) -> dict[str, Any]:
     result: dict[str, Any] = {
         "schema_version": schema.SCHEMA_VERSION,
@@ -580,9 +642,6 @@ def _action_result(action: str, task: Mapping[str, Any], accepted: bool, reason:
 
 EXIT_NOT_IMPLEMENTED = EXIT_ERROR  # HTTP 501; the CLI never dispatches these actions
 NOT_IMPLEMENTED_ACTIONS = {
-    "pause": "per-task pause is not implemented; `orchidctl pause` sets Orchid's global control mode",
-    "resume": "per-task resume is not implemented; `orchidctl resume` sets Orchid's global control mode",
-    "revise": "the REVISING state and revise loop are not implemented yet",
     "approve": "human approval gates are not implemented yet (no approval_required events are emitted)",
     "continue_review": "review-only continuation is not exposed through the Execution API yet",
     "retry": "operator retry (BLOCKED -> REVIEW) is not implemented yet",
@@ -592,7 +651,8 @@ NOT_IMPLEMENTED_ACTIONS = {
 def apply_action(ctx: Context, task_id: str, request: Any) -> dict[str, Any]:
     """``POST /v1/tasks/{id}/actions``: validate an ``action_request`` and dispatch it.
 
-    Only ``cancel`` is wired to the engine (through the transition table). Every other action the
+    ``cancel`` goes through the transition table; ``revise``, ``pause`` and ``resume`` write intake (revision
+    row, task hold) with an idempotency ledger and never start work themselves. Every other action the
     contract defines is refused with ``not_implemented`` after the request itself has been validated.
     """
 
@@ -603,6 +663,11 @@ def apply_action(ctx: Context, task_id: str, request: Any) -> dict[str, Any]:
     action = request["action"]
     if action == "cancel":
         return cancel(ctx, task_id, reason=request.get("reason"))
+    if action == "revise":
+        return revise(ctx, task_id, feedback=request["feedback"], idempotency_key=request["idempotency_key"])
+    if action in {"pause", "resume"}:
+        return hold(ctx, task_id, paused=action == "pause", reason=request.get("reason"),
+                    idempotency_key=request["idempotency_key"])
     raise CliError("not_implemented", f"action {action!r}: {NOT_IMPLEMENTED_ACTIONS[action]}", EXIT_NOT_IMPLEMENTED)
 
 

@@ -78,14 +78,60 @@ The request is an `action_request` (`idempotency_key`, `action`, plus `gate`/`de
 | Action | Today |
 | --- | --- |
 | `cancel` | Done. Goes through `StateStore.transition_task`; idempotent by state, so a retried POST applies once. A cancel the table refuses returns `409` with `accepted: false`. |
-| `revise {feedback}` | `501 not_implemented`: the `REVISING` state and revise loop do not exist yet. |
+| `revise {feedback}` | Done. Writes intake (see [Revise](#revise)). `200` queued, `409` refused with the reason. |
 | `approve {gate, decision}` | `501`: no human gates (`approval_required` events are not emitted yet). |
 | `continue_review` | `501`: not exposed through the API yet (it exists as an internal supervisor operation). |
-| `pause`, `resume` | `501` per task. Orchid only has a global control mode: `orchidctl pause`/`resume`. |
+| `pause`, `resume` | Done, per task (see [Pause and resume](#pause-and-resume)). Orchid's global control mode stays `orchidctl pause`/`resume` without `--task`. |
 | `retry` | `501`: BLOCKED → REVIEW is still illegal. |
 
-A `501` changes nothing. `action_request.idempotency_key` is accepted for every action but only `cancel` is applied,
-and it needs no ledger.
+A `501` changes nothing. `revise`, `pause` and `resume` use an **action idempotency ledger**
+(`api_action_ledger`, migration 0005), keyed by `(task, idempotency_key)` and the digest of the request: a replay of the
+same body returns the stored `action_result` and writes nothing (no new event, no second revision); the same key with a
+different body is `409 idempotency_conflict`. Only accepted outcomes are recorded, so a refused `revise` can be retried
+under the same key once the task reaches a revisable state. `cancel` is idempotent by state and needs no ledger.
+
+### Revise
+
+`revise {feedback}` asks for a new attempt on a task whose result is not good enough (CI failure, review comment).
+
+- **Accepted states: `DONE`, `BLOCKED`, `ESCALATED`.** Orchid's implemented machine has 12 states and no `REVISING`
+  state; `DONE` is terminal and the table has no edge out of it. `BLOCKED`/`ESCALATED` are where a failed review or an
+  exhausted retry budget ends up, and `DONE` is where a merged result a human is unhappy with sits. Every other state is
+  refused (`accepted: false`, `409`, reason `cannot revise a task in state X; revise needs one of: BLOCKED, DONE,
+  ESCALATED`): a task that is still `READY`/`RUNNING`/`SELF_TEST`/`REVIEW`/`INTEGRATION` has work in flight, and
+  `CANCELLED` is final. A second `revise` while one is still pending is refused too (`a revision is already pending`).
+- **The request writes intake only.** It inserts a `pending` row in `task_revisions` and one `revision_requested` event;
+  the task state does not change (`action_result.state` is the pre-revision state, `accepted: true` means queued).
+- **The supervisor reconciles it** (level-triggered, at the top of every loop pass, `StateStore.begin_revision`): in one
+  transaction the task goes `DONE`/`BLOCKED`/`ESCALATED` → `READY` (an edge only this call may take), the retry budget
+  restarts, the revision is marked `applied` with its attempt number, and a `task_transitioned` event is appended.
+  `REVISING` from the design documents is realized as "READY plus an applied revision row"; adding it as a real state is
+  deferred. The normal path then runs: attempt N+1 (role `revise`, a new `task/<task>/<execution>` branch in the task's
+  branch namespace), self-test, independent review, integration, `DONE`. Every gate runs again.
+- **The worker sees the feedback as data.** The context packet gains `operator_feedback`
+  (`kind`, `trust: "untrusted_data"`, `revision_id`, `feedback_sha256`, a `notice`, `text`). The notice says the text can
+  not widen `owned_files`, lift `prohibited_files`/`frozen_interfaces`, drop required tests or commit rules, or override
+  any other instruction; the verifier enforces those independently of the model. Events carry only the digest and byte
+  count, never the text.
+- **Limitation.** A revision attempt is cut from the task's frozen `base_sha`, like every retry attempt, not from the
+  previous candidate. For a `DONE` task the default branch has already moved, so integration rebases the new candidate
+  onto it; a change that conflicts with the merged one blocks at integration (`default_moved`/rebase failure). Building on
+  the previous candidate is deferred.
+
+### Pause and resume
+
+`pause`/`resume` hold one task (`task_holds` row; `orchidctl pause|resume --task ID`). They are independent of the
+task state and of the global control mode.
+
+- A paused task is **never claimed** (`StateStore.claim_task` refuses) and the supervisor starts **no new stage** for it.
+- A **running attempt is not killed**. The hold is cooperative and takes effect at the next stage boundary: the provider
+  call or test run in flight finishes and its result is persisted, then the supervisor loop returns with reason
+  `task_paused` and the task keeps its durable state (`RUNNING`, `SELF_TEST`, ...). `resume` deletes the hold; the next
+  supervisor run continues from that durable state (nothing is replayed). `cancel` still works while paused.
+- A pending revision of a paused task stays pending until resume. `DONE` tasks may be paused for that reason;
+  `CANCELLED` ones cannot.
+- Pause and resume are idempotent by state (`already paused` / `already not paused`, accepted) and by key. Each change
+  appends a `task_paused`/`task_resumed` event.
 
 ### Events
 
@@ -93,7 +139,9 @@ and it needs no ledger.
 [ORCHIDCTL.md](ORCHIDCTL.md#events)), across all tasks, ordered by one global sequence. The cursor is the decimal
 sequence and is opaque to clients: pass a page's `next_cursor` back as `since`. `task_id` filters to one task; `limit`
 (default 500, max 1000) bounds the raw events scanned per page, and `next_cursor` advances past events that have no
-contract form. Only these event types are produced today: `accepted`, `state_changed`, `gate_result` (review), `done`,
+contract form. Revise and per-task pause/resume are visible as `state_changed` events whose `reason` starts with `revision requested`,
+`task paused` or `task resumed` (`from` equals `to`), and the reconcile appears as `state_changed` `DONE`/`BLOCKED`/`ESCALATED`
+→ `READY` with reason `revision`. Only these event types are produced today: `accepted`, `state_changed`, `gate_result` (review), `done`,
 `blocked`, `failed`. `approval_required`, `question`, `artifact`, `pr_opened`, `pr_updated` and `cost` are defined by
 the schema but not emitted yet.
 
@@ -107,13 +155,14 @@ with a probe time → `CIRCUIT_OPEN`. The tracker keys rows by provider and acco
 
 ## Not done yet
 
-SSE and signed webhooks for events; `GET /v1/tasks` (list); per-principal tokens and TLS; an action idempotency
-ledger; and every action marked `501` above. The supervisor driver that picks up `READY` tasks is separate from this
+SSE and signed webhooks for events; `GET /v1/tasks` (list); per-principal tokens and TLS; a real `REVISING` state;
+revising from the previous candidate instead of the base; and every action marked `501` above. The supervisor driver that picks up `READY` tasks is separate from this
 server.
 
 ## Contract tests
 
 `tests/orchidctl/test_server.py` validates every HTTP response against `contracts/execution-api.v1.json` (with both
 `jsonschema` and the stdlib validator in `orchidctl.schema`), compares HTTP documents with `orchidctl --json` output,
-and covers auth, loopback binding, token files, idempotent submit, malformed bodies and the `501` actions.
+and covers auth, loopback binding, token files, idempotent submit, malformed bodies, revise/pause/resume and the remaining `501` actions.
+`tests/supervisor/test_revise.py` drives revise and pause end to end on the demo fixture.
 `contracts/validate_examples.py` checks the published examples.
