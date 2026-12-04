@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 No version has been tagged. There are no GitHub releases. Development continues
-on `integration/mvp-foundation`. Entries below are milestones taken from the
+on `main`. Entries below are milestones taken from the
 commit history and from `docs/`. A phase report is the evidence; a design
 document in `docs/README.md` is the intended system, which is larger than the
 code.
@@ -66,4 +66,4 @@ code.
   the dedicated AppArmor profile. See `SECURITY.md` for what that does and
   what it does not do. No real model-written change has reached `DONE`.
 
-[Unreleased]: https://github.com/siddharthakatiyar/orchid/commits/integration/mvp-foundation
+[Unreleased]: https://github.com/siddharthakatiyar/orchid/commits/main

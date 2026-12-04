@@ -75,7 +75,7 @@ recorded; do not copy them into new documents.
 
 ## Pull requests
 
-The default branch is `integration/mvp-foundation`. Open pull requests against
+The default branch is `main`. Open pull requests against
 that branch. `main` exists and is not the line under active development.
 
 Use the pull request template. Say what you verified. `CODEOWNERS` requests

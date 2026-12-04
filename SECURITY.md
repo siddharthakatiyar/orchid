@@ -1,7 +1,7 @@
 # Security
 
 Orchid has no releases. There is no supported version range and no security
-branch. The only maintained line is `integration/mvp-foundation`, which is also
+branch. The only maintained line is `main`, which is also
 the GitHub default branch. `main` is not the active development line. Fixes
 land on the default branch when a maintainer merges them.
 
