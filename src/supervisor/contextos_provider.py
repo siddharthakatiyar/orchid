@@ -29,6 +29,7 @@ import re
 import signal
 import subprocess
 import tempfile
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -231,7 +232,8 @@ def _valid_path(path: str) -> bool:
         and "\\" not in path
         and not path.startswith("/")
         and "//" not in path
-        and not any(segment == ".." for segment in path.split("/"))
+        and path != "."
+        and not any(segment in ("", ".", "..") for segment in path.split("/"))
     )
 
 
@@ -438,8 +440,39 @@ def verify_items(packet: Mapping[str, Any], repo: Path) -> tuple[VerifiedItem, .
     return tuple(verified)
 
 
+def _reject_invalid_scalars(value: Any) -> None:
+    """JSON text may spell a lone surrogate (``\\ud800``); it is not a Unicode scalar and cannot be UTF-8 encoded."""
+
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ContextProviderFailure("output_not_json", "invalid unicode scalar") from None
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
 def check_packet_text(text: str, request: Mapping[str, Any], repo: Path) -> tuple[dict[str, Any], tuple[VerifiedItem, ...]]:
-    """The whole Python verification of a packet's raw bytes. Returns the parsed packet and its verified items."""
+    """The whole Python verification of a packet's raw bytes. Returns the parsed packet and its verified items.
+
+    Fails closed: any rejection, and any unexpected error, surfaces as a ContextProviderFailure.
+    """
+
+    try:
+        return _check_packet_text(text, request, repo)
+    except ContextProviderFailure:
+        raise
+    except Exception as error:  # noqa: BLE001 - nothing a hostile packet does may escape as a crash
+        raise ContextProviderFailure("schema", f"unexpected {type(error).__name__}") from None
+
+
+def _check_packet_text(text: str, request: Mapping[str, Any], repo: Path) -> tuple[dict[str, Any], tuple[VerifiedItem, ...]]:
 
     def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         keys = [key for key, _ in pairs]
@@ -454,6 +487,7 @@ def check_packet_text(text: str, request: Mapping[str, Any], repo: Path) -> tupl
         parsed = json.loads(text, object_pairs_hook=reject_duplicates, parse_constant=reject_constant, parse_float=lambda s: (_ for _ in ()).throw(ValueError("float")))
     except (ValueError, RecursionError):
         raise ContextProviderFailure("output_not_json") from None
+    _reject_invalid_scalars(parsed)
     packet = validate_packet_schema(parsed)
     body = text[:-1] if text.endswith("\n") else text
     if canonical_json(packet) != body:
@@ -509,12 +543,23 @@ class ContextOSProvider:
 
     # -- subprocess ----------------------------------------------------------------------------------------
 
+    _ENV_ALLOWLIST = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "LOGNAME")
+    _SECRET_NAME = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|AUTH", re.IGNORECASE)
+
+    def _child_env(self) -> dict[str, str]:
+        """A minimal allowlisted environment plus explicit config; token-like variables are never passed."""
+
+        env = {name: os.environ[name] for name in self._ENV_ALLOWLIST if name in os.environ}
+        for name, value in (self.env or {}).items():
+            if not self._SECRET_NAME.search(name):
+                env[name] = value
+        return env
+
     def _run(self, args: Sequence[str], *, input_text: str | None = None) -> str:
         command = [self.settings.binary, *args]
-        env = {**os.environ, **(self.env or {})}
         try:
             process = subprocess.Popen(
-                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self._child_env(),
                 start_new_session=True,  # so a timeout can stop ContextOS's whole process group
             )
         except FileNotFoundError:
@@ -523,31 +568,73 @@ class ContextOSProvider:
             raise ContextProviderFailure("binary_missing", "not executable") from None
         except OSError as error:
             raise ContextProviderFailure("process_error", type(error).__name__) from None
+        assert process.stdin is not None and process.stdout is not None
+        payload = input_text.encode("utf-8") if input_text is not None else b""
+
+        def feed() -> None:
+            try:
+                process.stdin.write(payload)  # type: ignore[union-attr]
+                process.stdin.close()  # type: ignore[union-attr]
+            except (OSError, ValueError):
+                pass
+
+        chunks: list[bytes] = []
+        state = {"size": 0, "exceeded": False}
+
+        def drain() -> None:
+            try:
+                while True:
+                    chunk = process.stdout.read1(65536)  # type: ignore[union-attr]
+                    if not chunk:
+                        return
+                    state["size"] += len(chunk)
+                    if state["size"] > MAX_OUTPUT_BYTES:
+                        state["exceeded"] = True
+                        self._signal_group(process)  # a hard cap: stop the producer, keep nothing more
+                        return
+                    chunks.append(chunk)
+            except (OSError, ValueError):
+                return
+
+        writer = threading.Thread(target=feed, daemon=True)
+        reader = threading.Thread(target=drain, daemon=True)
+        writer.start()
+        reader.start()
+        reader.join(self.settings.timeout_seconds)
+        if reader.is_alive():
+            self._kill(process)
+            raise ContextProviderFailure("timeout")
+        if state["exceeded"]:
+            self._kill(process)
+            raise ContextProviderFailure("output_too_large")
         try:
-            stdout, _stderr = process.communicate(input_text.encode("utf-8") if input_text is not None else None, timeout=self.settings.timeout_seconds)
+            process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self._kill(process)
             raise ContextProviderFailure("timeout") from None
-        except OSError as error:
-            self._kill(process)
-            raise ContextProviderFailure("process_error", type(error).__name__) from None
+        stdout = b"".join(chunks)
         if process.returncode != 0:
             raise ContextProviderFailure("nonzero_exit", self._error_code(stdout))
-        if len(stdout) > MAX_OUTPUT_BYTES:
-            raise ContextProviderFailure("output_too_large")
         try:
             return stdout.decode("utf-8")
         except UnicodeDecodeError:
             raise ContextProviderFailure("output_not_json", "not UTF-8") from None
 
     @staticmethod
-    def _kill(process: subprocess.Popen[bytes]) -> None:
+    def _signal_group(process: subprocess.Popen[bytes]) -> None:
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
-            process.kill()
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+    @classmethod
+    def _kill(cls, process: subprocess.Popen[bytes]) -> None:
+        cls._signal_group(process)
         try:
-            process.communicate(timeout=5)
+            process.wait(timeout=5)
         except Exception:  # noqa: BLE001 - best effort reaping
             pass
 

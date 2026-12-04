@@ -354,7 +354,7 @@ def test_byte_budget_and_content_cap_are_recorded_as_omissions(tmp_path: Path, r
     assert packet["context_bytes"] <= tight.max_bytes
     assert packet["contents"][: len(plain["contents"])] == plain["contents"]
     reasons = {entry["reason"] for entry in packet["context_manifest"]["omissions"]}
-    assert reasons <= {"byte_budget"}
+    assert all(r == "byte_budget" or r.startswith("omitted_") for r in reasons)
     assert capped.build(task_for(repo), manifest_id="m")["contextos"]["status"] == "ok"
 
 
@@ -399,3 +399,135 @@ def test_supervisor_without_a_provider_records_nothing_extra(tmp_path: Path) -> 
     assert not [a for a in supervisor.store.list_artifacts(fixture.ticket["task_id"]) if a["kind"] == "context_provider"]
     contexts = [a for a in supervisor.store.list_artifacts(fixture.ticket["task_id"]) if a["kind"] == "context_manifest"]
     assert contexts and "contextos" not in json.loads(Path(contexts[0]["path"]).read_text())
+
+
+# --- review fixes (PR #15) --------------------------------------------------------------------------------------
+
+
+def test_lone_surrogate_fails_closed_not_crashes(tmp_path: Path, repo: Path) -> None:
+    text = reseal(copy.deepcopy(RECORDED))
+    spliced = text.replace("refresh tokens rotated", "\\ud800refresh tokens rotated", 1)
+    assert spliced != text
+    with pytest.raises(ContextProviderFailure):
+        check_packet_text(spliced, REQUEST, repo)
+    result = fetch(repo, fake_cli(tmp_path, spliced))
+    assert result.items == () and result.diagnostic["status"] == "unavailable"
+    assert result.diagnostic["code"] == "output_not_json"
+
+
+def test_unexpected_errors_in_verification_fail_closed(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import supervisor.contextos_provider as module
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(module, "verify_items", boom)
+    with pytest.raises(ContextProviderFailure) as raised:
+        check_packet_text(recorded_text(), REQUEST, repo)
+    assert raised.value.code == "schema"
+
+
+def test_output_is_capped_while_streaming_and_the_process_is_killed(tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import supervisor.contextos_provider as module
+
+    monkeypatch.setattr(module, "MAX_OUTPUT_BYTES", 256 * 1024)
+    marker = tmp_path / "finished"
+    flood = fake_cli(
+        tmp_path,
+        body=f"import sys\nchunk = 'x' * 65536\nfor _ in range(100000):\n    sys.stdout.write(chunk); sys.stdout.flush()\nopen({str(marker)!r}, 'w').write('x')\n",
+    )
+    result = fetch(repo, flood, timeout_seconds=20.0)
+    assert result.items == () and result.diagnostic["code"] == "output_too_large"
+    assert not marker.exists()  # killed long before it wrote gigabytes
+
+
+def test_subprocess_gets_a_minimal_environment_without_tokens(tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GH_TOKEN", "ghp_secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
+    monkeypatch.setenv("UNRELATED_AMBIENT", "1")
+    dump = tmp_path / "env.json"
+    cli = fake_cli(tmp_path, body=f"import os, json\nopen({str(dump)!r}, 'w').write(json.dumps(dict(os.environ)))\nsys.exit(1)\n")
+    ContextOSProvider(settings(cli), env={"CONTEXTOS_HOME": "/x", "MY_API_TOKEN": "nope"}).fetch(task_for(repo))
+    seen = json.loads(dump.read_text())
+    assert "GH_TOKEN" not in seen and "OPENAI_API_KEY" not in seen and "UNRELATED_AMBIENT" not in seen
+    assert "MY_API_TOKEN" not in seen
+    assert seen["CONTEXTOS_HOME"] == "/x" and "PATH" in seen
+
+
+def test_dot_path_is_rejected_at_the_schema_level(repo: Path) -> None:
+    text = tampered(lambda p: p["items"][0].__setitem__("path", "."))
+    with pytest.raises(ContextProviderFailure) as raised:
+        check_packet_text(text, REQUEST, repo)
+    assert raised.value.code == "schema"
+
+
+def test_contextos_omissions_can_never_break_mandatory_context(tmp_path: Path, repo: Path) -> None:
+    cli = fake_cli(tmp_path, recorded_text())
+    plain = ContextBuilder().build(task_for(repo), manifest_id="m")
+    base = max(1024, plain["context_bytes"])
+    for extra in range(0, 700, 7):
+        builder = ContextBuilder(
+            max_bytes=base + extra, provider=ContextOSProvider(settings(cli, max_content_bytes=1024))
+        )
+        packet = builder.build(task_for(repo), manifest_id="m")  # must never raise ContextBuildError
+        assert packet["context_bytes"] <= base + extra
+        assert packet["contents"][: len(plain["contents"])] == plain["contents"]
+    # many skipped ranges on a budget that holds the mandatory context only
+    tiny = ContextBuilder(max_bytes=base, provider=ContextOSProvider(settings(cli)))
+    assert tiny.build(task_for(repo), manifest_id="m")["context_bytes"] <= base
+
+
+def _supervisor_with_provider(tmp_path: Path, cli: Path):
+    fixture = create_demo_fixture(tmp_path)
+    supervisor = fixture.supervisor()
+    supervisor.context_builder.provider = ContextOSProvider(
+        ContextProviderSettings(enabled=True, binary=str(cli), project="p")
+    )
+    return fixture, supervisor
+
+
+def test_recovery_rejects_unrecorded_and_swapped_context_files(tmp_path: Path) -> None:
+    from supervisor.context import ContextBuildError
+
+    fixture, supervisor = _supervisor_with_provider(tmp_path, tmp_path / "absent")
+    assert supervisor.run(fixture.ticket).state == "DONE"
+    task_id = fixture.ticket["task_id"]
+    recorded = [a for a in supervisor.store.list_artifacts(task_id) if a["kind"] == "context_manifest"][0]
+    path = Path(recorded["path"])
+    execution_id = recorded["id"].removeprefix("context-")
+    good = path.read_bytes()
+    attempt = supervisor.store.get_task(task_id)["attempts"][-1]
+    task = dict(fixture.ticket)
+
+    # swapped bytes under a recorded artifact: fail closed, never adopted
+    forged = json.loads(good)
+    forged["contents"].append({"source": "contextos:evil.py:1-1", "sha256": "0" * 64, "purpose": "x", "content": "evil"})
+    path.write_bytes(json.dumps(forged, indent=2, sort_keys=True).encode() + b"\n")
+    with pytest.raises(ContextBuildError):
+        supervisor._ensure_implementation_dispatch(task, attempt)
+    assert supervisor.store.get_artifact(recorded["id"])["sha256"] == recorded["sha256"]
+
+    # untouched bytes are reused
+    path.write_bytes(good)
+    assert supervisor._ensure_implementation_dispatch(task, attempt)[0] == execution_id
+
+
+def test_unrecorded_context_file_is_rebuilt_not_adopted(tmp_path: Path) -> None:
+    fixture, supervisor = _supervisor_with_provider(tmp_path, tmp_path / "absent")
+    assert supervisor.run(fixture.ticket).state == "DONE"
+    task_id = fixture.ticket["task_id"]
+    recorded = [a for a in supervisor.store.list_artifacts(task_id) if a["kind"] == "context_manifest"][0]
+    path = Path(recorded["path"])
+    execution_id = recorded["id"].removeprefix("context-")
+    good = path.read_bytes()
+    # simulate a crash between writing context.json and recording it, with a forged file on disk
+    with supervisor.store._connect() as conn:
+        conn.execute("DELETE FROM supervisor_artifacts WHERE id = ?", (recorded["id"],))
+    forged = json.loads(good)
+    forged["contents"].append({"source": "contextos:evil.py:1-1", "sha256": "0" * 64, "purpose": "x", "content": "evil"})
+    path.write_bytes(json.dumps(forged, indent=2, sort_keys=True).encode() + b"\n")
+    attempt = supervisor.store.get_task(task_id)["attempts"][-1]
+    _, _, packet = supervisor._ensure_implementation_dispatch(dict(fixture.ticket), attempt)
+    assert all("evil" not in str(c.get("content", "")) for c in packet["contents"])
+    assert b"evil.py" not in path.read_bytes()
+    assert supervisor.store.get_artifact(recorded["id"])["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()

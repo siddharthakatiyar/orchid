@@ -118,6 +118,9 @@ class ContextBuilder:
             full = packet["contextos"]
             packet["contextos"] = {key: full[key] for key in ("provider", "status", "code") if key in full}
             encoded = self._finalize(packet)
+        if len(encoded) > self.max_bytes and "contextos" in packet:
+            del packet["contextos"]  # last resort: the diagnostic is optional, mandatory content is not
+            encoded = self._finalize(packet)
         if len(encoded) > self.max_bytes:
             raise ContextBuildError(
                 f"mandatory task context is {len(encoded)} bytes, above {self.max_bytes} byte budget"
@@ -154,13 +157,14 @@ class ContextBuilder:
         packet["contextos"] = result.diagnostic
         cap = self.provider.settings.max_content_bytes
         used = 0
+        dropped = 0
         for item in result.items:
             if item.content is None:
                 continue  # reference items carry no bytes
             source = f"contextos:{item.path}:{item.start_line}-{item.end_line}"
             size = len(item.content.encode("utf-8"))
             if used + size > cap:
-                omissions.append({"source": source, "reason": "contextos_content_cap"})
+                dropped += 1
                 continue
             candidate = {
                 "source": source,
@@ -182,7 +186,20 @@ class ContextBuilder:
                 items.append(meta)
                 used += size
             else:
-                omissions.append({"source": source, "reason": "byte_budget"})
+                dropped += 1
+        if dropped:
+            # ContextOS omissions are summarised in one bounded entry, and only if it fits: retrieval volume must
+            # never be what makes mandatory context exceed the budget.
+            summary = {"source": "contextos", "reason": f"omitted_{dropped}_ranges"}
+            trial = {
+                **packet,
+                "context_manifest": {
+                    "manifest_id": manifest_id, "items": items, "omissions": [*omissions, summary], "sha256": "0" * 64,
+                },
+                "context_bytes": 9999999,
+            }
+            if len(_json_bytes(trial)) <= self.max_bytes:
+                omissions.append(summary)
 
     @staticmethod
     def write(packet: Mapping[str, Any], path: str | Path) -> tuple[Path, str]:
