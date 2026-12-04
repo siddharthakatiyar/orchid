@@ -21,6 +21,8 @@ from supervisor.opencode_review import IndependentReviewContinuation
 from tools.probe_supervisor_candidate import prepare
 from tools.run_independent_review import compose,CONFIG
 
+pytestmark = pytest.mark.linux_only
+
 
 def fake_stream(output):
     chunks=[{'id':'FAKE-response','object':'chat.completion.chunk','created':1,'model':'deepseek-flash',

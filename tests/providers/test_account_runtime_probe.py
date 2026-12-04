@@ -1,13 +1,22 @@
 """Real endpoint controls for the non-generating account-runtime probe."""
 import socket
+import tempfile
+from pathlib import Path
 
 import pytest
 
 from tools.probe_account_runtime import socket_positive_control
 
 
-def test_socket_control_is_reachable_and_removed(tmp_path):
-    path = tmp_path / 's'
+@pytest.fixture
+def short_dir():
+    # AF_UNIX paths are limited to ~104 bytes on macOS; pytest's tmp_path is longer there.
+    with tempfile.TemporaryDirectory(dir='/tmp') as name:
+        yield Path(name)
+
+
+def test_socket_control_is_reachable_and_removed(short_dir):
+    path = short_dir / 's'
     with socket_positive_control(path):
         assert path.is_socket()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -16,8 +25,8 @@ def test_socket_control_is_reachable_and_removed(tmp_path):
     assert not path.exists()
 
 
-def test_socket_control_removes_endpoint_on_probe_failure(tmp_path):
-    path = tmp_path / 's'
+def test_socket_control_removes_endpoint_on_probe_failure(short_dir):
+    path = short_dir / 's'
     with pytest.raises(RuntimeError, match='probe failed'):
         with socket_positive_control(path):
             raise RuntimeError('probe failed')

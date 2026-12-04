@@ -1,0 +1,16 @@
+# Host tool locations and platform policy, kept outside the control-plane snapshot.
+# Override the whole file with ORCHID_HOST_CONFIG=/path/to/host.yaml.
+# The Linux values are the paths the qualified Ubuntu host has always used.
+host_config_version: 1
+platforms:
+  linux:
+    systemd_run: /usr/bin/systemd-run
+    systemctl: /usr/bin/systemctl
+    bwrap: /opt/orchid/bubblewrap/0.12.0/bin/bwrap
+    env: /usr/bin/env
+    python3: /usr/bin/python3
+    apparmor_enabled_flag: /sys/module/apparmor/parameters/enabled
+    ps: /bin/ps
+  darwin:
+    ps: /bin/ps
+    sandbox_exec: /usr/bin/sandbox-exec   # reported only; Orchid has no macOS sandbox backend yet

@@ -9,6 +9,8 @@ from contracts import CancellationToken
 from execution.process import ProcessExecutionError, ProcessResult, ProcessState
 from providers.codex_cli import CodexCliAdapter, CodexEngineConfig
 
+pytestmark = pytest.mark.linux_only
+
 
 class FixtureRunner:
     managed_required = True

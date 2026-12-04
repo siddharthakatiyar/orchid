@@ -51,6 +51,7 @@ def test_failure_still_retries_without_stop(tmp_path):
     assert task['state'] == 'RETRYABLE' and task['retry_count'] == 1
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('boundary', ['implement_success', 'review_success', 'review_approval'])
 def test_stop_all_rejects_late_completion_authority(tmp_path, monkeypatch, boundary):
     fixture = create_demo_fixture(tmp_path)

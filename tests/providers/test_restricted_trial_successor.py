@@ -49,6 +49,7 @@ def family(tmp_path, monkeypatch):
     return old, old_profile, operation, profile, proofs, baseline
 
 
+@pytest.mark.linux_only
 def test_one_successor_public_path_and_shared_reservation(tmp_path,monkeypatch):
     old, old_profile, new, profile, proofs, baseline = family(tmp_path,monkeypatch)
     assert old.adapter.qualify_proposal(old.request,old_profile).status != 'ready'
@@ -68,6 +69,7 @@ def test_one_successor_public_path_and_shared_reservation(tmp_path,monkeypatch):
     with pytest.raises(ValueError): trial.provision_restricted_trial_successor(new,profile,account_proofs=proofs)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('mutation', ['wrong-predecessor','reserved','managed','released','uncertain','partial-job',
                                       'spawn-claim','dispatch-context','missing-dry-run','closure-changed','unknown-file'])
 def test_successor_rejects_inconsistent_or_possible_execution(tmp_path,monkeypatch,mutation):
@@ -99,6 +101,7 @@ def test_successor_rejects_inconsistent_or_possible_execution(tmp_path,monkeypat
     assert dry_run_candidate_proposal(new).status != 'ready'
 
 
+@pytest.mark.linux_only
 def test_concurrent_successor_selection_has_one_winner(tmp_path,monkeypatch):
     _,_,new,profile,proofs,_=family(tmp_path,monkeypatch)
     def issue(_):
@@ -111,6 +114,7 @@ def test_concurrent_successor_selection_has_one_winner(tmp_path,monkeypatch):
     assert not (trial.CONTROLLER_ROOT/'reservation.json').exists()
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('mutation',['publication-missing','publication-altered','selection-missing','grant-altered'])
 def test_prepared_or_tampered_successor_is_not_usable(tmp_path,monkeypatch,mutation):
     _,_,new,profile,proofs,_=family(tmp_path,monkeypatch)
@@ -126,6 +130,7 @@ def test_prepared_or_tampered_successor_is_not_usable(tmp_path,monkeypatch,mutat
     assert not (trial.CONTROLLER_ROOT/'reservation.json').exists()
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('kind',['empty','dangling-link'])
 def test_any_predecessor_native_artifact_root_is_uncertain(tmp_path,monkeypatch,kind):
     old,_,new,profile,proofs,_=family(tmp_path,monkeypatch)
@@ -137,6 +142,7 @@ def test_any_predecessor_native_artifact_root_is_uncertain(tmp_path,monkeypatch,
     assert not (trial.CONTROLLER_ROOT/'successor-selection.json').exists()
 
 
+@pytest.mark.linux_only
 def test_failed_publication_leaves_unusable_exclusive_selection(tmp_path,monkeypatch):
     _,_,new,profile,proofs,_=family(tmp_path,monkeypatch)
     original=trial.write_record
@@ -152,6 +158,7 @@ def test_failed_publication_leaves_unusable_exclusive_selection(tmp_path,monkeyp
     assert not (trial.CONTROLLER_ROOT/'reservation.json').exists()
 
 
+@pytest.mark.linux_only
 def test_matching_live_predecessor_controller_prevents_successor(tmp_path,monkeypatch):
     import subprocess
     import sys

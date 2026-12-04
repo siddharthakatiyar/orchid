@@ -36,6 +36,7 @@ def diagnostic_fixture(tmp_path, monkeypatch):
     return operation, root, session
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('mutation',['valid','session','snapshot','source','pid','intent','identity','log','no-event','oversized','missing','symlink'])
 def test_failure_session_requires_same_native_event_and_invocation(tmp_path, monkeypatch, mutation):
     operation, root, session = diagnostic_fixture(tmp_path,monkeypatch)
@@ -64,6 +65,7 @@ def test_failure_session_requires_same_native_event_and_invocation(tmp_path, mon
     else: assert result=={}
 
 
+@pytest.mark.linux_only
 def test_cancellation_during_stream_processing_precedes_next_poll(tmp_path):
     token=CancellationToken()
     run,runner=execute(tmp_path,[append('stdout',b'{"type":"thread.started","thread_id":"fixture"}\n')],cancellation=token)
@@ -77,6 +79,7 @@ def test_cancellation_during_stream_processing_precedes_next_poll(tmp_path):
     assert not parsed.usage.provider_reported
 
 
+@pytest.mark.linux_only
 def test_progress_json_does_not_complete_turn(tmp_path):
     progress=json.dumps({'type':'item.completed','item':{'type':'agent_message','text':json.dumps({'status':'proposed','summary':'finished'})}}).encode()+b'\n'
     run,runner=execute(tmp_path,[append('stdout',progress)])
@@ -86,6 +89,7 @@ def test_progress_json_does_not_complete_turn(tmp_path):
     assert not parsed.usage.provider_reported
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('metadata_name',['.agents','.codex','.git'])
 def test_unexpected_empty_metadata_is_not_admitted(tmp_path,monkeypatch,metadata_name):
     from execution.candidate import CandidateError
@@ -103,6 +107,7 @@ def test_unexpected_empty_metadata_is_not_admitted(tmp_path,monkeypatch,metadata
     assert (Path(operation.request.source.directory)/metadata_name).is_dir()
 
 
+@pytest.mark.linux_only
 def test_edits_and_complete_looking_progress_without_final_stay_timed_out(tmp_path,monkeypatch):
     from execution.candidate_proposal import run_candidate_proposal
     from concurrent.futures import ThreadPoolExecutor as RealExecutor
@@ -149,6 +154,7 @@ def test_managed_launch_uses_remaining_proposal_budget(tmp_path,monkeypatch,budg
     assert not (operation.request.inputs.authority/'captures'/operation.request.source.operation_id).exists()
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('late_status',['completed','cancelled','exception','still-running'])
 def test_gateway_timeout_keeps_verified_session_but_never_late_success(tmp_path,monkeypatch,late_status):
     from concurrent.futures import TimeoutError
@@ -183,6 +189,7 @@ def test_gateway_timeout_keeps_verified_session_but_never_late_success(tmp_path,
     assert_no_candidate(operation)
 
 
+@pytest.mark.linux_only
 def test_actual_emitted_prompt_identifies_toolchain_and_postfinalization_tests(tmp_path,monkeypatch):
     from execution.candidate_proposal import run_candidate_proposal
     from tests.execution.test_candidate_checks import SimulatedRunner

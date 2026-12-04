@@ -13,6 +13,7 @@ from tests.providers.test_candidate_proposal import prepared, CHECKS
 from tests.execution.test_candidate_checks import SimulatedRunner
 
 
+@pytest.mark.linux_only
 def test_layout_is_not_source_or_git_output(tmp_path, monkeypatch):
     operation = prepared(tmp_path, monkeypatch, mount_scaffolds=True)
     inputs, source = operation.request.inputs, operation.request.source
@@ -55,6 +56,7 @@ def test_complete_inventory_never_hides_untrusted_paths(tmp_path,monkeypatch,cas
     assert not inputs.git.text('for-each-ref','--format=%(refname)','refs/orchid/candidates/')
 
 
+@pytest.mark.linux_only
 def test_lost_layout_after_capture_cannot_reopen_legacy(tmp_path,monkeypatch):
     op=prepared(tmp_path,monkeypatch,mount_scaffolds=True)
     result=run_candidate_proposal(op,checks=CHECKS,check_runner=SimulatedRunner())
@@ -66,6 +68,7 @@ def test_lost_layout_after_capture_cannot_reopen_legacy(tmp_path,monkeypatch):
         inputs.verify_capture(source,result['capture'])
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('case',['populate','transient','replace','link','nested','addition','mode'])
 def test_postspawn_mutations_reach_real_capture_and_admission(tmp_path,monkeypatch,case):
     op=prepared(tmp_path,monkeypatch,mode='layout-'+case,mount_scaffolds=True)
@@ -79,6 +82,7 @@ def test_postspawn_mutations_reach_real_capture_and_admission(tmp_path,monkeypat
     assert not op.request.inputs.git.text('for-each-ref','--format=%(refname)','refs/orchid/candidates/')
 
 
+@pytest.mark.linux_only
 def test_capture_projection_is_required_and_complete(tmp_path,monkeypatch):
     op=prepared(tmp_path,monkeypatch,mount_scaffolds=True)
     result=run_candidate_proposal(op,checks=CHECKS,check_runner=SimulatedRunner())

@@ -56,6 +56,7 @@ def owned(tmp_path, monkeypatch, *, retirement=False):
     return inputs,source,binding,helper,lock,job,observer
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('change',['account-substitution','shared-substitution','permissions','dotenv','parent-timestamps','auth-change'])
 def test_live_roots_and_bootstrap_policy(tmp_path,monkeypatch,change):
     _,_,binding=bound(tmp_path,monkeypatch)
@@ -73,6 +74,7 @@ def test_live_roots_and_bootstrap_policy(tmp_path,monkeypatch,change):
     assert 'confidential sentinel' not in json.dumps(binding)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('change',['valid','wrong-start','wrong-executable','wrong-cgroup','unlocked','unknown-object','wrong-target','missing-alias','unsafe-lock','borrowed-sibling'])
 def test_bounded_observer_checks_real_lock_metadata_with_simulated_manager(tmp_path,monkeypatch,change):
     inputs,source,binding,helper,lock,job,observer=owned(tmp_path,monkeypatch)
@@ -109,6 +111,7 @@ def complete_simulated(inputs,source,binding,job,observer,monkeypatch):
     return receipt,root
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('change',['cleanup-before','cleanup-after','missing-receipt','changed-receipt','changed-binding','no-observation','cancelled'])
 def test_durable_receipt_gate_and_cleanup(tmp_path,monkeypatch,change):
     inputs,source,binding,helper,lock,job,observer=owned(tmp_path,monkeypatch)
@@ -177,6 +180,7 @@ def test_status_freshness_and_receipt_links(tmp_path,monkeypatch):
     with pytest.raises(ValueError,match='receipt missing'): runtime.validate_status(authority,home,root)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('change',['valid','dotenv','status-changed','mode-switch','missing-binding','local-fallback','root-substitution'])
 def test_account_mode_integrated_qualification_is_fail_closed(tmp_path,monkeypatch,change):
     from tests.providers.test_managed_proposal_qualification import fixture
@@ -205,6 +209,7 @@ def test_account_mode_integrated_qualification_is_fail_closed(tmp_path,monkeypat
     assert adapter.process_runner.handle is None
 
 
+@pytest.mark.linux_only
 def test_missing_account_receipt_blocks_proposal_publication_even_with_fixture_qualification(tmp_path,monkeypatch):
     """Integrated adapter path: a transport success is insufficient for account mode."""
     from providers.base import PreflightResult
@@ -230,6 +235,7 @@ def test_missing_account_receipt_blocks_proposal_publication_even_with_fixture_q
         verify_proposal_link(inputs,source)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('outcome',['cancelled','timed_out','uncertain'])
 def test_known_unsuccessful_completion_preserves_transport_and_has_no_runtime_receipt(tmp_path,monkeypatch,outcome):
     inputs,source,binding,helper,lock,job,observer=owned(tmp_path,monkeypatch)
@@ -244,6 +250,7 @@ def test_known_unsuccessful_completion_preserves_transport_and_has_no_runtime_re
     finally: lock.close()
 
 
+@pytest.mark.linux_only
 def test_controller_loss_cannot_recover_by_adopting_a_new_helper(tmp_path,monkeypatch):
     inputs,source,binding,helper,lock,job,observer=owned(tmp_path,monkeypatch)
     observer(job,{},1);lock.close()
@@ -254,6 +261,7 @@ def test_controller_loss_cannot_recover_by_adopting_a_new_helper(tmp_path,monkey
     with pytest.raises(ValueError,match='evidence_missing'): runtime.verify_historical(inputs,source,binding)
 
 
+@pytest.mark.linux_only
 def test_wrong_lock_owner_does_not_attribute_helper(tmp_path,monkeypatch):
     import io
     inputs,source,binding,helper,lock,job,observer=owned(tmp_path,monkeypatch)
@@ -270,6 +278,7 @@ def test_wrong_lock_owner_does_not_attribute_helper(tmp_path,monkeypatch):
     finally: lock.close()
 
 
+@pytest.mark.linux_only
 def test_multiple_owned_locks_are_explicit_bounded_set(tmp_path,monkeypatch):
     inputs,source,binding,helper,lock,job,observer=owned(tmp_path,monkeypatch)
     second=helper.with_name('codex-arg0SECOND');second.mkdir(mode=0o700)

@@ -74,6 +74,7 @@ def test_preparation_rejects_lock_edit_and_unrelated_source_changes(source):
         preparation.inspect_source(root, env)
 
 
+@pytest.mark.linux_only
 def test_fetch_refuses_inconsistent_lock_before_running_cargo(source, monkeypatch, capsys):
     root, env = source
     record = preparation.inspect_source(root, env)
@@ -194,6 +195,7 @@ def test_later_lock_mutation_rejected_before_build_validation(source):
         preparation.inspect_source(root, env)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize("action", ["apply", "reconcile"])
 def test_repeated_preparation_does_not_rewrite_accepted_inputs(source, monkeypatch, capsys, action):
     root, _ = source

@@ -37,6 +37,7 @@ def native_args():
     return dict(qualification_path=QUALIFICATION, binary=binary, launcher=launcher)
 
 
+@pytest.mark.linux_only
 def test_optional_child_mask_preserves_controller_and_default_runner(tmp_path):
     before = next(line for line in Path('/proc/self/status').read_text().splitlines() if line.startswith('Umask:'))
     environment = dict(os.environ)

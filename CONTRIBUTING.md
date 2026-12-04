@@ -45,11 +45,12 @@ python -m compileall -q src tools
 
 Some tests are host-qualified. They expect the Ubuntu development host: a
 systemd user manager, the reviewed Bubblewrap helper and AppArmor profile
-documented in the Phase 2C2 reports, and pinned native fixtures. Away from that
-host, pytest may skip or fail those cases. `tests/execution/test_contained_completion.py`
-skips when its pinned native fixture is absent. Failures of that kind on macOS
-or a generic CI runner are expected. Do not change assertions, skip markers, or
-fixtures to hide them.
+documented in the Phase 2C2 reports, and pinned native fixtures. Those tests
+carry `@pytest.mark.linux_only` (or a module-level `pytestmark`); `tests/conftest.py`
+skips them, with a reason, on non-Linux platforms, and the Linux host still runs
+every one. Mark a new test `linux_only` only when it genuinely needs that host.
+Do not change assertions or fixtures to hide a Linux failure, and do not delete
+host-qualified tests.
 
 The last recorded full green run is on that Linux host. See
 `docs/PHASE2D4_2_REVIEW_ONLY_CONTINUATION_REPORT.md`.

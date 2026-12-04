@@ -602,6 +602,7 @@ def test_jsonl_parser_rejects_malformed_and_oversized_output(data, line, total, 
     assert parser.finalize().invalid_output_code == code
 
 
+@pytest.mark.linux_only
 def test_valid_fake_cli_success_through_gateway_and_no_shell(monkeypatch, tmp_path):
     adapter, request, environment, capture, target = _adapter(tmp_path)
     original = subprocess.Popen
@@ -666,6 +667,7 @@ def test_schema_is_validated_before_process_spawn(monkeypatch, tmp_path):
     assert not (adapter.process_runner.log_root / request.invocation_id).exists()
 
 
+@pytest.mark.linux_only
 def test_authoritative_schema_manifest_and_journal_are_outside_worker_roots(tmp_path):
     adapter, request, environment, _, _ = _adapter(tmp_path)
     outcome = adapter.invoke_raw_with_environment(
@@ -725,6 +727,7 @@ def test_preflight_rejects_authoritative_artifacts_inside_worker_boundary(
     )
 
 
+@pytest.mark.linux_only
 def test_review_invocation_selects_native_read_only_profile(tmp_path):
     adapter, request, environment, capture, _ = _adapter(tmp_path, role="review")
     outcome = adapter.invoke_raw_with_environment(
@@ -758,6 +761,7 @@ def test_review_invocation_selects_native_read_only_profile(tmp_path):
         ("auth", AdapterStatus.AUTHENTICATION_FAILED, "codex_authentication_failed"),
     ],
 )
+@pytest.mark.linux_only
 def test_fake_cli_failure_modes(tmp_path, mode, expected_status, safe_code):
     adapter, request, environment, _, _ = _adapter(tmp_path, mode=mode)
     outcome = adapter.invoke_raw_with_environment(request, CancellationToken(), environment)
@@ -766,6 +770,7 @@ def test_fake_cli_failure_modes(tmp_path, mode, expected_status, safe_code):
     assert "unsafe native text" not in repr(outcome)
 
 
+@pytest.mark.linux_only
 def test_invalid_json_schema_is_deterministic_misconfiguration_with_safe_location(tmp_path):
     adapter, request, environment, capture, target = _adapter(
         tmp_path, mode="invalid_schema"
@@ -792,6 +797,7 @@ def test_invalid_json_schema_is_deterministic_misconfiguration_with_safe_locatio
     assert capture.is_dir()
 
 
+@pytest.mark.linux_only
 def test_absent_native_usage_is_unreported_not_measured_zero(tmp_path):
     adapter, request, environment, _, _ = _adapter(tmp_path, mode="nonzero")
     outcome = adapter.invoke_raw_with_environment(
@@ -803,6 +809,7 @@ def test_absent_native_usage_is_unreported_not_measured_zero(tmp_path):
     assert outcome.native_usage.provider_reported is False
 
 
+@pytest.mark.linux_only
 def test_failed_execution_retains_only_private_bounded_scratch(tmp_path):
     adapter, request, environment, _, _ = _adapter(tmp_path, mode="nonzero")
     outcome = adapter.invoke_raw_with_environment(
@@ -830,6 +837,7 @@ def test_failed_execution_retains_only_private_bounded_scratch(tmp_path):
         ("oversized_final", {"max_final_output_bytes": 1024}, "codex_final_output_oversized"),
     ],
 )
+@pytest.mark.linux_only
 def test_adapter_enforces_event_and_final_output_bounds(
     tmp_path, mode, engine_changes, safe_code
 ):
@@ -843,6 +851,7 @@ def test_adapter_enforces_event_and_final_output_bounds(
     assert outcome.safe_error_code == safe_code
 
 
+@pytest.mark.linux_only
 def test_timeout_preserves_partial_artifacts_and_thread_id(tmp_path):
     adapter, request, environment, _, _ = _adapter(tmp_path, mode="timeout", timeout=0.05)
     outcome = adapter.invoke_raw_with_environment(request, CancellationToken(), environment)
@@ -860,6 +869,7 @@ def test_timeout_preserves_partial_artifacts_and_thread_id(tmp_path):
     assert journal["native_session_id"] == "thread-partial"
 
 
+@pytest.mark.linux_only
 def test_cancellation_terminates_process_group_and_preserves_artifacts(tmp_path):
     adapter, request, environment, _, _ = _adapter(tmp_path, mode="cancel", timeout=5)
     token = CancellationToken()
@@ -881,6 +891,7 @@ def test_cancellation_terminates_process_group_and_preserves_artifacts(tmp_path)
     assert journal["native_session_id"] == "thread-partial"
 
 
+@pytest.mark.linux_only
 def test_stop_all_cancellation_kills_codex_descendant_process_group(tmp_path):
     adapter, request, environment, capture, _ = _adapter(
         tmp_path, mode="cancel_tree", timeout=5
@@ -939,6 +950,7 @@ def test_preflight_fails_closed_without_model_call(tmp_path, mode, engine_change
     assert not (tmp_path / "capture").exists()
 
 
+@pytest.mark.linux_only
 def test_environment_is_explicit_and_unrelated_secrets_are_not_inherited(monkeypatch, tmp_path):
     monkeypatch.setenv("UNRELATED_SECRET", "ambient-secret-value")
     monkeypatch.setenv("FAKE_OPENAI_KEY", "ambient-openai-value")
@@ -1065,6 +1077,7 @@ def test_repository_codex_extensions_cannot_widen_command_policy(tmp_path):
     assert not capture.exists()
 
 
+@pytest.mark.linux_only
 def test_fake_execution_does_not_create_global_config_or_copy_auth(tmp_path):
     adapter, request, environment, _, _ = _adapter(tmp_path)
     parent_home = adapter.engine_config.parent_home_path
@@ -1081,6 +1094,7 @@ def test_fake_execution_does_not_create_global_config_or_copy_auth(tmp_path):
     assert not list(tmp_path.rglob("*.config.toml"))
 
 
+@pytest.mark.linux_only
 def test_process_journal_binds_snapshot_and_native_session_without_raw_command(tmp_path):
     adapter, request, environment, _, _ = _adapter(tmp_path)
     outcome = adapter.invoke_raw_with_environment(
@@ -1104,6 +1118,7 @@ def test_process_journal_binds_snapshot_and_native_session_without_raw_command(t
     assert "environment" not in journal
 
 
+@pytest.mark.linux_only
 def test_malformed_jsonl_cannot_publish_worker_output(tmp_path):
     adapter, request, environment, _, target = _adapter(
         tmp_path, mode="malformed_jsonl"
@@ -1228,6 +1243,7 @@ def test_unused_codex_route_performs_no_preflight_or_auth_check(tmp_path, monkey
     assert calls == []
 
 
+@pytest.mark.linux_only
 def test_snapshot_marker_can_be_required_before_fake_adapter_start(tmp_path):
     adapter, request, environment, capture, _ = _adapter(tmp_path)
     snapshot = tmp_path / "configuration-snapshot.json"
@@ -1256,6 +1272,7 @@ def _disqualify_write(adapter):
     path.write_text(json.dumps(evidence))
 
 
+@pytest.mark.linux_only
 def test_read_only_fake_smoke_runs_with_failed_write_qualification(tmp_path):
     adapter, request, environment, capture, _ = _adapter(tmp_path, role="review")
     _disqualify_write(adapter)
@@ -1339,6 +1356,7 @@ def test_native_read_profile_cannot_be_substituted_for_write_operation(tmp_path,
         )
 
 
+@pytest.mark.linux_only
 def test_genuine_codex_snapshot_and_manifest_verify_before_fake_cli_start(tmp_path, monkeypatch):
     from datetime import UTC, datetime
     from ruamel.yaml import YAML
@@ -1423,6 +1441,7 @@ def test_genuine_codex_snapshot_and_manifest_verify_before_fake_cli_start(tmp_pa
     )
 
 
+@pytest.mark.linux_only
 def test_preserved_passing_native_response_remains_adapter_valid(tmp_path):
     from hashlib import sha256
 

@@ -72,6 +72,7 @@ def test_protocol_has_no_generation_or_discovery():
     assert all('input' not in message.get('params', {}) for message in messages)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('fail', [False, True])
 def test_real_pipe_exchange_sends_only_initialization_and_cleans_up(tmp_path, fail):
     log = tmp_path / 'messages.jsonl'

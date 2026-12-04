@@ -36,11 +36,13 @@ def evidence(root, *, operation='fake', pid=123, command=None, snapshot=None, so
     return intent,identity,initial,receipt
 
 
+@pytest.mark.linux_only
 def test_valid_retained_manager_teardown(tmp_path):
     root=tmp_path/'job'; *_,receipt=evidence(root)
     assert validate_completion(root,operation_id='fake',receipt_sha256=digest(receipt))==receipt
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('seconds,display', [(59,'59s'), (60,'1min'), (90,'1min 30s'), (300,'5min')])
 def test_exact_manager_duration_format(tmp_path, seconds, display):
     intent, _, initial, _ = evidence(tmp_path / 'job')
@@ -52,18 +54,21 @@ def test_exact_manager_duration_format(tmp_path, seconds, display):
         validate_effective(intent, initial)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('property',list(FIXED)+['RuntimeMaxUSec','TimeoutStopUSec','Id','LoadState','NRestarts'])
 def test_unsupported_or_ineffective_properties(tmp_path,property):
     intent,_,observed,_=evidence(tmp_path/'job');observed[property]='wrong'
     with pytest.raises(ManagedJobError): validate_effective(intent,observed)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('field',['InvocationID','ExecMainPID','ExecMainStartTimestampMonotonic','ControlGroup'])
 def test_replaced_job_identity(tmp_path,field):
     intent,identity,observed,_=evidence(tmp_path/'job');observed[field]='wrong'
     with pytest.raises(ManagedJobError): validate_identity(intent,identity,observed)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('mutation',['populated','target_missing','unknown','pgid_only','boot','borrowed','stale','unit','snapshot','cancelled','timeout','uncertain','restart'])
 def test_capture_receipt_rejects_missing_stale_borrowed_or_nonterminal(tmp_path,mutation):
     root=tmp_path/'job';intent,identity,initial,receipt=evidence(root)
@@ -85,6 +90,7 @@ def test_capture_receipt_rejects_missing_stale_borrowed_or_nonterminal(tmp_path,
     with pytest.raises(ManagedJobError): validate_completion(root,operation_id='other',receipt_sha256=expected)
 
 
+@pytest.mark.linux_only
 def test_target_zero_with_child_is_not_terminal(tmp_path):
     _,_,initial,receipt=evidence(tmp_path/'job')
     observed={**receipt['terminal'],'SubState':'running'}
@@ -105,6 +111,7 @@ def test_manager_unavailable_reserves_no_redispatch(tmp_path):
     assert manager.calls==0
 
 
+@pytest.mark.linux_only
 def test_explicit_launcher_argv_and_environment(tmp_path):
     intent,*_=evidence(tmp_path/'job');calls=[]
     manager=UserManager();manager.call=lambda argv:calls.append(argv) or ''
@@ -121,6 +128,7 @@ def test_invalid_operation_name(tmp_path,name):
     assert not (tmp_path/'job').exists()
 
 
+@pytest.mark.linux_only
 def test_recovery_never_redispatches_or_trusts_changed_identity(tmp_path):
     root=tmp_path/'job';intent,identity,_,_=evidence(root)
     class NeverCalled:
@@ -131,6 +139,7 @@ def test_recovery_never_redispatches_or_trusts_changed_identity(tmp_path):
         ManagedJob.recover(root,intent_sha256=digest(intent),identity_sha256=digest(identity),manager=NeverCalled())
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('outcome',['cancelled','timed_out','uncertain'])
 def test_cleanup_preserves_original_outcome(tmp_path,outcome):
     root=tmp_path/'job';intent,identity,initial,receipt=evidence(root)
@@ -151,6 +160,7 @@ def test_cleanup_preserves_original_outcome(tmp_path,outcome):
     assert read_record(root/'process.json')['pid']==identity['pid']
 
 
+@pytest.mark.linux_only
 def test_recovery_stops_only_known_job_without_restart(tmp_path):
     root=tmp_path/'job';intent,identity,_,receipt=evidence(root)
     (root/'completion.json').unlink()
@@ -169,6 +179,7 @@ def test_recovery_stops_only_known_job_without_restart(tmp_path):
     assert 'unref'==calls[-1]
 
 
+@pytest.mark.linux_only
 def test_missing_receipt_cannot_use_process_group_observation(tmp_path):
     root=tmp_path/'job';*_,receipt=evidence(root)
     (root/'completion.json').unlink()
@@ -202,6 +213,7 @@ def test_intent_and_reservation_precede_create_and_bad_property_never_releases(t
     assert len(calls)==4
 
 
+@pytest.mark.linux_only
 def test_partial_launch_without_identity_has_no_recovery_authority(tmp_path):
     root=tmp_path/'job';intent,identity,_,_=evidence(root)
     (root/'identity.json').unlink()
@@ -209,6 +221,7 @@ def test_partial_launch_without_identity_has_no_recovery_authority(tmp_path):
         ManagedJob.recover(root,intent_sha256=digest(intent),identity_sha256=digest(identity))
 
 
+@pytest.mark.linux_only
 def test_retained_terminal_pairs_and_signalled_success_rejected(tmp_path):
     root=tmp_path/'job';*_,receipt=evidence(root)
     receipt['terminal']['ActiveState']='inactive'
@@ -220,6 +233,7 @@ def test_retained_terminal_pairs_and_signalled_success_rejected(tmp_path):
         validate_completion(root,operation_id='fake',receipt_sha256=digest(receipt))
 
 
+@pytest.mark.linux_only
 def test_private_creation_mask_requested_and_verified(tmp_path):
     intent,_,observed,_=evidence(tmp_path/'job')
     intent['launch']['creation_mask']='0077'
@@ -232,6 +246,7 @@ def test_private_creation_mask_requested_and_verified(tmp_path):
     observed['UMask']='0077';validate_effective(intent,observed)
 
 
+@pytest.mark.linux_only
 def test_changed_creation_mask_invalidates_receipt(tmp_path):
     root=tmp_path/'job';intent,_,_,receipt=evidence(root)
     intent['launch']['creation_mask']='0077'

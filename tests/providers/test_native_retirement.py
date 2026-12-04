@@ -9,6 +9,8 @@ from providers import codex_account_runtime as runtime
 from providers import codex_runtime_retirement as retirement
 from tests.providers.test_codex_account_runtime import owned
 
+pytestmark = pytest.mark.linux_only
+
 
 def fixture(tmp_path,monkeypatch):
     monkeypatch.setattr(retirement,'qualify',lambda *a,**k:{'policy':retirement.POLICY,'simulated':True})

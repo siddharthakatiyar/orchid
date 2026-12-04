@@ -8,6 +8,8 @@ from providers import codex_trial_authorization as trial
 from tests.providers.test_third_writer_trial import third_fixture, fake_host_launch_observation
 from tests.providers.test_restricted_trial_authorization import intercept, invoke
 
+pytestmark = pytest.mark.linux_only
+
 
 def pair_fixture(tmp_path, monkeypatch):
     *_, op, profile, proofs, baseline = third_fixture(tmp_path, monkeypatch, issue=False)

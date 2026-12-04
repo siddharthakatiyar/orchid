@@ -12,6 +12,7 @@ from execution.process.managed import ManagedJobError, stdin_binding, write_reco
 from execution.process import managed_launcher
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('data', [b'', 'नमस्ते café 🌱\n'.encode(), b'x' * 65536])
 def test_launcher_finite_exact_prompt_eof(tmp_path, data):
     prompt = tmp_path / 'prompt'; prompt.write_bytes(data); prompt.chmod(0o600)
@@ -78,6 +79,7 @@ def test_launcher_tampered_input_never_reaches_target(tmp_path):
     assert not (root / 'stdout.log').exists()
 
 
+@pytest.mark.linux_only
 def test_exec_failure_stays_in_launcher_diagnostics(tmp_path):
     root = tmp_path / 'job'; root.mkdir()
     write_record(root / 'launch.json', {'command': [str(tmp_path / 'missing-executable')],

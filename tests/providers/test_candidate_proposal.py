@@ -207,6 +207,7 @@ def assert_no_candidate(operation):
     assert not operation.request.inputs.git.text('for-each-ref', '--format=%(refname)', 'refs/orchid/candidates/')
 
 
+@pytest.mark.linux_only
 def test_complete_fake_cli_to_real_verified_candidate(tmp_path, monkeypatch):
     operation = prepared(tmp_path, monkeypatch)
     runner = SimulatedRunner()
@@ -245,6 +246,7 @@ def test_invalid_native_path_never_captures_or_finalizes(tmp_path, monkeypatch, 
     assert not (operation.request.inputs.authority / 'captures' / operation.request.source.operation_id).exists()
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('mode', ['wrong_claims','addition','deletion','env'])
 def test_inventory_and_admission_remain_authoritative(tmp_path, monkeypatch, mode):
     operation = prepared(tmp_path, monkeypatch, mode)
@@ -264,6 +266,7 @@ def test_live_gate_stays_closed_even_with_legacy_write_evidence(tmp_path, monkey
     assert_no_candidate(operation)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('mode', ['cancel', 'timeout'])
 def test_running_cancellation_and_timeout_never_capture(tmp_path, monkeypatch, mode):
     operation = prepared(tmp_path, monkeypatch, mode, timeout=.6 if mode == 'timeout' else 3)
@@ -300,6 +303,7 @@ def test_precancel_does_not_spawn(tmp_path, monkeypatch):
     assert not native_dir(operation).exists()
 
 
+@pytest.mark.linux_only
 def test_surviving_owned_writer_blocks_capture(tmp_path, monkeypatch):
     operation = prepared(tmp_path, monkeypatch, 'survivor')
     try:
@@ -316,6 +320,7 @@ def test_surviving_owned_writer_blocks_capture(tmp_path, monkeypatch):
             except ProcessLookupError: pass
 
 
+@pytest.mark.linux_only
 def test_unknown_adapter_result_is_sticky_and_does_not_finalize(tmp_path, monkeypatch):
     operation = prepared(tmp_path, monkeypatch)
     original = operation.adapter._execute_cli
@@ -329,6 +334,7 @@ def test_unknown_adapter_result_is_sticky_and_does_not_finalize(tmp_path, monkey
     assert run_candidate_proposal(operation, checks=CHECKS)['status'] == 'invocation_already_attempted'
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('stage', ['capture','admit','finalize'])
 def test_pipeline_failure_never_redispatches(tmp_path, monkeypatch, stage):
     operation = prepared(tmp_path, monkeypatch)
@@ -342,6 +348,7 @@ def test_pipeline_failure_never_redispatches(tmp_path, monkeypatch, stage):
     assert run_candidate_proposal(operation, checks=CHECKS)['status'] == 'invocation_already_attempted'
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('kind', ['snapshot','source','native','journal','prompt'])
 def test_postproposal_evidence_tampering_blocks_capture(tmp_path, monkeypatch, kind):
     operation = prepared(tmp_path, monkeypatch)
@@ -425,6 +432,7 @@ def test_source_changes_before_spawn_are_rejected(tmp_path, monkeypatch):
     assert not native_dir(operation).exists()
 
 
+@pytest.mark.linux_only
 def test_fake_proposal_cannot_capture_without_required_managed_receipt(tmp_path, monkeypatch):
     """Required intent exists before fake dispatch; zero exit/PGID emptiness cannot satisfy it."""
     operation = prepared(tmp_path, monkeypatch)

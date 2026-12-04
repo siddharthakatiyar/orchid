@@ -121,6 +121,7 @@ def third_fixture(tmp_path, monkeypatch, *, issue=True):
     return first,second,operation,profile,proofs,baseline
 
 
+@pytest.mark.linux_only
 def test_third_public_dispatch_binds_both_policies_and_preserves_old_scopes(tmp_path,monkeypatch):
     first,second,op,profile,proofs,baseline=third_fixture(tmp_path,monkeypatch)
     for _ in range(3):assert dry_run_candidate_proposal(op).status=='ready'
@@ -144,6 +145,7 @@ def test_third_public_dispatch_binds_both_policies_and_preserves_old_scopes(tmp_
     with pytest.raises((ValueError,OSError)):trial.provision_third_trial(op,profile,account_proofs=proofs)
 
 
+@pytest.mark.linux_only
 def test_concurrent_third_issuance(tmp_path,monkeypatch):
     _,_,op,profile,proofs,_=third_fixture(tmp_path,monkeypatch,issue=False)
     def issue(_):
@@ -154,6 +156,7 @@ def test_concurrent_third_issuance(tmp_path,monkeypatch):
     assert len(winners)==1 and dry_run_candidate_proposal(winners[0]).status=='ready'
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('mutation',['runtime','runtime-proof','layout','layout-proof','budget','stop','scope','caller'])
 def test_third_policy_loss_blocks_public_path(tmp_path,monkeypatch,mutation):
     _,_,op,profile,_,_=third_fixture(tmp_path,monkeypatch)
@@ -193,6 +196,7 @@ def test_third_driver_blocks_before_source_or_grant(tmp_path,monkeypatch,blocker
             layout_proof=None if blocker=='missing-layout' else tmp_path/'layout-proof')
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('cancel_at',['before-invoke','before-release','concurrent'])
 def test_third_cancellation_and_concurrent_gateway(tmp_path,monkeypatch,cancel_at):
     import threading
