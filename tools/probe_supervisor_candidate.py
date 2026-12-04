@@ -28,7 +28,7 @@ from tools.probe_managed_proposal import fixture_evidence
 CHECKS=(EDITABLE_UNIT,INDEPENDENT_GREETING)
 
 
-def prepare(root, transport, *, crash_after_state=None, reopen=False):
+def prepare(root, transport, *, crash_after_state=None, reopen=False, task_id="TS-0001"):
     root=Path(root).resolve()
     if reopen:
         from types import SimpleNamespace
@@ -36,7 +36,7 @@ def prepare(root, transport, *, crash_after_state=None, reopen=False):
         fixture=SimpleNamespace(repo=root/'fixture/product',database=root/'fixture/control/orchid.db')
     else:
         root.mkdir(mode=0o700)
-        fixture=create_demo_fixture(root/'fixture')
+        fixture=create_demo_fixture(root/'fixture', task_id=task_id)
         # Preserve the primary checkout while normal integration CAS advances main.
         import subprocess
         subprocess.run(['/usr/bin/git','-C',str(fixture.repo),'checkout','--detach',fixture.base_sha],check=True,capture_output=True)

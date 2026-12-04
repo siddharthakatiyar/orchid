@@ -39,6 +39,10 @@ def invoke_fake(tmp_path,monkeypatch,rows,*,corrupt=None):
     monkeypatch.setattr(module,'verify_qualification',lambda path:'FAKE')
     monkeypatch.setattr(module,'validate_completion',lambda *a,**kw:None)
     write_record(authority/'authorization.json',{'binding':binding if corrupt!='grant' else {'wrong':True},'simulation':True})
+    if corrupt=='account':
+        monkeypatch.setattr(module,'account_identity',lambda:({'simulation':'different account'},'FAKE'))
+    if corrupt=='runtime':
+        monkeypatch.setattr(module,'runtime_identity',lambda:{'simulation':'different runtime'})
     if corrupt=='source':(source/'greeting.py').write_text('unauthorized write')
     if corrupt=='candidate':req=replace(req,worker=replace(worker,candidate_sha='f'*40))
     calls=[]
@@ -83,7 +87,7 @@ def test_readonly_contract_through_adapter_and_gateway(tmp_path,monkeypatch,vari
     if variant in ('valid','finding'):assert result.worker_output.summary.startswith('FAKE')
 
 
-@pytest.mark.parametrize('corrupt',['grant','candidate','source'])
+@pytest.mark.parametrize('corrupt',['grant','candidate','source','account','runtime'])
 def test_no_fake_dispatch_with_wrong_authority_or_source(tmp_path,monkeypatch,corrupt):
     result,calls=invoke_fake(tmp_path,monkeypatch,events(),corrupt=corrupt)
     assert result.outcome.value!='SUCCESS' and calls==[]
