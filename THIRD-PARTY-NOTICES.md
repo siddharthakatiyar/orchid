@@ -21,8 +21,8 @@ directories, and no `LICENSE` or `COPYING` files other than Orchid's own
 - Verification: the PyPI release 0.19.1 lists license `MIT` and the classifier
   `License :: OSI Approved :: MIT License`.
 
-The control-plane loader imports `ruamel.yaml` directly. No other Python
-dependency is declared.
+The control-plane loader imports `ruamel.yaml` directly. No other runtime Python
+dependency is declared (`pytest` is a development dependency only).
 
 ## Codex CLI patches
 
@@ -67,12 +67,27 @@ profile written for the Orchid install prefix:
   pointing at `COPYING`). Those files stay in the external archive.
 - `tools/install_bubblewrap_012.py` installs a previously reviewed binary.
   The binary is not in git.
-- `docs/phase2c2_orchid_bwrap_012.apparmor` is first-party policy text.
+- `docs/phase2c2_orchid_bwrap_012.apparmor` is adapted from the AppArmor
+  project's `bwrap-userns-restrict` profile (see the next section). It is not
+  first-party text.
 
 No Bubblewrap `.c` sources, release tarball, or built `bwrap` binary are in
 this repository. If you distribute a Bubblewrap binary you built with these
 tools, LGPL-2.0-or-later obligations apply to that binary, including offering
 the corresponding source of the version you shipped.
+
+## AppArmor `bwrap-userns-restrict` profile
+
+`docs/phase2c2_orchid_bwrap_012.apparmor` is a derivative of
+`profiles/apparmor/profiles/extras/bwrap-userns-restrict` from the AppArmor
+project (https://gitlab.com/apparmor/apparmor). The changes are the ABI
+version, the profile and include names, the install path, and reworded
+header comments. AppArmor is distributed under the GNU General Public License,
+version 2 or later. The upstream copyright holders' notices apply to this file.
+**The MIT grant in `LICENSE` does not cover this file**; it is provided under
+the upstream terms (GPL-2.0-or-later). The file's first-line header predates
+its installation; Phase 2D2 records it installed and enforced on the
+development host.
 
 ## Included community text
 

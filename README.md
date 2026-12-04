@@ -16,9 +16,9 @@ through a fixed loop:
    and the review agree.
 
 The implementation is Python. State is a SQLite database with one writer, the
-supervisor. The only third-party Python package is `ruamel.yaml==0.19.1`.
+supervisor. The only third-party runtime Python package is `ruamel.yaml==0.19.1`.
 `src/` is about 28,000 lines. The design target is one Ubuntu host: a systemd
-user manager, a patched Bubblewrap installed under `/opt/orchid`, and AppArmor.
+user manager, an unmodified upstream Bubblewrap 0.12.0 build installed under `/opt/orchid`, and AppArmor.
 
 This repository is an early prototype. It is not a release, and it is not a
 multi-tenant service.
@@ -39,7 +39,7 @@ every machine can repeat the native runs.
 | --- | --- |
 | Mock worker and mock reviewer take a disposable greeting fixture from a frozen ticket to `DONE`, including an exact fast-forward. | [`docs/TRUTH_SLICE_REPORT.md`](docs/TRUTH_SLICE_REPORT.md) |
 | The same slice runs from configuration profiles `mock_a` and `mock_b`. | [`docs/PHASE1D2_PROFILE_CUTOVER_REPORT.md`](docs/PHASE1D2_PROFILE_CUTOVER_REPORT.md) |
-| Offline candidate lifecycle, contained checks, and a patched Bubblewrap 0.12.0 helper on the development Ubuntu host. The helper was built, then installed by the owner, with a dedicated AppArmor profile. | [`docs/PHASE2C2_PATCHED_BUBBLEWRAP_BUILD_REPORT.md`](docs/PHASE2C2_PATCHED_BUBBLEWRAP_BUILD_REPORT.md), [`docs/PHASE2C2_PATCHED_BUBBLEWRAP_INSTALL_HANDOFF.md`](docs/PHASE2C2_PATCHED_BUBBLEWRAP_INSTALL_HANDOFF.md), [`docs/PHASE2C2_SUPERVISOR_CANDIDATE_COMPLETION_REPORT.md`](docs/PHASE2C2_SUPERVISOR_CANDIDATE_COMPLETION_REPORT.md) |
+| Offline candidate lifecycle, contained checks, and a rebuilt (unmodified upstream) Bubblewrap 0.12.0 helper on the development Ubuntu host. The helper was built in Phase 2C2, then installed by the owner with a dedicated AppArmor profile and qualified (38/38) in Phase 2D2. | [`docs/PHASE2C2_PATCHED_BUBBLEWRAP_BUILD_REPORT.md`](docs/PHASE2C2_PATCHED_BUBBLEWRAP_BUILD_REPORT.md), [`docs/PHASE2C2_PATCHED_BUBBLEWRAP_INSTALL_HANDOFF.md`](docs/PHASE2C2_PATCHED_BUBBLEWRAP_INSTALL_HANDOFF.md), [`docs/PHASE2C2_SUPERVISOR_CANDIDATE_COMPLETION_REPORT.md`](docs/PHASE2C2_SUPERVISOR_CANDIDATE_COMPLETION_REPORT.md), [`docs/PHASE2D2_CURRENT_HOST_QUALIFICATION_AND_LIVE_READINESS_REPORT.md`](docs/PHASE2D2_CURRENT_HOST_QUALIFICATION_AND_LIVE_READINESS_REPORT.md) |
 | A real Codex implementation was supervised. The following real OpenCode review returned output the read-only adapter rejected. That candidate stayed `BLOCKED`. | [`docs/PHASE2D3_3_CODE_MODE_HOST_AND_REAL_IMPLEMENTATION_REPORT.md`](docs/PHASE2D3_3_CODE_MODE_HOST_AND_REAL_IMPLEMENTATION_REPORT.md), [`docs/PHASE2D4_INDEPENDENT_REAL_REVIEW_AND_DONE_REPORT.md`](docs/PHASE2D4_INDEPENDENT_REAL_REVIEW_AND_DONE_REPORT.md) |
 | Review-only continuation and a full offline suite (1,500 passed) on the qualified host's Python 3.14. | [`docs/PHASE2D4_2_REVIEW_ONLY_CONTINUATION_REPORT.md`](docs/PHASE2D4_2_REVIEW_ONLY_CONTINUATION_REPORT.md) |
 | Durable supervisor lifecycle. Synthetic provider responses, on persistent storage, reached `DONE`. The latest status report is Phase 2D4.3. | [`docs/PHASE2D4_3_DURABLE_LIFECYCLE_READINESS_REPORT.md`](docs/PHASE2D4_3_DURABLE_LIFECYCLE_READINESS_REPORT.md) |
@@ -164,5 +164,6 @@ is the tree that exists.
 
 ## License
 
-MIT. See [`LICENSE`](LICENSE). Third-party terms are in
-[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
+MIT. See [`LICENSE`](LICENSE). Files adapted from other projects keep their
+upstream terms and are listed in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)
+(notably the AppArmor profile, GPL-2.0-or-later).
