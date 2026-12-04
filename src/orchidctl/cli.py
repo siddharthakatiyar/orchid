@@ -35,6 +35,14 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
     common = _common()
 
+    init = commands.add_parser(
+        "init", parents=[common], help="create or vet the durable root (mode 0700) and its state database"
+    )
+    init.add_argument(
+        "--fix-permissions", action="store_true",
+        help="narrow the root's mode to 0700 if you own it (never changes ownership or follows symlinks)",
+    )
+
     submit = commands.add_parser("submit", parents=[common], help="submit a task_submission document")
     submit.add_argument("task", help="path to a JSON file, '-' for stdin, or an inline JSON object")
 
@@ -130,6 +138,17 @@ def _read_submission(argument: str) -> Any:
         return json.loads(text)
     except json.JSONDecodeError as error:
         raise CliError("invalid_json", f"submission is not valid JSON: {error.msg} (line {error.lineno})", service.EXIT_INVALID) from None
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    result = service.init_root(args.root, fix_permissions=args.fix_permissions)
+    if args.json:
+        _out(_dump({"schema_version": service.schema.SCHEMA_VERSION, **result}))
+    else:
+        verb = "created" if result["created"] else ("fixed permissions of" if result["fixed"] else "verified")
+        _out(f"{verb} durable root {result['resolved']} (mode {result['mode']})")
+        _out(f"state database: {result['database']}")
+    return service.EXIT_OK
 
 
 def _cmd_submit(ctx: Context, args: argparse.Namespace) -> int:
@@ -257,6 +276,8 @@ def _report(error: CliError, as_json: bool) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.command == "init":  # runs before any state is opened, and may repair the root
+            return _cmd_init(args)
         ctx = service.open_context(args.root, args.db)
         return _COMMANDS[args.command](ctx, args)
     except CliError as error:

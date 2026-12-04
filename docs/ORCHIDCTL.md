@@ -11,9 +11,11 @@ schema are read from the repository's `migrations/` and `contracts/` directories
 
 ## Durable root
 
-State and mirrors live under one private root: `--root`, else `$ORCHID_HOME`, else `~/.orchid` (home from
-the passwd database, not `$HOME`). It is created with mode `0700`; a root that is group- or world-writable
-is refused (exit 6) with the `chmod` to run.
+State and mirrors live under one private root: `--root`, else `$ORCHID_HOME`, else `root:` in the host config,
+else `~/.orchid`. It is created with mode `0700` and vetted on every start: owned by you, mode `0700` or tighter,
+no unexpected symlink, not on a temporary or memory-backed filesystem, no replaceable ancestor. A root that fails
+is refused (exit 6) with the reason and the remedy. `orchidctl init --fix-permissions` repairs a loose mode. See
+[DURABLE_ROOT.md](DURABLE_ROOT.md).
 
 ```
 ~/.orchid/
@@ -28,6 +30,7 @@ Every command accepts `--json`, `--root` and `--db`.
 
 | Command | What it does | `--json` document |
 | --- | --- | --- |
+| `init [--fix-permissions]` | Create or vet the durable root and migrate the state database. | `root` (extension) |
 | `submit <file\|-\|json>` | Validate a `task_submission`, fetch the mirror, verify the base, persist a `READY` task. | `task` |
 | `status <task_id>` | Current state, attempts, gates, candidate. | `task` |
 | `events <task_id> [--since CURSOR] [--follow]` | The task's event log. | `event_page` (one per line with `--follow`) |
