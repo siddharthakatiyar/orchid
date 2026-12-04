@@ -1,0 +1,44 @@
+name: Feature
+description: A proposed capability, with the design doc or phase report it belongs to
+title: "feat: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Propose a change to Orchid. This tree is an early prototype under active development. Prefer an addition that preserves the current supervisor contracts.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What cannot be done today, and who hits that limit.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The behavior you want. Point at a design document or phase report when one already covers it.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Supervisor loop
+        - Providers and sandbox
+        - State and git
+        - Documentation
+        - Tests or CI
+        - Planned integration
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I have read the status section in README.md and this request matches the current prototype or is clearly marked as planned.
+          required: true

@@ -1,0 +1,37 @@
+name: Bug report
+description: A defect in the control plane, its tests, or its documented behavior
+title: "bug: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe a defect in this repository. Leave out secrets, credentials, home-directory paths, account identifiers, and session identifiers. Security vulnerabilities belong in private reporting (see SECURITY.md), not in this form.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what you observed.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Commands and inputs that show the failure. Prefer the offline demo or a focused pytest command.
+      render: text
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Python version, operating system, and git commit. Say whether this was the offline demo or a host-qualified native run.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a security report.
+          required: true

@@ -1,0 +1,22 @@
+[project]
+name = "orchid"
+version = "0.0.0"
+description = "Local-first control plane that supervises coding agents through a deterministic loop"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Siddhartha Katiyar" }]
+dependencies = ["ruamel.yaml==0.19.1"]
+
+[project.urls]
+Repository = "https://github.com/siddharthakatiyar/orchid"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests"]

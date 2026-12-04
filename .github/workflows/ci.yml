@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.14"]
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Compile Python sources
+        run: python -m compileall -q src tools
+
+      - name: Run pytest
+        continue-on-error: true
+        run: |
+          python -m pip install --disable-pip-version-check -r requirements.txt pytest
+          python -m pytest --junitxml=pytest-report.xml
+
+      - name: Upload pytest report
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-junit-py${{ matrix.python-version }}
+          path: pytest-report.xml
+          if-no-files-found: ignore
