@@ -396,10 +396,10 @@ class ThreadView:
             self.instance_id = thread.get("providerInstanceId", self.instance_id)
         for key, store in (("runs", self.runs), ("attempts", self.attempts), ("runtimeRequests", self.requests),
                            ("requests", self.requests), ("nodes", self.nodes)):
-            for item in projection.get(key) or []:
+            for item in _items(projection.get(key)):
                 if isinstance(item, Mapping) and isinstance(item.get("id"), str):
                     store[item["id"]] = dict(item)
-        for item in projection.get("providerTurns") or []:
+        for item in _items(projection.get("providerTurns")):
             self._turn(item)
 
     def _turn(self, item: Any) -> None:
@@ -441,3 +441,8 @@ class ThreadView:
     def pending_requests(self) -> list[dict[str, Any]]:
         return [dict(req) for req in self.requests.values() if req.get("status") == "pending"]
 
+
+def _items(value: Any) -> list[Any]:
+    """A projection list field, or nothing when the server sent some other shape."""
+
+    return value if isinstance(value, list) else []

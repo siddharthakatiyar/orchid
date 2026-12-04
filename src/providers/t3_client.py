@@ -97,7 +97,10 @@ class T3Client:
                 except ValueError:
                     continue
                 for frame in frames if isinstance(frames, list) else [frames]:
-                    await self._dispatch(frame)
+                    try:
+                        await self._dispatch(frame)
+                    except (AttributeError, TypeError, ValueError, KeyError):
+                        continue  # a malformed frame is ignored; it must not close every stream
         except Exception:
             pass
         finally:
@@ -116,7 +119,8 @@ class T3Client:
         if queue is None:
             return
         if tag == "Chunk":
-            for value in frame.get("values") or []:
+            values = frame.get("values")
+            for value in values if isinstance(values, list) else []:
                 queue.put_nowait(("value", value))
             await self._send(ack_frame(request_id))
         elif tag == "Exit":

@@ -128,3 +128,28 @@ def test_descriptors_load_from_config_and_validate():
     with pytest.raises(ContractValidationError):
         parse_t3_config({"t3": {"url": "ws://h/ws", "project_id": "p", "instances": [
             {"instance_id": "x", "provider_family": "y", "models": ["m"], "approval_support": ["yolo"]}]}})
+
+
+def test_malformed_projection_lists_are_ignored_not_fatal():
+    view = proto.ThreadView()
+    view.ingest_projection({"thread": {"runtimeMode": "approval-required"}, "runs": 5, "attempts": "x",
+                            "runtimeRequests": {"a": 1}, "nodes": None, "providerTurns": 7})
+    assert view.runtime_mode == "approval-required" and view.runs == {} and view.turns == {}
+
+
+def test_malformed_chunk_values_do_not_close_the_connection():
+    import asyncio
+
+    from providers.t3_client import T3Client
+
+    client = T3Client.__new__(T3Client)
+    queue: asyncio.Queue = asyncio.Queue()
+    client._queues = {"r1": queue}
+    sent: list = []
+
+    async def fake_send(frame):
+        sent.append(frame)
+
+    client._send = fake_send
+    asyncio.run(client._dispatch({"_tag": "Chunk", "requestId": "r1", "values": 5}))
+    assert queue.empty() and sent  # nothing queued, the chunk is still acknowledged
