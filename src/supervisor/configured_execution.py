@@ -205,6 +205,8 @@ class ConfiguredExecutionService:
         self._invocation_id_generator = invocation_id_generator
         self._credential_source = credential_source
         self._process_environment = MappingProxyType(dict(process_environment))
+        # Optional live overlay (see supervisor.provider_wait); None keeps ``availability`` as is.
+        self.availability_overlay: Callable[[AvailabilityView], AvailabilityView] | None = None
 
     @property
     def runtime_limits(self) -> Any:
@@ -249,10 +251,15 @@ class ConfiguredExecutionService:
         routing_request: ExecutionRoutingRequest,
         execution_local_environment: Mapping[str, str] | None = None,
     ) -> PreparationResult:
+        availability = (
+            self.availability_overlay(self.availability)
+            if self.availability_overlay is not None
+            else self.availability
+        )
         selected = resolve_execution_target(
             self.resolved.config,
             routing_request,
-            self.availability,
+            availability,
             self.adapter_capabilities,
         )
         if isinstance(selected, RouteExhaustedDecision):
@@ -276,7 +283,7 @@ class ConfiguredExecutionService:
                 self.resolved,
                 routing_request,
                 selected,
-                self.availability,
+                availability,
                 invocation_id=invocation_id,
                 created_at=_created_at(self._clock),
             )

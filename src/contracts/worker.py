@@ -16,6 +16,8 @@ from threading import Event
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
+from .limits import LimitSignal
+
 CONTRACT_VERSION = "1"
 WORKER_OUTPUT_SCHEMA = "worker_output/v1"
 
@@ -281,6 +283,7 @@ class ProviderExecutionResult:
     stdout_path: Path | None = None
     stderr_path: Path | None = None
     usage: ProviderUsage = field(default_factory=ProviderUsage)
+    limit_signal: LimitSignal | None = None
 
     @property
     def succeeded(self) -> bool:

@@ -431,8 +431,9 @@ def test_legacy_metadata_is_explicitly_unresolved_and_never_redispatchable():
     assert result.automatic_redispatch_allowed is False
 
 
-def test_no_database_migration_was_added():
-    assert [path.name for path in sorted((ROOT / "migrations").glob("*.sql"))] == [
-        "0001_persistent_state.sql",
-        "0002_truth_slice.sql",
-    ]
+def test_snapshot_work_added_no_database_migration():
+    # Guards the snapshot work only: migration 0003 belongs to the provider availability tracker
+    # and 0001/0002 must stay byte-for-name stable as the history this feature builds on.
+    names = [path.name for path in sorted((ROOT / "migrations").glob("*.sql"))]
+    assert names[:2] == ["0001_persistent_state.sql", "0002_truth_slice.sql"]
+    assert names[2:] == ["0003_provider_availability.sql"]

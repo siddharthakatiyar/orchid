@@ -8,8 +8,9 @@ import time
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
+from contracts import LimitSignal, signal_from_fields
 from contracts import (
     AdapterIdentity,
     CancellationToken,
@@ -36,7 +37,9 @@ class DeterministicMockProvider:
         *,
         process_runner: LocalProcessRunner | None = None,
         plan: Mapping[str, Any] | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
+        self._clock = clock or (lambda: datetime.now(UTC))
         self._identity = AdapterIdentity(name, provider_org, "mock/v1", frozenset({"cheap", "strong"}), {"cheap": model, "strong": model})
         self._process_runner = process_runner
         self._configured_plan = None if plan is None else deepcopy(dict(plan))
@@ -81,6 +84,7 @@ class DeterministicMockProvider:
             stdout_path: Path | None = None,
             stderr_path: Path | None = None,
             structured_output_path: Path | None = None,
+            limit_signal: LimitSignal | None = None,
         ) -> RawAdapterOutcome:
             termination_signal = (
                 -exit_code if exit_code is not None and exit_code < 0 else None
@@ -93,6 +97,7 @@ class DeterministicMockProvider:
                 termination_signal=termination_signal,
                 timed_out=status is AdapterStatus.TIMED_OUT,
                 cancelled=status is AdapterStatus.CANCELLED,
+                limit_signal=limit_signal,
                 stdout_artifact=(
                     AdapterArtifact(stdout_path) if stdout_path is not None else None
                 ),
@@ -146,7 +151,13 @@ class DeterministicMockProvider:
             failure_reason = plan.get("failure_reason", "mocked_failure")
             if not isinstance(failure_reason, str) or not failure_reason.replace("_", "").isalnum():
                 failure_reason = "mocked_failure"
-            return raw(status, safe_error_code=failure_reason.lower())
+            limit_signal = None
+            if status in {AdapterStatus.RATE_LIMITED, AdapterStatus.CAPACITY_EXHAUSTED}:
+                # Fixture-only: ``retry_at`` / ``retry_after_seconds`` / ``limit_message`` /
+                # ``limit_kind`` in the plan stand in for what a real adapter would parse from
+                # the provider (see contracts.limits). Relative values use the mock's clock.
+                limit_signal = signal_from_fields(plan, self._clock())
+            return raw(status, safe_error_code=failure_reason.lower(), limit_signal=limit_signal)
         writes = plan.get("writes", {})
         if not isinstance(writes, Mapping):
             return raw(AdapterStatus.INVALID_OUTPUT, safe_error_code="mock_writes_not_object")

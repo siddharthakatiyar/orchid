@@ -39,10 +39,12 @@ from contracts import (
     validate_task_repository,
     validate_worker_output,
 )
+from contracts.limits import LimitKind, LimitSignal
 from execution.process import LocalProcessRunner
 from git.worktree import WorktreeManager
 from providers import DeterministicMockProvider, ProviderGateway, ProviderRegistry
 from state import ClaimUnavailableError, InvalidTransitionError, NotFoundError, StateStore, TaskState
+from state.availability import DEFAULT_ACCOUNT, AvailabilityStore
 
 from .context import ContextBuilder
 from .configured_execution import (
@@ -51,6 +53,7 @@ from .configured_execution import (
     selected_target_from_snapshot,
 )
 from .integration import DeterministicIntegrator
+from .provider_wait import build_live_availability_view
 from .verification import DeterministicVerifier
 
 
@@ -160,6 +163,12 @@ class TruthSliceSupervisor:
         self.implementation_plan = dict(implementation_plan or {})
         self.review_plan = dict(review_plan or {"summary": "No blocking findings.", "findings": []})
         self.configured_execution = configured_execution
+        # Live provider availability. The clock is replaceable (``self.availability.clock``).
+        self.availability = AvailabilityStore(store)
+        if configured_execution is not None and configured_execution.availability_overlay is None:
+            configured_execution.availability_overlay = (
+                lambda base: build_live_availability_view(base, self.availability)
+            )
         self.offline_candidate = offline_candidate
         self._owned_thread = None
         if offline_candidate is not None:
@@ -541,6 +550,9 @@ class TruthSliceSupervisor:
         if self.store.get_task(task_id)["state"] == TaskState.CANCELLED.value:
             return "STOP_ALL"
         if normalized["status"] != "succeeded" or worker_output is None:
+            parked = self._park_for_provider_limit(task, normalized, artifact)
+            if parked is not None:
+                return parked
             if self.configured_execution is not None:
                 return self._block(
                     task,
@@ -1569,6 +1581,11 @@ class TruthSliceSupervisor:
                 "execution_id": request.worker.execution_id,
                 "invocation_id": request.invocation_id,
                 "snapshot_id": snapshot.snapshot_id,
+                **(
+                    {"provider": normalized["provider"], "limit_signal": normalized["limit_signal"]}
+                    if "limit_signal" in normalized
+                    else {}
+                ),
             },
         )
         execution = self._execution_by_external_id(
@@ -1700,6 +1717,13 @@ class TruthSliceSupervisor:
             evidence=[self._artifact_evidence(artifact, "execution_result")],
             details=payload,
         )
+        waits: list[tuple[str, str]] = []
+        if target is TaskState.PROVIDER_WAIT:
+            # The route is exhausted: if the tracker knows which providers are limited, the
+            # reconciler can wake this task when they recover. Registered before the transition,
+            # so a crash in between leaves a RUNNING task with a wait row, never the reverse.
+            self._observe_attempt_limits(task_id)
+            waits = self.availability.register_waits_for_unavailable(task_id)
         transitioned = self.store.transition_task(
             task_id,
             target,
@@ -1711,7 +1735,107 @@ class TruthSliceSupervisor:
             self.store.finish_action(action['idempotency_key'], status='failed', details={'outcome': 'STOP_ALL'})
             return 'STOP_ALL'
         self.store.finish_action(action["idempotency_key"])
+        if waits:
+            self.availability.append_task_event(
+                task_id, "provider_wait", actor="supervisor",
+                evidence=[self._artifact_evidence(artifact, "execution_result")],
+                details={
+                    "cause": "route_exhausted",
+                    "waiting_on": [
+                        {
+                            "provider": p,
+                            "account": a,
+                            "status": record.status.value,
+                            "retry_at": record.to_dict()["retry_at"],
+                            "next_probe_at": record.to_dict()["next_probe_at"],
+                        }
+                        for p, a in waits
+                        for record in [self.availability.get(p, a)]
+                    ],
+                },
+            )
         self._after_transition(target)
+        return reason
+
+    def _observe_attempt_limits(self, task_id: str) -> None:
+        """Feed the current attempt's stored provider-limit result into the availability tracker.
+
+        In configured execution a limit is first persisted as an ordinary failed execution result
+        and only then (once routing has no other candidate) surfaces as route exhaustion. Idempotent
+        per result artifact. Only the current attempt's results count, so an older limit is never
+        replayed over a newer observation.
+        """
+
+        attempts = self.store.get_task(task_id)["attempts"]
+        if not attempts:
+            return
+        execution_id = self._implementation_execution_id(task_id, int(attempts[-1]["attempt_number"]))
+        limited = [
+            artifact
+            for artifact in self.store.list_artifacts(task_id)
+            if artifact["kind"] == "execution_result"
+            and artifact["payload"].get("execution_id") == execution_id
+            and "limit_signal" in artifact["payload"]
+        ]
+        if limited:
+            artifact = limited[-1]
+            self.availability.observe_limit(
+                str(artifact["payload"]["provider"]),
+                LimitSignal.from_dict(artifact["payload"]["limit_signal"]),
+                account=DEFAULT_ACCOUNT,
+                observation_key=str(artifact["id"]),
+            )
+
+    def _park_for_provider_limit(
+        self,
+        task: Mapping[str, Any],
+        normalized: Mapping[str, Any],
+        artifact: Mapping[str, Any],
+    ) -> str | None:
+        """Turn a provider limit into ``RUNNING -> PROVIDER_WAIT``; ``None`` if this is not one.
+
+        Records the limit in the availability tracker first, then the wait, then the transition.
+        Each step is idempotent for the same execution result, so a crash anywhere in between is
+        repaired by the normal restart path replaying the stored result. The attempt does not
+        consume a task retry. Review-only continuation never parks (no writer scheduling).
+        """
+
+        if normalized.get("failure_kind") != "provider_quota" or "limit_signal" not in normalized:
+            return None
+        task_id = str(task["task_id"])
+        if self.store.review_continuation(task_id) is not None:
+            return None
+        current = self.store.get_task(task_id)["state"]
+        if current == TaskState.CANCELLED.value:
+            return "STOP_ALL"
+        if current != TaskState.RUNNING.value:
+            return None
+        provider = str(normalized["provider"])
+        signal = LimitSignal.from_dict(normalized["limit_signal"])
+        record = self.availability.observe_limit(
+            provider, signal, account=DEFAULT_ACCOUNT, observation_key=str(artifact["id"])
+        )
+        self.availability.register_wait(task_id, provider, DEFAULT_ACCOUNT)
+        reason = f"provider_wait:{provider}:{record.status.value}"
+        evidence = [self._artifact_evidence(artifact, "execution_result")]
+        transitioned = self.store.transition_task(
+            task_id, TaskState.PROVIDER_WAIT, evidence=evidence, reason=reason, unless_stopped=True
+        )
+        if transitioned["state"] != TaskState.PROVIDER_WAIT.value:
+            return "STOP_ALL"
+        self.availability.append_task_event(
+            task_id, "provider_wait", actor="supervisor", evidence=evidence,
+            details={
+                "provider": provider,
+                "account": DEFAULT_ACCOUNT,
+                "status": record.status.value,
+                "limit_kind": signal.kind.value,
+                "retry_at": record.to_dict()["retry_at"],
+                "next_probe_at": record.to_dict()["next_probe_at"],
+                "source": signal.source,
+            },
+        )
+        self._after_transition(TaskState.PROVIDER_WAIT)
         return reason
 
     def _handle_uncertain_invocation(
@@ -1925,6 +2049,15 @@ class TruthSliceSupervisor:
         report_hash = self.verifier.file_sha256(report_path) if report_path.is_file() else None
         observed_head = output.head_sha if output is not None else None
         audit = result.audit if result is not None else None
+        limit_signal = None
+        if failure_kind == "provider_quota" and result is not None:
+            limit_signal = result.limit_signal or LimitSignal(
+                LimitKind.RATE_LIMIT
+                if result.outcome is NormalizedOutcome.RATE_LIMITED
+                else LimitKind.USAGE_WINDOW,
+                None,
+                "adapter_status",
+            )
         started_at = audit.started_at if audit else datetime.now(UTC).isoformat().replace("+00:00", "Z")
         finished_at = audit.finished_at if audit and audit.finished_at else datetime.now(UTC).isoformat().replace("+00:00", "Z")
         return {
@@ -1961,6 +2094,7 @@ class TruthSliceSupervisor:
                 "provider_reported": False if result is None else result.usage.provider_reported,
             },
             "recovered": recovered,
+            **({"limit_signal": limit_signal.to_dict()} if limit_signal is not None else {}),
         }
 
     def _validate_findings(
