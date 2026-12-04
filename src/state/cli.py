@@ -5,8 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
+from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from supervisor.provider_wait import TickReport
 
 from .store import StateStore, StateStoreError
 
@@ -57,12 +62,30 @@ def _parser() -> argparse.ArgumentParser:
     transition.add_argument("--reason")
     transition.add_argument("--actor", default="supervisor")
 
+    subcommands.add_parser(
+        "provider-wait-tick",
+        help="run one PROVIDER_WAIT reconcile pass (idempotent; safe from cron/launchd)",
+    )
+
     events = subcommands.add_parser("event-list", help="list immutable events")
     events.add_argument("--task")
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def _provider_wait_tick(store: StateStore, clock: Callable[[], datetime] | None) -> dict[str, Any]:
+    from supervisor.provider_wait import ProviderWaitReconciler, RetryAtElapsedProber
+
+    from .availability import AvailabilityStore
+
+    mode = store.get_control_mode()["mode"]
+    if mode != "RUNNING":  # PAUSED / STOPPED: do nothing, not even crash recovery
+        return {**asdict(TickReport(skipped=f"control_mode:{mode}")), "recovered": []}
+    reconciler = ProviderWaitReconciler(AvailabilityStore(store, clock=clock), RetryAtElapsedProber())
+    recovered = reconciler.recover()
+    return {**asdict(reconciler.tick()), "recovered": recovered}
+
+
+def main(argv: list[str] | None = None, *, clock: Callable[[], datetime] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         store = StateStore(args.db)
@@ -100,6 +123,8 @@ def main(argv: list[str] | None = None) -> int:
                 reason=args.reason,
                 actor=args.actor,
             )
+        elif args.command == "provider-wait-tick":
+            result = _provider_wait_tick(store, clock)
         elif args.command == "event-list":
             result = store.list_events(task_id=args.task)
         else:  # pragma: no cover - argparse keeps this unreachable.

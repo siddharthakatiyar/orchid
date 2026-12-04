@@ -93,6 +93,22 @@ class RawOutcomeProber:
         )
 
 
+class RetryAtElapsedProber:
+    """Prober for providers with no balance or probe endpoint (roadmap 7.4).
+
+    The probe is the next real attempt: once the reconciler is allowed to probe at all (never before
+    ``retry_at``, enforced by ``AvailabilityStore.begin_probe``), this reports the provider as
+    available and releases the task to ``READY``. If the real attempt hits the limit again, the
+    supervisor re-parks it with the new signal. It makes no network call and costs nothing.
+    """
+
+    def has_balance_endpoint(self, provider: str) -> bool:
+        return False
+
+    def probe(self, provider: str, account: str) -> ProbeOutcome:
+        return ProbeOutcome(ProbeResult.OK, detail={"prober": "retry_at_elapsed"})
+
+
 @dataclass
 class TickReport:
     skipped: str | None = None
@@ -288,6 +304,7 @@ __all__ = [
     "ProviderProber",
     "ProviderWaitReconciler",
     "RawOutcomeProber",
+    "RetryAtElapsedProber",
     "TickReport",
     "build_live_availability_view",
 ]

@@ -75,8 +75,29 @@ token bucket per key (default burst 2, one more every 30 s), as `PROVIDER_WAIT -
 that was cancelled or moved while waiting is not resurrected. A `resume` callback can drive the
 supervisor for released tasks. `recover()` abandons probes that a crash left unfinished.
 
+## Driving it: `provider-wait-tick`
+
+Nothing runs `tick()` on its own; an operator command does. `RetryAtElapsedProber` is the prober for
+providers with no balance or probe endpoint: once `begin_probe` allows a probe (never before
+`retry_at`), it reports the provider available, so the next real attempt is the probe.
+
+```
+python -m state.cli --db /path/to/state.db provider-wait-tick
+```
+
+It runs `recover()` once, then `tick()` once, and prints the `TickReport` as JSON (plus a `recovered`
+list). It is idempotent and safe to run every minute. When the control mode is `PAUSED` or `STOPPED` it
+does nothing and reports `"skipped": "control_mode:<MODE>"`. Released tasks are `READY`; re-run the
+supervisor for them, exactly as for `RETRYABLE` tasks.
+
+```
+# cron (PYTHONPATH=src, from the repo root)
+* * * * * cd /path/to/orchid && PYTHONPATH=src uv run --frozen python -m state.cli --db /path/to/state.db provider-wait-tick >> tick.log 2>&1
+# launchd: a LaunchAgent with StartInterval 60 and the same ProgramArguments
+```
+
 ## Not implemented here
 
 Auth-expired and spend-cap states, review-stage parking, rotation between accounts, a real prober
-for live providers (`RawOutcomeProber` adapts any adapter call), and a daemon loop that calls
-`tick()`.
+for providers that do have a probe endpoint (`RawOutcomeProber` adapts any adapter call), and a
+long-running daemon loop (use the command above from cron or launchd).

@@ -20,6 +20,9 @@ code.
   a reconciler that resumes parked tasks after the reset with no human action, never probes
   before `retry_at`, and follows the documented polling and backoff policy. Tested with the
   mock provider and a fake clock (`docs/PROVIDER_AVAILABILITY.md`).
+- `provider-wait-tick` state CLI command and `RetryAtElapsedProber`: an idempotent, control-mode-aware
+  pass that releases `PROVIDER_WAIT` tasks to `READY` once `retry_at` has elapsed, drivable from
+  cron or launchd.
 - Design baseline: architecture, task state machine, process model, security
   model, repository layout, and implementation plan. Index:
   `docs/README.md`.
