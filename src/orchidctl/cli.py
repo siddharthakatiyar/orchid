@@ -70,6 +70,15 @@ def build_parser() -> argparse.ArgumentParser:
     resume = commands.add_parser("resume", parents=[common], help="resume the supervisor (global control mode)")
     resume.add_argument("--reason")
 
+    recover = commands.add_parser(
+        "recover", parents=[common],
+        help="reconcile tasks, jobs and worktrees with what survived a reboot or crash (idempotent)",
+    )
+    recover.add_argument(
+        "--log-root", action="append",
+        help="directory holding <execution-id>/process.json journals (repeatable; default <root>/journals and <root>/logs)",
+    )
+
     commands.add_parser("provider-wait-tick", parents=[common], help="run one PROVIDER_WAIT reconcile pass")
     return parser
 
@@ -225,6 +234,24 @@ def _cmd_cancel(ctx: Context, args: argparse.Namespace) -> int:
     return service.EXIT_OK if result["accepted"] else service.EXIT_REFUSED
 
 
+def _cmd_recover(ctx: Context, args: argparse.Namespace) -> int:
+    report = service.recover(ctx, args.log_root)
+    if args.json:
+        _out(_dump({"schema_version": service.schema.SCHEMA_VERSION, **report}))
+    else:
+        rebooted = {True: "yes", False: "no", None: "unknown"}[report["rebooted"]]
+        _out(f"rebooted: {rebooted}")
+        for task in report["tasks"]:
+            _out(f"task {task['task_id']}: {task['action']} ({task['from_state']} -> {task['to_state']}) {task['reason']}")
+        for tree in report["worktrees"]:
+            _out(f"worktree {tree['execution_id']}: {tree['action']} ({tree['reason']})")
+        for error in report["errors"]:
+            _out(f"error: {error}")
+        if not (report["tasks"] or report["worktrees"] or report["errors"]):
+            _out("nothing to reconcile")
+    return service.EXIT_ERROR if report["errors"] else service.EXIT_OK
+
+
 def _control(mode: str) -> Callable[[Context, argparse.Namespace], int]:
     def run(ctx: Context, args: argparse.Namespace) -> int:
         result = service.set_control(ctx, mode, reason=args.reason)
@@ -257,6 +284,7 @@ _COMMANDS: dict[str, Callable[[Context, argparse.Namespace], int]] = {
     "cancel": _cmd_cancel,
     "pause": _control("PAUSED"),
     "resume": _control("RUNNING"),
+    "recover": _cmd_recover,
     "provider-wait-tick": _cmd_tick,
 }
 

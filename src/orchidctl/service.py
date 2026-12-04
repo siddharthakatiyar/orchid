@@ -33,7 +33,6 @@ from host.root import (
     RootReport,
     check_root,
     ensure_layout,
-    fix_layout_permissions,
     load_host_root_setting,
     resolve_root,
 )
@@ -91,8 +90,6 @@ def _vet_root(root: str | Path | None, *, create: bool, fix_permissions: bool = 
         report = check_root(path, create=create, fix_permissions=fix_permissions, allow_ephemeral=explicit)
         if create:
             ensure_layout(report.resolved)
-            if fix_permissions:
-                fix_layout_permissions(report.resolved)
         return report
     except RootError as error:
         raise CliError(error.code, str(error), EXIT_ROOT) from None
@@ -121,6 +118,19 @@ def open_context(root: str | Path | None = None, db: str | Path | None = None) -
     except (OSError, sqlite3.Error, StateStoreError) as error:
         raise CliError("state_unusable", f"cannot open state database {database}: {error}", EXIT_ROOT) from None
     return Context(root=path, store=store, mirrors=MirrorStore(path))
+
+
+# --- recover --------------------------------------------------------------------------------
+
+
+def recover(ctx: Context, log_roots: list[str] | None = None) -> dict[str, Any]:
+    """``orchidctl recover``: reconcile durable state with what survived a reboot or crash."""
+
+    from supervisor.recovery import recover_after_restart
+
+    roots = [Path(item) for item in (log_roots or [])] or [ctx.root / "journals", ctx.root / "logs"]
+    report = recover_after_restart(ctx.store, log_roots=roots, boot_marker=ctx.root / "state" / "boot.json")
+    return report.to_json()
 
 
 # --- submit ---------------------------------------------------------------------------------

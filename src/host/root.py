@@ -240,25 +240,25 @@ def check_root(
 
 
 def ensure_layout(root: str | os.PathLike[str]) -> dict[str, Path]:
-    """Create the standard subdirectories (``0700``) under an already vetted root."""
+    """Create the standard subdirectories (``0700``) under an already vetted root.
+
+    Subdirectories are only reachable through the private root, so a looser mode on one that an earlier
+    version created (``state/`` was made with the default umask) is narrowed in place rather than refused.
+    A symlinked or foreign-owned subdirectory is refused.
+    """
 
     base = Path(root)
     paths: dict[str, Path] = {}
     for name in LAYOUT:
         child = base / name
         child.mkdir(mode=0o700, exist_ok=True)
-        if child.is_symlink() or stat.S_IMODE(child.stat().st_mode) & 0o077:
+        info = child.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
             raise RootError(
                 "root_layout_unsafe",
-                f"{child} must be a real directory with mode 0700; run: orchidctl init --fix-permissions",
-                fixable=not child.is_symlink(),
+                f"{child} must be a real directory owned by the current user (not a symlink)",
             )
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            os.chmod(child, stat.S_IMODE(info.st_mode) & 0o700)
         paths[name] = child
     return paths
-
-
-def fix_layout_permissions(root: str | os.PathLike[str]) -> None:
-    for name in LAYOUT:
-        child = Path(root) / name
-        if child.is_dir() and not child.is_symlink() and child.stat().st_uid == os.getuid():
-            os.chmod(child, stat.S_IMODE(child.stat().st_mode) & 0o700)

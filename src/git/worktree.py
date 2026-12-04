@@ -488,6 +488,36 @@ class WorktreeManager:
         self._journal_path(task_id).unlink(missing_ok=True)
         return record
 
+    def retire_execution(
+        self, task_id: str, execution_id: str, path: str | Path, *, allow_dirty: bool = False
+    ) -> str:
+        """Dispose of an execution checkout that no running attempt owns any more; keep its branch.
+
+        ``path`` is the checkout recorded for the execution. Returns ``"removed"``, ``"absent"`` (the
+        directory was already gone; Git's stale registration is pruned), ``"dirty"`` (uncommitted work
+        and ``allow_dirty`` is false; nothing touched) or ``"unmanaged"`` (Git does not list the
+        directory as a worktree of this repository; nothing touched).
+        """
+
+        self._validate_task_id(task_id)
+        self._validate_execution_id(execution_id)
+        target = Path(path).resolve(strict=False)
+        entry = {item.path: item for item in self._list_worktrees()}.get(target)
+        journal = self._execution_journal_path(task_id, execution_id)
+        if entry is None:
+            return "absent" if not target.exists() else "unmanaged"
+        if not target.is_dir():
+            self._git("worktree", "prune")
+            journal.unlink(missing_ok=True)
+            return "absent"
+        dirty = self._git("-C", str(target), "status", "--porcelain=v1", "--untracked-files=all").strip()
+        if dirty and not allow_dirty:
+            return "dirty"
+        args = ["worktree", "remove"] + (["--force"] if dirty or allow_dirty else []) + [str(target)]
+        self._git(*args)
+        journal.unlink(missing_ok=True)
+        return "removed"
+
     def delete_branch(self, *, branch: str) -> None:
         """Delete an already-retired worker branch only when Git says it is safe."""
 

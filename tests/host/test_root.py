@@ -202,3 +202,21 @@ def test_explicit_db_path_outside_the_root_still_works(tmp_path, capsys) -> None
     db = tmp_path / "elsewhere" / "custom.db"
     assert cli.main(["list", "--root", str(tmp_path / "home"), "--db", str(db), "--json"]) == 0
     assert db.exists()
+
+
+def test_layout_dirs_made_loose_by_an_older_version_are_narrowed_not_refused(tmp_path) -> None:
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    (root / "state").mkdir(mode=0o755)
+    ensure_layout(root)
+    assert _mode(root / "state") == 0o700
+
+
+def test_symlinked_layout_dir_is_refused(tmp_path) -> None:
+    root = tmp_path / "root"
+    root.mkdir(mode=0o700)
+    (tmp_path / "other").mkdir()
+    (root / "state").symlink_to(tmp_path / "other")
+    with pytest.raises(RootError) as caught:
+        ensure_layout(root)
+    assert caught.value.code == "root_layout_unsafe"

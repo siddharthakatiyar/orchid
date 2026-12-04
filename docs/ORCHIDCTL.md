@@ -37,6 +37,7 @@ Every command accepts `--json`, `--root` and `--db`.
 | `list [--project P] [--state S]` | All tasks, oldest first. | `task_list` (extension: `tasks[]` are `task` documents) |
 | `cancel <task_id> [--reason R]` | The `cancel` action. | `action_result` |
 | `pause [--reason R]` / `resume [--reason R]` | Set Orchid's global control mode (`PAUSED` / `RUNNING`). | `control_mode` (extension) |
+| `recover [--log-root DIR]` | Reconcile tasks, jobs and worktrees with what survived a reboot or crash ([RECOVERY.md](RECOVERY.md)). | `recovery` (extension) |
 | `provider-wait-tick` | Run one `PROVIDER_WAIT` reconcile pass: the existing `orchid-state provider-wait-tick` implementation. | `provider_wait_tick` (extension) |
 
 Documents carry `schema_version: "orchid.execution-api/v1"`. The `task`, `event_page` and `action_result`
