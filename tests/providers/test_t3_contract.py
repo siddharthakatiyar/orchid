@@ -38,22 +38,31 @@ def test_the_pin_and_the_fixture_move_together():
 
 
 def test_requests_match_the_recorded_shapes():
-    launch = FIXTURE["launch"]["request"]
+    """Every builder reproduces, byte for byte, the payload recorded from the live server."""
+
+    launch = FIXTURE["launch"]["request"]["payload"]
     built = proto.launch_payload(
-        command_id="exec-1", project_id="proj-1", title="orchid CP-1 implement #1", instance_id="claudeAgent",
-        model="claude-sonnet-5-5", worktree_path="/work/wt", branch="orchid/cp-1",
+        command_id=launch["commandId"], project_id=launch["projectId"], title=launch["title"],
+        instance_id=launch["modelSelection"]["instanceId"], model=launch["modelSelection"]["model"],
+        worktree_path=launch["workspaceStrategy"]["worktreePath"], branch=launch["workspaceStrategy"]["branch"],
     )
-    assert built == launch["payload"]
-    assert proto.request_frame("1", proto.METHOD_LAUNCH_THREAD, built) == launch
+    assert built == launch
+    assert "reuseExistingThread" not in built  # needs a threadId at 0.1.13; the commandId already makes the launch idempotent
+    assert proto.request_frame("2", proto.METHOD_LAUNCH_THREAD, built) == FIXTURE["launch"]["request"]
+    recorded = FIXTURE["message_dispatch"]
     assert proto.message_dispatch_payload(
-        command_id="exec-1-message", thread_id="thread-1", message_id="exec-1-m1", text="prompt",
-        output_schema={"type": "object"},
-    ) == FIXTURE["message_dispatch"]
-    assert proto.subscribe_payload("thread-1", 7) == FIXTURE["subscribe_request_payload"]
-    assert proto.respond_payload(
-        command_id="exec-1-resp-req-1", thread_id="thread-1", request_id="req-1", decision="decline",
-        feedback="Declined by Orchid policy: command_not_allowed.",
-    ) == FIXTURE["respond"]
+        command_id=recorded["commandId"], thread_id=recorded["threadId"], message_id=recorded["messageId"],
+        text=recorded["text"], output_schema=recorded["outputSchema"],
+    ) == recorded
+    assert recorded["createdBy"] == "user" and recorded["creationSource"] == "mcp"  # required by the real server
+    sub = FIXTURE["subscribe_request_payload"]
+    assert proto.subscribe_payload(sub["threadId"], sub["afterSequence"]) == sub
+    for name, decision in (("respond_decline", "decline"), ("respond_accept", "accept")):
+        rec = FIXTURE[name]
+        assert proto.respond_payload(
+            command_id=rec["commandId"], thread_id=rec["threadId"], request_id=rec["requestId"], decision=decision,
+            feedback=rec.get("feedback"),
+        ) == rec
     assert proto.interrupt_payload(command_id="exec-1-abort", thread_id="thread-1", run_id="run-1") == FIXTURE["interrupt"]
 
 
@@ -63,18 +72,53 @@ def test_recorded_responses_parse():
     view.ingest_projection(exit_value["projection"])
     assert view.runtime_mode == proto.RESTRICTED_RUNTIME_MODE and view.instance_id == "claudeAgent"
 
+    pending_seen = []
     for item in FIXTURE["stream_items"]:
         view.ingest_event(item["event"])
-    (pending,) = view.pending_requests()
-    assert pending["id"] == "req-1" and pending["kind"] == "command"
-    usage = view.turns["turn-1"]
-    assert (usage.input_tokens, usage.cached_input_tokens, usage.cache_creation_tokens, usage.output_tokens) == (
-        160920, 133365, 27549, 228,
-    )
+        pending_seen.extend(view.pending_requests())
+    # the recorded session asked twice (decline, then accept): both are command approvals
+    assert {request["kind"] for request in pending_seen} == {"command"}
+    assert view.pending_requests() == []  # both resolved in the end
+    request = pending_seen[0]
+    assert request.get("command") is None  # the request itself carries no command text...
+    assert view.approval_prompt(request["id"], request) == ("command", "touch recorded.txt")  # ...its approval item does
+    usage = [u for u in view.turns.values() if u.complete]
+    assert usage and all(u.input_tokens >= u.cached_input_tokens > 0 and u.output_tokens > 0 for u in usage)
     run = view.latest_run()
-    assert run["status"] == "failed" and run["output"]["value"] == {"summary": "ok"}
-    failure = proto.read_provider_failure(run)
+    assert run["status"] == "completed" and run["output"]["value"] == {"created": True}
+    assert proto.read_provider_failure(view.failures()) is None
+
+
+def test_usage_limit_failure_is_read_from_an_error_turn_item():
+    """Synthesised from the schema (an exhausted account was not available): see ``synthesised`` in the fixture."""
+
+    item = FIXTURE["synthesised"]["usage_limit_error_item"]
+    view = proto.ThreadView()
+    view.ingest_event({"type": "turn-item.updated", "payload": item})
+    failure = proto.read_provider_failure(view.failures())
     assert failure.is_usage_limit and failure.reset_at == datetime(2026, 12, 4, 15, 0, tzinfo=UTC)
+    assert proto.read_provider_failure({"status": "failed"}) is None
+
+
+def test_a_failed_call_keeps_only_the_server_error_tags():
+    from providers.t3_client import _failure_tags
+
+    exit_value = {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": {
+        "_tag": "OrchestrationV2ThreadLaunchError", "message": "secret path /Users/x", "cause": {"message": "m"}}}]}
+    assert _failure_tags(exit_value) == "Failure>Fail>OrchestrationV2ThreadLaunchError"  # tags only, never messages
+    assert _failure_tags({"_tag": "Failure", "cause": [{"_tag": "Die", "defect": "Missing key"}]}) == "Failure>Die"
+    assert _failure_tags("boom") is None
+
+
+def test_recorded_replay_resumes_after_the_cursor():
+    replay = FIXTURE["replay"]
+    assert replay["replayed_sequences"] == list(range(replay["afterSequence"] + 1, replay["afterSequence"] + 4))
+
+
+def test_the_server_config_does_not_expose_load_balancing_so_the_guard_cannot_see_it():
+    settings = FIXTURE["config_excerpt"]["settings"]
+    assert FIXTURE["config_excerpt"]["settings_keys_without_loadBalancingEnabled"] is True
+    assert proto.forbidden_server_flags({"settings": settings}) == ["autoResumeLimitedThreads", "snoozeLimitedThreads"]
 
 
 def test_dangerous_server_settings_are_found_anywhere_in_the_config():

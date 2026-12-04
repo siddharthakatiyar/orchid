@@ -34,10 +34,11 @@ class FakeThread:
         self.events: list[tuple[int, dict[str, Any]]] = []
         self.runs: dict[str, dict[str, Any]] = {}
         self.projected: dict[str, dict[str, dict[str, Any]]] = {
-            "providerTurns": {}, "runtimeRequests": {}, "nodes": {}, "attempts": {},
+            "providerTurns": {}, "runtimeRequests": {}, "nodes": {}, "attempts": {}, "turnItems": {},
         }
         self.decisions: dict[str, str] = {}
         self.dispatched: list[dict[str, Any]] = []
+        self.dispatched_all: list[dict[str, Any]] = []  # every dispatched command, whatever its type
         self.interrupts: list[dict[str, Any]] = []
         self.subscriptions: list[int | None] = []  # afterSequence of every subscribe
         self.changed = asyncio.Event()
@@ -69,7 +70,8 @@ class FakeThread:
         if event_type in ("run.created", "run.updated"):
             self.runs[payload["id"]] = {**self.runs.get(payload["id"], {}), **payload}
         projected = {"provider-turn.updated": "providerTurns", "runtime-request.updated": "runtimeRequests",
-                     "node.updated": "nodes", "run-attempt.updated": "attempts"}.get(event_type)
+                     "node.updated": "nodes", "run-attempt.updated": "attempts",
+                     "turn-item.updated": "turnItems"}.get(event_type)
         if projected:
             self.projected[projected][payload["id"]] = {**self.projected[projected].get(payload["id"], {}), **payload}
         if event_type == "run.output-submitted":
@@ -96,11 +98,30 @@ class FakeThread:
     async def turn_usage(self, turn_id: str, **usage: Any) -> None:
         await self.emit("provider-turn.updated", {"id": turn_id, "turnTokenUsage": {"usageStatus": "complete", **usage}})
 
-    async def ask(self, request_id: str, kind: str, **detail: Any) -> None:
+    async def ask(self, request_id: str, kind: str, *, detail_after: float | None = None, **detail: Any) -> None:
+        """A pending approval as 0.1.13 records it: the request carries only its kind and ``nativeRequestRef``; the command
+        (or path) is on turn items: the tool item (``command_execution.input`` / ``file_change.fileName``, just *before*
+        the request) and the ``approval_request`` item (``prompt``, just *after* it, ``detail_after`` seconds later here)."""
+
+        prompt = detail.pop("command", None) or detail.pop("path", None)
+        native = f"toolu_{request_id}"
+        if prompt is not None and detail_after is None:
+            body = {"type": "command_execution", "input": prompt} if kind == "command" else {"type": "file_change", "fileName": prompt}
+            await self.emit("turn-item.updated", {
+                "id": f"turn-item:{native}", "nativeItemRef": {"driver": "claudeAgent", "nativeId": native}, "status": "running", **body,
+            })
         await self.emit(
             "runtime-request.updated",
-            {"id": request_id, "nodeId": f"node-{request_id}", "kind": kind, "status": "pending", **detail},
+            {"id": request_id, "nodeId": f"node-{request_id}", "kind": kind, "status": "pending",
+             "nativeRequestRef": {"driver": "claudeAgent", "nativeId": native, "strength": "strong"}, **detail},
         )
+        if prompt is not None:
+            if detail_after is not None:
+                await asyncio.sleep(detail_after)
+            await self.emit("turn-item.updated", {
+                "id": f"turn-item:approval:{request_id}", "type": "approval_request", "requestId": request_id,
+                "requestKind": kind, "prompt": prompt, "status": "waiting",
+            })
 
     async def finish(self, value: dict[str, Any], run_id: str = "run-1") -> None:
         await self.emit("run.output-submitted", {"runId": run_id, "output": {"value": value, "submittedAt": "2026-12-04T10:00:00Z"}})
@@ -110,7 +131,9 @@ class FakeThread:
         failure: dict[str, Any] = {"class": "usage_limit", "message": "limit", "code": None, "retryable": True}
         if reset_at:
             failure["resetAt"] = reset_at
-        await self.emit("run.updated", {"id": run_id, "ordinal": 1, "status": "failed", "providerFailure": failure})
+        # 0.1.13: the failure is an ``error`` turn item, not a field of the run.
+        await self.emit("turn-item.updated", {"id": "turn-item:error-1", "type": "error", "status": "failed", "failure": failure})
+        await self.emit("run.updated", {"id": run_id, "ordinal": 1, "status": "failed"})
 
 
 Script = Callable[[FakeThread, dict[str, Any]], Awaitable[None]]
@@ -237,7 +260,12 @@ class FakeT3Server:
     async def _command(self, connection: Any, request_id: str, payload: dict[str, Any]) -> None:
         thread = self.threads[payload["threadId"]]
         kind = payload["type"]
+        thread.dispatched_all.append(payload)
         if kind == "message.dispatch":
+            if "createdBy" not in payload or "creationSource" not in payload:  # the real server's schema rejects it
+                await self._send(connection, {"_tag": "Exit", "requestId": request_id, "exit": {
+                    "_tag": "Failure", "cause": [{"_tag": "Die", "defect": 'Missing key\n  at ["createdBy"]'}]}})
+                return
             thread.dispatched.append(payload)
             if self.script is not None and thread.script_task is None:
                 thread.script_task = asyncio.create_task(self.script(thread, payload))

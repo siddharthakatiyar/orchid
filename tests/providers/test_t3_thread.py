@@ -126,7 +126,7 @@ def test_launch_is_restricted_explicit_idempotent_and_never_auto(tmp_path):
         raw = adapter_for(server, tmp_path).invoke_raw(request, CancellationToken())
     assert raw.adapter_status is AdapterStatus.COMPLETED
     (launch,) = server.launches
-    assert launch["commandId"] == "exec-1" and launch["reuseExistingThread"] is True
+    assert launch["commandId"] == "exec-1" and "reuseExistingThread" not in launch
     assert launch["runtimeMode"] == "approval-required"
     assert launch["modelSelection"] == {"instanceId": INSTANCE, "model": MODEL}
     assert launch["workspaceStrategy"] == {"type": "existing_worktree", "worktreePath": str(request.worker.worktree_path)}
@@ -204,6 +204,24 @@ def test_approval_inside_policy_is_accepted(tmp_path):
     assert raw.adapter_status is AdapterStatus.COMPLETED
     audit = (tmp_path / "t3-state" / "exec-1.approvals.jsonl").read_text()
     assert '"decision": "accept"' in audit and "pytest" not in audit  # decisions are audited without command text
+
+
+def test_long_runtime_request_ids_make_safe_command_ids_and_the_detail_may_trail_the_request(tmp_path):
+    """Recorded: a request id is ~300 chars with ``%`` and ``:``; its command arrives one event after the request."""
+
+    from providers.t3_protocol import safe_id
+
+    request = request_for(tmp_path / "wt")
+    store, project = set_policy(tmp_path)
+    long_id = "runtime-request:provider:claudeAgent:provider-turn%3Aprovider%3A" + "x%253A" * 40 + ":native-request:toolu_01:uuid"
+    assert len(long_id) > 200
+    asks = [(long_id, "command", {"command": "pytest -q tests", "detail_after": 0.4})]
+    with FakeT3Server(complete_script(request, asks=asks)) as server:
+        raw = adapter_for(server, tmp_path, authorizer=gate_factory(store, project)).invoke_raw(request, CancellationToken())
+        thread = server.threads["thread-1"]
+        assert thread.decisions == {long_id: "accept"}
+        assert all(safe_id(command["commandId"]) for command in thread.dispatched_all)
+    assert raw.adapter_status is AdapterStatus.COMPLETED
 
 
 @pytest.mark.parametrize(

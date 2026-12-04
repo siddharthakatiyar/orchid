@@ -77,10 +77,15 @@ def _argv(raw: Any) -> tuple[str, ...] | None:
     return ()
 
 
-def build_query(request: Mapping[str, Any], node: Mapping[str, Any] | None = None) -> ApprovalQuery:
-    """Extract what a policy can judge from a runtime request and its execution node.
+def build_query(
+    request: Mapping[str, Any], node: Mapping[str, Any] | None = None, prompt: tuple[str, str] | None = None
+) -> ApprovalQuery:
+    """Extract what a policy can judge from a runtime request.
 
-    Anything that cannot be read with certainty is left empty, which the gate declines.
+    At 0.1.13 the request itself carries only its ``kind``; the command (for ``command``) or the path (for
+    ``file-change`` / ``file-read``) is the ``prompt`` of the matching ``approval_request`` turn item, passed here as
+    ``(requestKind, prompt)``. The request/node fields are still read as a fallback. Anything that cannot be read with
+    certainty is left empty, which the gate declines.
     """
 
     request_id = str(request.get("id", ""))
@@ -99,6 +104,11 @@ def build_query(request: Mapping[str, Any], node: Mapping[str, Any] | None = Non
             raw_paths = container.get("paths")
             if isinstance(raw_paths, list):
                 paths.extend(p for p in raw_paths if isinstance(p, str))
+    if prompt is not None and prompt[1]:
+        if kind == "command" and command is None:
+            command = _argv(prompt[1])
+        elif kind in _FILE_KINDS:
+            paths.append(prompt[1])
     return ApprovalQuery(request_id, kind, command, tuple(dict.fromkeys(paths)))
 
 
