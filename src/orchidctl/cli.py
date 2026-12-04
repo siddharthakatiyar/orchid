@@ -35,6 +35,14 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
     common = _common()
 
+    init = commands.add_parser(
+        "init", parents=[common], help="create or vet the durable root (mode 0700) and its state database"
+    )
+    init.add_argument(
+        "--fix-permissions", action="store_true",
+        help="narrow the root's mode to 0700 if you own it (never changes ownership or follows symlinks)",
+    )
+
     submit = commands.add_parser("submit", parents=[common], help="submit a task_submission document")
     submit.add_argument("task", help="path to a JSON file, '-' for stdin, or an inline JSON object")
 
@@ -61,6 +69,30 @@ def build_parser() -> argparse.ArgumentParser:
     pause.add_argument("--reason")
     resume = commands.add_parser("resume", parents=[common], help="resume the supervisor (global control mode)")
     resume.add_argument("--reason")
+
+    recover = commands.add_parser(
+        "recover", parents=[common],
+        help="reconcile tasks, jobs and worktrees with what survived a reboot or crash (idempotent)",
+    )
+    recover.add_argument(
+        "--log-root", action="append",
+        help="directory holding <execution-id>/process.json journals (repeatable; default <root>/journals and <root>/logs)",
+    )
+
+    policy = commands.add_parser(
+        "policy", help="standing per-project execution policy (docs/POLICY.md)"
+    )
+    policy_commands = policy.add_subparsers(dest="policy_command", required=True, metavar="action")
+    show = policy_commands.add_parser("show", parents=[common], help="show one project's policy, or all of them")
+    show.add_argument("--project", help="project id (default: every project that has a policy)")
+    show.add_argument("--history", action="store_true", help="include the journal of changes")
+    pset = policy_commands.add_parser("set", parents=[common], help="set (replace) a project's standing policy")
+    pset.add_argument("--project", required=True)
+    pset.add_argument("policy", help="path to a JSON file, '-' for stdin, or an inline JSON object")
+    pset.add_argument("--reason", help="why; recorded in the journal")
+    pclear = policy_commands.add_parser("clear", parents=[common], help="remove the policy (back to per-call grants)")
+    pclear.add_argument("--project", required=True)
+    pclear.add_argument("--reason")
 
     commands.add_parser("provider-wait-tick", parents=[common], help="run one PROVIDER_WAIT reconcile pass")
     return parser
@@ -130,6 +162,17 @@ def _read_submission(argument: str) -> Any:
         return json.loads(text)
     except json.JSONDecodeError as error:
         raise CliError("invalid_json", f"submission is not valid JSON: {error.msg} (line {error.lineno})", service.EXIT_INVALID) from None
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    result = service.init_root(args.root, fix_permissions=args.fix_permissions)
+    if args.json:
+        _out(_dump({"schema_version": service.schema.SCHEMA_VERSION, **result}))
+    else:
+        verb = "created" if result["created"] else ("fixed permissions of" if result["fixed"] else "verified")
+        _out(f"{verb} durable root {result['resolved']} (mode {result['mode']})")
+        _out(f"state database: {result['database']}")
+    return service.EXIT_OK
 
 
 def _cmd_submit(ctx: Context, args: argparse.Namespace) -> int:
@@ -206,6 +249,56 @@ def _cmd_cancel(ctx: Context, args: argparse.Namespace) -> int:
     return service.EXIT_OK if result["accepted"] else service.EXIT_REFUSED
 
 
+def _cmd_recover(ctx: Context, args: argparse.Namespace) -> int:
+    report = service.recover(ctx, args.log_root)
+    if args.json:
+        _out(_dump({"schema_version": service.schema.SCHEMA_VERSION, **report}))
+    else:
+        rebooted = {True: "yes", False: "no", None: "unknown"}[report["rebooted"]]
+        _out(f"rebooted: {rebooted}")
+        for task in report["tasks"]:
+            _out(f"task {task['task_id']}: {task['action']} ({task['from_state']} -> {task['to_state']}) {task['reason']}")
+        for tree in report["worktrees"]:
+            _out(f"worktree {tree['execution_id']}: {tree['action']} ({tree['reason']})")
+        for error in report["errors"]:
+            _out(f"error: {error}")
+        if not (report["tasks"] or report["worktrees"] or report["errors"]):
+            _out("nothing to reconcile")
+    return service.EXIT_ERROR if report["errors"] else service.EXIT_OK
+
+
+def _cmd_policy(ctx: Context, args: argparse.Namespace) -> int:
+    if args.policy_command == "show":
+        document = service.policy_show(ctx, args.project, history=args.history)
+    elif args.policy_command == "set":
+        document = service.policy_set(ctx, args.project, _read_submission(args.policy), reason=args.reason)
+    else:
+        document = service.policy_clear(ctx, args.project, reason=args.reason)
+    if args.json:
+        _out(_dump(document))
+        return service.EXIT_OK
+    for entry in document.get("policies", [document]):
+        if entry.get("policy") is None:
+            _out(f"project: {entry['project_id']}\npolicy: none (every call needs its own grant)"
+                 + ("\ncleared: " + ("yes" if entry.get("cleared") else "nothing to clear") if "cleared" in entry else ""))
+            continue
+        policy = entry["policy"]
+        _out(f"project: {entry['project_id']} (version {entry['version']}, sha256 {entry['sha256'][:12]}, "
+             f"set {entry['updated_at']} by {entry['updated_by']})")
+        for key in ("allowed_engines", "allowed_providers", "allowed_commands", "test_commands", "human_grant_required"):
+            _out(f"  {key}: {', '.join(policy[key]) or '-'}")
+        network = policy["network"]
+        _out(f"  network: {network['mode']}" + (f" ({', '.join(network['allowlist'])})" if network["allowlist"] else ""))
+        _out(f"  max_runtime_seconds: {policy['max_runtime_seconds']}")
+        _out(f"  budget: ${policy['budget']['max_usd_per_task']}/task, ${policy['budget']['max_usd_per_day']}/day")
+    if not document.get("policies", [1]):
+        _out("no standing policies")
+    for change in document.get("history", []):
+        _out(f"#{change['sequence']} {change['created_at']} {change['action']} {change['project_id']} by "
+             f"{change['actor']}" + (f": {change['reason']}" if change["reason"] else ""))
+    return service.EXIT_OK
+
+
 def _control(mode: str) -> Callable[[Context, argparse.Namespace], int]:
     def run(ctx: Context, args: argparse.Namespace) -> int:
         result = service.set_control(ctx, mode, reason=args.reason)
@@ -238,6 +331,8 @@ _COMMANDS: dict[str, Callable[[Context, argparse.Namespace], int]] = {
     "cancel": _cmd_cancel,
     "pause": _control("PAUSED"),
     "resume": _control("RUNNING"),
+    "recover": _cmd_recover,
+    "policy": _cmd_policy,
     "provider-wait-tick": _cmd_tick,
 }
 
@@ -257,6 +352,8 @@ def _report(error: CliError, as_json: bool) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.command == "init":  # runs before any state is opened, and may repair the root
+            return _cmd_init(args)
         ctx = service.open_context(args.root, args.db)
         return _COMMANDS[args.command](ctx, args)
     except CliError as error:

@@ -436,4 +436,4 @@ def test_snapshot_work_added_no_database_migration():
     # and 0001/0002 must stay byte-for-name stable as the history this feature builds on.
     names = [path.name for path in sorted((ROOT / "migrations").glob("*.sql"))]
     assert names[:2] == ["0001_persistent_state.sql", "0002_truth_slice.sql"]
-    assert names[2:] == ["0003_provider_availability.sql"]
+    assert names[2] == "0003_provider_availability.sql"

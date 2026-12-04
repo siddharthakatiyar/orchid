@@ -1331,6 +1331,32 @@ class StateStore:
         finally:
             conn.close()
 
+    def set_worktree_status(self, execution_id: str, status: str) -> dict[str, Any]:
+        """Move an execution worktree record to ``retained`` or ``retired`` (never back to ``active``)."""
+
+        self._require_non_empty("execution_id", execution_id)
+        if status not in {"retained", "retired"}:
+            raise ValidationError(f"invalid worktree disposition {status!r}")
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            row = conn.execute(
+                "SELECT * FROM supervisor_worktrees WHERE execution_id = ?", (execution_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"unknown worktree execution {execution_id!r}")
+            if row["status"] == "retired" and status != "retired":
+                raise ValidationError("a retired worktree cannot be reopened")
+            conn.execute(
+                "UPDATE supervisor_worktrees SET status = ? WHERE execution_id = ?", (status, execution_id)
+            )
+            return self._worktree_from_row(
+                conn.execute(
+                    "SELECT * FROM supervisor_worktrees WHERE execution_id = ?", (execution_id,)
+                ).fetchone()
+            )
+
+        return self._write(operation)
+
     def list_worktrees(self, task_id: str) -> list[dict[str, Any]]:
         conn = self._connect()
         try:

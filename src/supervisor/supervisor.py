@@ -43,6 +43,7 @@ from contracts import (
 from contracts.limits import LimitKind, LimitSignal
 from execution.process import LocalProcessRunner
 from git.worktree import WorktreeManager
+from policy import gate as policy_gate
 from providers import DeterministicMockProvider, ProviderGateway, ProviderRegistry
 from state import ClaimUnavailableError, InvalidTransitionError, NotFoundError, StateStore, TaskState
 from state.availability import DEFAULT_ACCOUNT, AvailabilityStore
@@ -86,6 +87,8 @@ class _ConfiguredCallOutcome:
     artifact: dict[str, Any] | None
     exhausted: RouteExhaustedDecision | None = None
     uncertain: bool = False
+    # Set when a standing policy covers the project, the call is outside it and no per-call grant exists.
+    policy_blocked: str | None = None
 
 
 class TruthSliceSupervisor:
@@ -523,6 +526,12 @@ class TruthSliceSupervisor:
                 packet=packet,
                 contributors=(),
             )
+            if configured.policy_blocked is not None:
+                assert configured.artifact is not None
+                return self._block(
+                    task, evidence=[self._artifact_evidence(configured.artifact, "execution_result")],
+                    reason=configured.policy_blocked,
+                )
             if configured.exhausted is not None:
                 return self._handle_route_exhaustion(task, configured.exhausted)
             if configured.uncertain:
@@ -612,6 +621,9 @@ class TruthSliceSupervisor:
         worktree_record = self.store.get_worktree(execution_id)
         if worktree_record is None:
             raise RuntimeError("candidate worktree record is missing")
+        blocked = self._policy_gate_tests(task, execution_id)
+        if blocked is not None:
+            return blocked
         report_path = Path(implementation["metadata"]["worker_report_path"])
         worker_output = validate_worker_output(json.loads(report_path.read_text(encoding="utf-8")))
         token = CancellationToken()
@@ -670,6 +682,32 @@ class TruthSliceSupervisor:
         )
         self.store.finish_action(action["idempotency_key"], details={"outcome": outcome})
         return outcome
+
+    def _policy_gate_tests(self, task: Mapping[str, Any], execution_id: str) -> str | None:
+        """With a standing policy, every required test command must be one the policy lists.
+
+        There is no per-call grant for test commands, so one outside the policy blocks the task until the
+        policy is changed (``orchidctl policy set``) and the task is unblocked. No policy: unchanged."""
+
+        task_id = str(task["task_id"])
+        for test in task["required_tests"]:
+            request = policy_gate.ActionRequest(
+                kind="test_command", command=tuple(test["command"]), runtime_seconds=test.get("timeout_seconds"),
+            )
+            result = policy_gate.authorize(self.store, str(task["project_id"]), request)
+            if not result.needs_artifact:
+                return None
+            artifact = policy_gate.record_authorization(
+                self.store, task_id=task_id, artifact_id=f"policy-authorization-{execution_id}-{test['test_id']}",
+                stage="verification", result=result,
+                subject={"kind": "test_command", "test_id": test["test_id"], "command": list(test["command"])},
+            )
+            if not result.permitted:
+                return self._block(
+                    task, evidence=[self._artifact_evidence(artifact, "execution_result")],
+                    reason="policy_grant_required:" + ",".join(result.decision.reasons),
+                )
+        return None
 
     def _review_execution_id(self, task_id):
         continuation = self.store.review_continuation(task_id)
@@ -830,6 +868,12 @@ class TruthSliceSupervisor:
                 packet=packet,
                 contributors=contributors,
             )
+            if configured.policy_blocked is not None:
+                assert configured.artifact is not None
+                return self._block(
+                    task, evidence=[self._artifact_evidence(configured.artifact, "execution_result")],
+                    reason=configured.policy_blocked,
+                )
             if configured.exhausted is not None:
                 return self._handle_route_exhaustion(task, configured.exhausted)
             if configured.uncertain:
@@ -1334,6 +1378,8 @@ class TruthSliceSupervisor:
                 contributors=contributors,
                 prior_failures=prior_failures,
                 retry_context=retry_context,
+                # A standing policy can pre-authorize escalation routes; without one this stays False.
+                escalation_authorized=policy_gate.allows_escalation(self.store, str(task["project_id"])),
             )
             prepared = service.prepare_invocation(
                 task_id=task_id,
@@ -1345,6 +1391,9 @@ class TruthSliceSupervisor:
             )
             if isinstance(prepared, RouteExhaustedDecision):
                 return _ConfiguredCallOutcome(None, None, None, exhausted=prepared)
+            blocked = self._policy_gate_provider_call(task, prepared, role, continuation)
+            if blocked is not None:
+                return blocked
             if continuation is not None:
                 target = prepared.selected_target
                 if (role != 'review' or self.offline_candidate is None
@@ -1673,6 +1722,42 @@ class TruthSliceSupervisor:
             "cancelled": RoutingReasonCode.TRANSIENT_FAILURE,
             "invalid_output": RoutingReasonCode.TRANSIENT_FAILURE,
         }.get(str(failure_kind), RoutingReasonCode.TRANSIENT_FAILURE)
+
+    @staticmethod
+    def _per_call_grant_present(offline_candidate: Any, continuation: Any) -> bool:
+        """A per-call grant is attached to this run: a restricted-trial authorization or an operator
+        review-continuation authorization. Those are verified by their own code paths; here they only
+        decide whether a call outside the standing policy may still proceed."""
+
+        return continuation is not None or getattr(offline_candidate, "authorization", None) is not None
+
+    def _policy_gate_provider_call(
+        self, task: Mapping[str, Any], prepared: Any, role: str, continuation: Any
+    ) -> _ConfiguredCallOutcome | None:
+        """Standing policy first, per-call grant as the fallback; ``None`` means go ahead."""
+
+        project_id = str(task["project_id"])
+        request = policy_gate.provider_call_request(
+            prepared.selected_target, escalation=bool(prepared.routing_request.escalation_authorized)
+        )
+        result = policy_gate.authorize(
+            self.store, project_id, request,
+            per_call_grant=self._per_call_grant_present(self.offline_candidate, continuation),
+        )
+        if not result.needs_artifact:
+            return None
+        artifact = policy_gate.record_authorization(
+            self.store, task_id=str(task["task_id"]), artifact_id=f"policy-authorization-{prepared.invocation_id}",
+            stage=role, result=result,
+            subject={"kind": "provider_call", "role": role, "engine": request.engine, "provider": request.provider,
+                     "billing_mode": request.billing_mode, "invocation_id": prepared.invocation_id},
+        )
+        if result.permitted:
+            return None
+        return _ConfiguredCallOutcome(
+            None, None, artifact,
+            policy_blocked="policy_grant_required:" + ",".join(result.decision.reasons),
+        )
 
     def _handle_route_exhaustion(
         self, task: Mapping[str, Any], decision: RouteExhaustedDecision

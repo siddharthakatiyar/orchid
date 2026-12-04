@@ -10,7 +10,6 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import os
-import pwd
 import re
 import sqlite3
 from collections.abc import Mapping
@@ -28,6 +27,15 @@ from git.mirror import (
     MirrorStore,
     normalize_repo_url,
 )
+from host.root import (
+    ROOT_ENV,
+    RootError,
+    RootReport,
+    check_root,
+    ensure_layout,
+    load_host_root_setting,
+    resolve_root,
+)
 from state import InvalidTransitionError, NotFoundError, StateStore, StateStoreError, TaskState
 from state.models import TERMINAL_STATES
 
@@ -42,7 +50,6 @@ EXIT_REFUSED = 4  # action refused by the transition table, or idempotency confl
 EXIT_REPOSITORY = 5  # mirror fetch failed, base_ref/base_sha missing
 EXIT_ROOT = 6  # durable root unusable
 
-ROOT_ENV = "ORCHID_HOME"
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _GIT_OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 _GLOB_CHARS = set("*?[")
@@ -62,8 +69,7 @@ class CliError(Exception):
 def default_root() -> Path:
     """``$ORCHID_HOME`` or ``<passwd home>/.orchid`` (not ``$HOME``, which sandboxes rewrite)."""
 
-    configured = os.environ.get(ROOT_ENV)
-    return Path(configured) if configured else Path(pwd.getpwuid(os.getuid()).pw_dir) / ".orchid"
+    return resolve_root(None, host_config=load_host_root_setting())
 
 
 @dataclass
@@ -73,29 +79,110 @@ class Context:
     mirrors: MirrorStore
 
 
-def open_context(root: str | Path | None = None, db: str | Path | None = None) -> Context:
-    """Open (creating, mode 0700) the durable root and its state database."""
+def _vet_root(root: str | Path | None, *, create: bool, fix_permissions: bool = False) -> RootReport:
+    """Resolve and vet the durable root. An explicit ``--root`` or ``$ORCHID_HOME`` is honoured wherever
+    it points (temporary locations included, so existing setups keep working); the default and the host
+    config ``root`` must also be persistent. Every root must be owned by the user, mode 0700 or tighter."""
 
-    path = Path(root) if root is not None else default_root()
-    if not path.is_absolute():
-        path = Path.cwd() / path
+    path = resolve_root(root, host_config=load_host_root_setting())
+    explicit = root is not None or bool(os.environ.get(ROOT_ENV))
     try:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        mode = path.stat().st_mode & 0o777
-    except OSError as error:
-        raise CliError("root_unusable", f"cannot use durable root {path}: {error.strerror}", EXIT_ROOT) from None
-    if mode & 0o022:
-        raise CliError(
-            "root_unsafe",
-            f"durable root {path} is group- or world-writable (mode {mode:04o}); run: chmod 700 {path}",
-            EXIT_ROOT,
-        )
+        report = check_root(path, create=create, fix_permissions=fix_permissions, allow_ephemeral=explicit)
+        if create:
+            ensure_layout(report.resolved)
+        return report
+    except RootError as error:
+        raise CliError(error.code, str(error), EXIT_ROOT) from None
+
+
+def init_root(root: str | Path | None = None, *, fix_permissions: bool = False) -> dict[str, Any]:
+    """``orchidctl init``: create or vet the durable root and open (migrate) the state database."""
+
+    report = _vet_root(root, create=True, fix_permissions=fix_permissions)
+    database = report.path / "state" / "orchid.db"
+    try:
+        StateStore(database)
+    except (OSError, sqlite3.Error, StateStoreError) as error:
+        raise CliError("state_unusable", f"cannot open state database {database}: {error}", EXIT_ROOT) from None
+    return {"kind": "root", **report.to_json(), "database": str(database)}
+
+
+def open_context(root: str | Path | None = None, db: str | Path | None = None) -> Context:
+    """Vet the durable root (creating it, mode 0700, when missing) and open its state database."""
+
+    report = _vet_root(root, create=True)
+    path = report.path
     database = Path(db) if db is not None else path / "state" / "orchid.db"
     try:
         store = StateStore(database)
     except (OSError, sqlite3.Error, StateStoreError) as error:
         raise CliError("state_unusable", f"cannot open state database {database}: {error}", EXIT_ROOT) from None
     return Context(root=path, store=store, mirrors=MirrorStore(path))
+
+
+# --- recover --------------------------------------------------------------------------------
+
+
+def recover(ctx: Context, log_roots: list[str] | None = None) -> dict[str, Any]:
+    """``orchidctl recover``: reconcile durable state with what survived a reboot or crash."""
+
+    from supervisor.recovery import RecoveryBusyError, recover_after_restart
+
+    roots = [Path(item) for item in (log_roots or [])] or [ctx.root / "journals", ctx.root / "logs"]
+    try:
+        report = recover_after_restart(ctx.store, log_roots=roots, boot_marker=ctx.root / "state" / "boot.json")
+    except RecoveryBusyError as error:
+        raise CliError("supervisor_running", str(error), EXIT_REFUSED) from None
+    return report.to_json()
+
+
+# --- policy ---------------------------------------------------------------------------------
+
+POLICY_ACTOR = "operator"
+
+
+def _policy_json(record: Any) -> dict[str, Any]:
+    return {"kind": "policy", "schema_version": schema.SCHEMA_VERSION, **record.to_json()}
+
+
+def policy_show(ctx: Context, project: str | None, *, history: bool = False) -> dict[str, Any]:
+    """``orchidctl policy show``: the standing policy of one project (``policy: null`` when none), or all of them."""
+
+    from policy import PolicyStore
+
+    policies = PolicyStore(ctx.store)
+    if project is None:
+        document: dict[str, Any] = {
+            "kind": "policy_list", "schema_version": schema.SCHEMA_VERSION,
+            "policies": [record.to_json() for record in policies.list()],
+        }
+    else:
+        record = policies.get(project)
+        document = (
+            _policy_json(record) if record is not None
+            else {"kind": "policy", "schema_version": schema.SCHEMA_VERSION, "project_id": project, "policy": None,
+                  "version": None, "sha256": None, "updated_at": None, "updated_by": None}
+        )
+    if history:
+        document["history"] = policies.history(project)
+    return document
+
+
+def policy_set(ctx: Context, project: str, document: Any, *, reason: str | None = None) -> dict[str, Any]:
+    from policy import PolicyError, PolicyStore
+
+    try:
+        return _policy_json(PolicyStore(ctx.store).set(project, document, actor=POLICY_ACTOR, reason=reason))
+    except PolicyError as error:
+        raise CliError("invalid_policy", "policy is invalid", EXIT_INVALID, details=error.errors) from None
+
+
+def policy_clear(ctx: Context, project: str, *, reason: str | None = None) -> dict[str, Any]:
+    from policy import PolicyStore
+
+    cleared = PolicyStore(ctx.store).clear(project, actor=POLICY_ACTOR, reason=reason)
+    return {"kind": "policy", "schema_version": schema.SCHEMA_VERSION, "project_id": project, "policy": None,
+            "cleared": cleared}
 
 
 # --- submit ---------------------------------------------------------------------------------
