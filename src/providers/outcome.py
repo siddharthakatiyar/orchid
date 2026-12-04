@@ -11,6 +11,7 @@ from typing import Protocol
 from contracts import (
     AdapterIdentity,
     AuditMetadata,
+    LimitSignal,
     NormalizedOutcome,
     ProviderExecutionResult,
     ProviderRequest,
@@ -83,6 +84,8 @@ class RawAdapterOutcome:
     native_usage: ProviderUsage = field(default_factory=ProviderUsage)
     native_error_category: str | None = None
     safe_error_code: str | None = None
+    # Structured limit facts (kind and reset time only; never native text). See contracts.limits.
+    limit_signal: LimitSignal | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.adapter_status, AdapterStatus):
@@ -251,6 +254,11 @@ def classify_adapter_outcome(
             else None
         ),
         usage=raw_outcome.native_usage,
+        limit_signal=(
+            raw_outcome.limit_signal
+            if outcome in {NormalizedOutcome.RATE_LIMITED, NormalizedOutcome.SESSION_LIMIT}
+            else None
+        ),
     )
 
 

@@ -17,6 +17,7 @@ self-contained with explicit cross-references to siblings.
 | [`security-model.md`](security-model.md) | 1918 | Threat model, trust boundaries, permission tiers T0–T4, enforcement layers (OS users, filesystem, secrets, sandboxing, egress, git hooks), capability protocol, self-modification protection, prompt-injection controls, audit chain, human-in-the-loop policy, incident response, security drills. |
 | [`repository-layout.md`](repository-layout.md) | 1146 | Control-plane tree, product-repo relationship, `var/` runtime layout, naming conventions, git model (worktrees, branches, hooks, history policy), policy/config files, database files/migrations, artifact/log layout, `.gitignore`/`.gitattributes`. |
 | [`implementation-plan.md`](implementation-plan.md) | 864 | Milestones M0–M9 with exit criteria, sequencing strategy, dependency graph, first 28 build tasks, risk register, success metrics, kill criteria, autonomy ramp schedule. |
+| [`PROVIDER_AVAILABILITY.md`](PROVIDER_AVAILABILITY.md) | 82 | Implemented provider availability tracker, limit-signal parsing and the `PROVIDER_WAIT` reconciler with its polling policy. A status report, not a design document. |
 
 ## Key concepts
 
