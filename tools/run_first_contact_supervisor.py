@@ -22,6 +22,7 @@ from execution.candidate_demo import EDITABLE_UNIT, INDEPENDENT_GREETING
 from execution.candidate_layout import bind_native_proof
 from execution.candidate_proposal import prepare_candidate_proposal, dry_run_candidate_proposal
 from execution.environment import ExplicitEnvironmentCredentialSource
+from execution.process import select_managed_manager
 from execution.process.managed import read_record, write_record
 from providers import build_mock_composition
 from providers.codex_cli import CodexCliCapabilities, CodexEngineConfig
@@ -46,6 +47,7 @@ CHECKS = (EDITABLE_UNIT, INDEPENDENT_GREETING)
 
 
 def run(root, proofs_root, *, runtime_pair=False):
+    select_managed_manager()
     if type(runtime_pair) is not bool:
         raise ValueError('fixed_controller_scope_required')
     if runtime_pair:
