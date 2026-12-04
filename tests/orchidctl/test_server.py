@@ -309,10 +309,11 @@ def test_cancel_action_and_its_refusal(api, env) -> None:
     request = {"schema_version": "orchid.execution-api/v1", "kind": "action_request", "idempotency_key": "k1",
                "action": "cancel", "reason": "no longer needed"}
     status, result = api.post(f"/v1/tasks/{TASK}/actions", request)
-    assert status == 200 and result["accepted"] is True and result["state"] == "CANCELLED"
+    assert status == 200 and result["accepted"] is True and result["status"] == "pending"
+    assert result["state"] == "READY"  # intake only: the supervisor applies the cancellation
     assert_valid(result, "action_result")
-    status, again = api.post(f"/v1/tasks/{TASK}/actions", request)  # a retried POST applies once
-    assert status == 200 and again["accepted"] is True
+    status, again = api.post(f"/v1/tasks/{TASK}/actions", request)  # a retried POST records once
+    assert status == 200 and again == result
     assert len(env.store.list_events(task_id=TASK)) == 3
 
     env.sql("UPDATE tasks SET state = 'DONE' WHERE id = ?", TASK)
@@ -449,7 +450,8 @@ def test_http_documents_equal_orchidctl_documents(api, env, capsys) -> None:
     http_result = api.post(f"/v1/tasks/{TASK}/actions", request)[1]
     _, cli_result = env.json(capsys, "cancel", TASK)
     assert http_result["accepted"] and cli_result["accepted"]
-    assert http_result["state"] == cli_result["state"] == "CANCELLED"
+    assert http_result["state"] == cli_result["state"] == "READY"
+    assert http_result["status"] == cli_result["status"] == "pending"
     assert http_result["action"] == cli_result["action"] == "cancel"
 
     _, cli_capacity = env.json(capsys, "capacity")

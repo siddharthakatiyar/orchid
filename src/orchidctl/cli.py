@@ -64,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     cancel = commands.add_parser("cancel", parents=[common], help="cancel a task")
     cancel.add_argument("task_id")
     cancel.add_argument("--reason")
-    cancel.add_argument("--idempotency-key", help="accepted for contract compatibility; cancel is idempotent by state")
+    cancel.add_argument("--idempotency-key", help="deduplicates a retried cancel (same key and reason replays the recorded outcome)")
 
     pause = commands.add_parser(
         "pause", parents=[common], help="pause the supervisor (global control mode), or one task with --task"
@@ -266,9 +266,11 @@ def _cmd_events(ctx: Context, args: argparse.Namespace) -> int:
 
 
 def _cmd_cancel(ctx: Context, args: argparse.Namespace) -> int:
-    result = service.cancel(ctx, args.task_id, reason=args.reason)
+    result = service.cancel(ctx, args.task_id, reason=args.reason, idempotency_key=args.idempotency_key)
     if args.json:
         _out(_dump(result))
+    elif result["accepted"] and result.get("status") == "pending":
+        _out(f"cancel requested for {result['task_id']} (state {result['state']}; the supervisor applies it)")
     elif result["accepted"]:
         _out(f"cancelled {result['task_id']} (state {result['state']})")
     else:
@@ -395,9 +397,9 @@ def _cmd_serve(ctx: Context, args: argparse.Namespace) -> int:
     from . import server
 
     try:
-        httpd = server.make_server(
-            ctx, host=args.host, port=args.port, token=server.read_token(args.token_file), slots_total=args.slots
-        )
+        token = server.read_token(args.token_file)
+        server.scrub_token_environment()  # never inherited by git or any other subprocess
+        httpd = server.make_server(ctx, host=args.host, port=args.port, token=token, slots_total=args.slots)
     except server.ServerConfigError as error:
         raise CliError("invalid_server_config", str(error), service.EXIT_INVALID) from None
     except OSError as error:

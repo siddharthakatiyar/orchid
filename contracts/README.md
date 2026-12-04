@@ -56,7 +56,8 @@ contract tests once the API exists:
 - `base_sha` reachability from `base_ref`; `repo.url` must be cloneable.
 - Action legality: the action × current `state` check against
   `ALLOWED_TRANSITIONS`. A schema-valid `cancel` on a `DONE` task is refused at
-  runtime with `accepted: false`.
+  runtime with `accepted: false`. A `cancel` on any other non-cancelled state is intake: `accepted: true`,
+  `status: "pending"`, state unchanged until the supervisor applies or refuses it.
 - Budget arithmetic (`used <= limit`), `attempts.used <= attempts.limit`, and
   monotonic event sequences across pages (per-page strict increase plus
   `next_cursor` ordering).

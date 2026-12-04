@@ -7,20 +7,32 @@ supervisor reconciles it, exactly as with ``orchidctl submit``. Standard library
 Security model: bind to a loopback address only (anything else is refused before a socket is opened),
 require ``Authorization: Bearer <token>`` on every request (compared in constant time), and reject
 ``Host`` headers that are not loopback names (DNS-rebinding defence). The token comes from a regular
-file owned by the user with mode 0600, or from ``$ORCHID_API_TOKEN``.
+file owned by the user with mode 0600 (opened once with ``O_NOFOLLOW`` and vetted with ``fstat`` on the opened
+descriptor), or from ``$ORCHID_API_TOKEN``. The token is removed from the environment before any subprocess (git)
+can inherit it.
+
+Resource model: request snapshots are taken under a short lock and the lock is released before any socket write;
+concurrent handlers are bounded (excess connections get a JSON ``503``); and every request has a read deadline and a
+write deadline on top of the per-recv socket timeout, so a trickling or non-reading client cannot hold a thread.
+Every failure at the HTTP layer, including protocol errors raised by the standard library, is a JSON ``error``.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
 import stat
 import threading
+import time
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -36,6 +48,12 @@ TOKEN_FILE_ENV = "ORCHID_API_TOKEN_FILE"
 MIN_TOKEN_LENGTH = 16
 MAX_BODY_BYTES = 1024 * 1024
 DEFAULT_PORT = 8765
+MAX_TOKEN_FILE_BYTES = 4096
+MAX_HANDLERS = 32  # concurrent request threads; further connections get 503 overloaded
+READ_DEADLINE = 30.0  # seconds to receive a whole request (request line, headers, body)
+WRITE_DEADLINE = 30.0  # seconds to send a whole response
+_CONTENT_LENGTH = re.compile(r"[0-9]{1,12}")  # ASCII digits only (str.isdigit accepts e.g. superscripts)
+_LIMIT = re.compile(r"[0-9]{1,6}")
 
 _TASK_PATH = re.compile(r"^/v1/tasks/([^/]+)$")
 _ACTIONS_PATH = re.compile(r"^/v1/tasks/([^/]+)/actions$")
@@ -96,7 +114,7 @@ def read_token(token_file: str | os.PathLike[str] | None = None, environ: dict[s
     else:
         raise ServerConfigError(
             f"no API token: pass --token-file, or set ${TOKEN_FILE_ENV} or ${TOKEN_ENV} "
-            "(generate one with `openssl rand -hex 32`, stored in a file with mode 0600)"
+            "(generate one with `openssl rand -hex 32`, stored in a file created with umask 077)"
         )
     if len(token) < MIN_TOKEN_LENGTH:
         raise ServerConfigError(f"the API token must be at least {MIN_TOKEN_LENGTH} characters")
@@ -105,23 +123,49 @@ def read_token(token_file: str | os.PathLike[str] | None = None, environ: dict[s
     return token
 
 
+def scrub_token_environment(environ: dict[str, str] | None = None) -> None:
+    """Remove the API token variables from the environment so no subprocess inherits them."""
+
+    env = os.environ if environ is None else environ
+    for name in (TOKEN_ENV, TOKEN_FILE_ENV):
+        env.pop(name, None)
+    for name in [key for key in env if re.match(r"^ORCHID_API_.*(TOKEN|SECRET)", key, re.IGNORECASE)]:
+        env.pop(name, None)
+
+
 def _read_token_file(path: Path) -> str:
+    """Open once (no symlink, no blocking on a FIFO), vet the opened descriptor, read from that descriptor."""
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
     try:
-        info = os.lstat(path)
+        fd = os.open(path, flags)
     except OSError as error:
+        if error.errno in {errno.ELOOP, getattr(errno, "EMLINK", -1)}:
+            raise ServerConfigError(f"token file {path} must be a regular file (not a symlink or directory)") from None
         raise ServerConfigError(f"cannot read token file {path}: {error.strerror}") from None
-    if not stat.S_ISREG(info.st_mode):
-        raise ServerConfigError(f"token file {path} must be a regular file (not a symlink or directory)")
-    if info.st_uid != os.getuid():
-        raise ServerConfigError(f"token file {path} must be owned by the current user")
-    if stat.S_IMODE(info.st_mode) & 0o077:
-        raise ServerConfigError(
-            f"token file {path} has mode {stat.S_IMODE(info.st_mode):04o}; it must be 0600 (chmod 600 {path})"
-        )
     try:
-        return path.read_text(encoding="utf-8").strip()
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ServerConfigError(f"token file {path} must be a regular file (not a symlink or directory)")
+        if info.st_uid != os.getuid():
+            raise ServerConfigError(f"token file {path} must be owned by the current user")
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise ServerConfigError(
+                f"token file {path} has mode {stat.S_IMODE(info.st_mode):04o}; it must be 0600 (chmod 600 {path})"
+            )
+        data = b""
+        while len(data) <= MAX_TOKEN_FILE_BYTES:
+            chunk = os.read(fd, 1024)
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > MAX_TOKEN_FILE_BYTES:
+            raise ServerConfigError(f"token file {path} is larger than {MAX_TOKEN_FILE_BYTES} bytes")
+        return data.decode("utf-8").strip()
     except (OSError, UnicodeDecodeError) as error:
         raise ServerConfigError(f"cannot read token file {path}: {error}") from None
+    finally:
+        os.close(fd)
 
 
 def _digest(value: str) -> bytes:
@@ -131,7 +175,9 @@ def _digest(value: str) -> bytes:
 class ExecutionApiServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, ctx: Context, host: str, port: int, token: str, *, slots_total: int = 1) -> None:
+    def __init__(
+        self, ctx: Context, host: str, port: int, token: str, *, slots_total: int = 1, max_handlers: int = MAX_HANDLERS
+    ) -> None:
         address = loopback_host(host)
         if len(token) < MIN_TOKEN_LENGTH:
             raise ServerConfigError(f"the API token must be at least {MIN_TOKEN_LENGTH} characters")
@@ -139,8 +185,45 @@ class ExecutionApiServer(ThreadingHTTPServer):
         self.ctx = ctx
         self.slots_total = slots_total
         self._token_digest = _digest(token)
-        self.lock = threading.Lock()  # one writer at a time over the shared state store
+        # Held only while a response document is computed, never across a socket read or write.
+        self.lock = threading.Lock()
+        self.submit_lock = threading.Lock()  # serializes mirror fetches; readers never wait on it
+        self._slots = threading.BoundedSemaphore(max(1, max_handlers))
         super().__init__((address, port), _Handler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            self._reject_busy(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def _reject_busy(self, request: Any) -> None:
+        document = {
+            "schema_version": service.schema.SCHEMA_VERSION, "kind": "error", "code": "overloaded",
+            "message": "too many concurrent requests; retry shortly", "details": [], "status": 503,
+        }
+        body = json.dumps(document, sort_keys=True).encode("utf-8")
+        head = (
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\nCache-Control: no-store\r\nRetry-After: 1\r\nConnection: close\r\n\r\n"
+        )
+        try:
+            request.settimeout(1.0)
+            request.sendall(head.encode("ascii") + body)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
 
     def token_ok(self, presented: str) -> bool:
         return hmac.compare_digest(_digest(presented), self._token_digest)
@@ -156,7 +239,36 @@ class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "orchid-execution-api"
     sys_version = ""
-    timeout = 30.0  # seconds; a stalled client cannot hold a handler thread forever
+    timeout = 30.0  # seconds per socket operation; READ_DEADLINE/WRITE_DEADLINE bound the whole exchange
+
+    def setup(self) -> None:
+        super().setup()
+        self.rfile.close()
+        self.rfile = io.BufferedReader(_DeadlineReader(self), 65536)  # type: ignore[assignment]
+        self.wfile = _DeadlineWriter(self)  # type: ignore[assignment]
+        self._read_deadline = self._write_deadline = time.monotonic() + READ_DEADLINE + WRITE_DEADLINE
+
+    def handle_one_request(self) -> None:
+        now = time.monotonic()
+        self._read_deadline = now + READ_DEADLINE
+        self._write_deadline = now + READ_DEADLINE + WRITE_DEADLINE
+        super().handle_one_request()
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:  # noqa: ARG002
+        """Protocol-level failures (unknown method, bad request line, oversized headers) are JSON too."""
+
+        self.close_connection = True
+        if self.request_version == "HTTP/0.9":  # an unparsable request line: still answer with a full response
+            self.request_version = "HTTP/1.1"
+        try:
+            phrase = HTTPStatus(code).phrase
+        except ValueError:
+            phrase = "error"
+        name = {
+            400: "invalid_request", 408: "request_timeout", 414: "uri_too_long", 431: "headers_too_large",
+            501: "method_not_implemented", 505: "http_version_not_supported",
+        }.get(code, "http_error")
+        self._error(code, name, message or phrase)
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - quiet; never log headers or bodies
         return
@@ -165,6 +277,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, document: dict[str, Any], headers: dict[str, str] | None = None) -> None:
         body = json.dumps(document, sort_keys=True).encode("utf-8")
+        self._write_deadline = time.monotonic() + WRITE_DEADLINE
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -210,9 +323,11 @@ class _Handler(BaseHTTPRequestHandler):
         raw_length = self.headers.get("Content-Length")
         if raw_length is None:
             raise _HttpError(411, "length_required", "Content-Length is required")
-        if not raw_length.isdigit():
+        if len(self.headers.get_all("Content-Length") or []) > 1:
+            raise _HttpError(400, "invalid_request", "Content-Length may be given only once")
+        if not _CONTENT_LENGTH.fullmatch(raw_length.strip()):
             raise _HttpError(400, "invalid_request", "Content-Length is not a number")
-        length = int(raw_length)
+        length = int(raw_length.strip())
         if length > MAX_BODY_BYTES:
             self.close_connection = True
             raise _HttpError(413, "payload_too_large", f"request body exceeds {MAX_BODY_BYTES} bytes")
@@ -221,20 +336,32 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             raise _HttpError(400, "invalid_request", "request body is shorter than Content-Length")
         try:
-            return json.loads(data.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            reason = error.msg if isinstance(error, json.JSONDecodeError) else "body is not UTF-8"
-            raise _HttpError(400, "invalid_json", f"request body is not valid JSON: {reason}") from None
+            document = json.loads(data.decode("utf-8"), parse_constant=_reject_constant, parse_float=_parse_float)
+        except UnicodeDecodeError:
+            raise _HttpError(400, "invalid_json", "request body is not valid JSON: body is not UTF-8") from None
+        except RecursionError:
+            raise _HttpError(400, "invalid_json", "request body is not valid JSON: nested too deeply") from None
+        except json.JSONDecodeError as error:
+            raise _HttpError(400, "invalid_json", f"request body is not valid JSON: {error.msg}") from None
+        except ValueError:  # NaN/Infinity constants, non-finite or enormous numbers
+            raise _HttpError(400, "invalid_json", "request body is not valid JSON: unsupported number") from None
+        if service.has_unpaired_surrogate(document):
+            raise _HttpError(400, "invalid_json", "request body is not valid JSON: unpaired surrogate in a string")
+        return document
 
     # -- dispatch ---------------------------------------------------------------------------
 
     def _handle(self, method: str) -> None:
-        if not self._authorized():
-            self.close_connection = True
-            return
-        parts = urlsplit(self.path)
-        path = parts.path
         try:
+            if not self._authorized():
+                self.close_connection = True
+                return
+            try:
+                parts = urlsplit(self.path)
+                query = parse_qs(parts.query, keep_blank_values=True)
+            except ValueError:
+                raise _HttpError(400, "invalid_request", "malformed request target") from None
+            path = parts.path
             route = self._route(method, path)
             if route is None:
                 self._error(404, "not_found", f"no such endpoint: {path}")
@@ -242,13 +369,21 @@ class _Handler(BaseHTTPRequestHandler):
             if route is False:
                 self._error(405, "method_not_allowed", f"{method} is not allowed on {path}")
                 return
-            route(parse_qs(parts.query, keep_blank_values=True))
+            route(query)
         except _HttpError as error:
             self._error(error.status, error.code, error.message)
         except CliError as error:
             self._cli_error(error)
-        except Exception as error:  # noqa: BLE001 - stable code, no traceback, no secrets
-            self._error(500, "internal_error", f"{type(error).__name__}: {error}")
+        except TimeoutError:  # read/write deadline: the client is too slow; do not keep the connection
+            self.close_connection = True
+            try:
+                self._error(408, "request_timeout", "the request was not received in time")
+            except OSError:
+                pass
+        except (BrokenPipeError, ConnectionError):
+            self.close_connection = True
+        except Exception:  # noqa: BLE001 - generic message: no exception text, traceback or secrets reach the client
+            self._error(500, "internal_error", "internal error")
 
     def _route(self, method: str, path: str) -> Any:
         if path == "/v1/tasks":
@@ -280,17 +415,24 @@ class _Handler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:  # noqa: N802
         self._handle("DELETE")
 
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._handle("HEAD")
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self._handle("OPTIONS")
+
     # -- endpoints --------------------------------------------------------------------------
 
     def _post_tasks(self, query: dict[str, list[str]]) -> None:
         document = self._read_json()
-        with self.server.lock:
+        with self.server.submit_lock:  # mirror fetches serialize; the store makes intake itself atomic
             task, created = service.submit(self.server.ctx, document)
         self._send(201 if created else 200, task, {"Location": f"/v1/tasks/{task['task_id']}"})
 
     def _get_task(self, task_id: str) -> None:
         with self.server.lock:
-            self._send(200, service.task_document(self.server.ctx, task_id))
+            document = service.task_document(self.server.ctx, task_id)
+        self._send(200, document)
 
     def _post_action(self, task_id: str) -> None:
         request = self._read_json()
@@ -306,7 +448,7 @@ class _Handler(BaseHTTPRequestHandler):
         limit_text = _one(query, "limit")
         if limit_text is None:
             limit = service.EVENT_PAGE_DEFAULT_LIMIT
-        elif limit_text.isdigit():
+        elif _LIMIT.fullmatch(limit_text):
             limit = int(limit_text)
         else:
             raise _HttpError(400, "invalid_limit", "limit must be a positive integer")
@@ -316,7 +458,56 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _get_capacity(self, query: dict[str, list[str]]) -> None:
         with self.server.lock:
-            self._send(200, service.capacity_document(self.server.ctx, slots_total=self.server.slots_total))
+            document = service.capacity_document(self.server.ctx, slots_total=self.server.slots_total)
+        self._send(200, document)
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Socket reads bounded by the request's overall read deadline as well as the per-recv timeout."""
+
+    def __init__(self, handler: _Handler) -> None:
+        self._handler = handler
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        handler = self._handler
+        remaining = handler._read_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request read deadline exceeded")
+        handler.connection.settimeout(min(handler.timeout, remaining))
+        return handler.connection.recv_into(buffer)
+
+
+class _DeadlineWriter(io.RawIOBase):
+    """Socket writes bounded by the response's write deadline (``sendall`` is bounded as a whole)."""
+
+    def __init__(self, handler: _Handler) -> None:
+        self._handler = handler
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Any) -> int:
+        handler = self._handler
+        remaining = handler._write_deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("response write deadline exceeded")
+        handler.connection.settimeout(min(handler.timeout, remaining))
+        handler.connection.sendall(data)
+        return len(data)
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"unsupported JSON constant {name}")
+
+
+def _parse_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("number out of range")
+    return value
 
 
 class _HttpError(Exception):
@@ -342,6 +533,7 @@ def _is_loopback_ip(name: str) -> bool:
 
 
 def make_server(
-    ctx: Context, *, host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str, slots_total: int = 1
+    ctx: Context, *, host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str, slots_total: int = 1,
+    max_handlers: int = MAX_HANDLERS,
 ) -> ExecutionApiServer:
-    return ExecutionApiServer(ctx, host, port, token, slots_total=slots_total)
+    return ExecutionApiServer(ctx, host, port, token, slots_total=slots_total, max_handlers=max_handlers)

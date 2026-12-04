@@ -5,13 +5,14 @@ loopback address. It is a transport over the same functions `orchidctl` calls (`
 response and the matching `orchidctl … --json` output are the same document; the test-suite checks that.
 
 **The API writes into intake and the supervisor reconciles.** `POST /v1/tasks` persists a `READY` task through
-`StateStore`, exactly like `orchidctl submit`; `POST …/actions` goes through the state store's transition table. A
-request never claims a task, starts a worker or sets a state itself.
+`StateStore`, exactly like `orchidctl submit`; `POST …/actions` records an intake row (cancellation, revision, hold)
+and an event. A request never claims a task, starts a worker or sets a task state itself: `cancel` included, which the
+supervisor applies or refuses.
 
 ## Running it
 
 ```
-openssl rand -hex 32 > ~/.orchid-api-token && chmod 600 ~/.orchid-api-token
+(umask 077 && openssl rand -hex 32 > ~/.orchid-api-token)   # created private; never 0644, not even briefly
 uv run --frozen orchidctl serve --token-file ~/.orchid-api-token            # 127.0.0.1:8765
 curl -H "Authorization: Bearer $(cat ~/.orchid-api-token)" http://127.0.0.1:8765/v1/capacity
 ```
@@ -29,13 +30,22 @@ curl -H "Authorization: Bearer $(cat ~/.orchid-api-token)" http://127.0.0.1:8765
 - **Loopback only.** Wildcard (`0.0.0.0`, `::`), private, public and non-IP host names are refused. Requests whose
   `Host` header is not a loopback name get `403 forbidden_host` (DNS-rebinding defence).
 - **Bearer token on every request**, including 404s. Tokens are at least 16 characters, printable, without
-  whitespace. A token file must be a regular file (no symlink), owned by you, mode `0600` (any group/other bit is
-  refused). The comparison is `hmac.compare_digest` over fixed-length SHA-256 digests, so timing reveals neither the
+  whitespace. A token file is opened **once** with `O_NOFOLLOW | O_NONBLOCK`, then the opened descriptor is checked with
+  `fstat` (regular file, owned by you, mode `0600`; any group/other bit is refused) and read from that same
+  descriptor, so replacing the path between check and read cannot swap the token. The server removes
+  `ORCHID_API_TOKEN*` from its environment after reading it, and the git environment drops those variables too, so no
+  credential helper or ssh wrapper inherits the token. The comparison is `hmac.compare_digest` over fixed-length SHA-256 digests, so timing reveals neither the
   token nor its length. A missing, malformed or wrong credential gets the same `401` with `WWW-Authenticate: Bearer`.
 - **No TLS, no scopes, one token.** Loopback plus one token is the Phase 1–2 model; per-principal scopes and TLS
   belong to the hosted phases.
-- Request bodies are limited to 1 MiB and need a `Content-Length` (chunked is refused with 411). Errors never include
-  tracebacks, and repository credentials are redacted from messages.
+- Request bodies are limited to 1 MiB and need a single ASCII-decimal `Content-Length` (chunked is refused with 411).
+  Errors never include tracebacks, and repository credentials are redacted from messages. An unexpected failure is a
+  generic `500 internal_error` ("internal error"): the exception text is never sent to the client.
+- **Bounded resources.** At most 32 requests run concurrently; further connections get `503 overloaded`
+  (`Retry-After: 1`). Each request has a 30 s read deadline (request line, headers and body together) and a 30 s write
+  deadline on top of the per-recv socket timeout, so a trickling or non-reading client is dropped (`408 request_timeout`
+  when it can still be told). Response documents are built from a snapshot under a short lock that is released before
+  any socket write; mirror fetches for `POST /v1/tasks` use a separate lock readers never wait on.
 
 ## Endpoints
 
@@ -47,28 +57,38 @@ curl -H "Authorization: Bearer $(cat ~/.orchid-api-token)" http://127.0.0.1:8765
 | `GET /v1/events?since=<cursor>[&task_id=<id>][&limit=<n>]` | `200` | `event_page` |
 | `GET /v1/capacity` | `200` | `capacity` |
 
-Every failure is an `error` document (`{"kind":"error","code":…,"message":…,"details":[…],"status":N}`).
+Every failure is an `error` document (`{"kind":"error","code":…,"message":…,"details":[…],"status":N}`), including
+failures of the HTTP layer itself: an unknown method (`501 method_not_implemented`), a malformed request line or
+target (`400 invalid_request`), oversized headers (`431`), non-ASCII or oversized numbers in `Content-Length`,
+`since` or `limit`, numbers beyond Python's integer limit, `NaN`/`Infinity`/`1e999`, and unpaired surrogates in a JSON
+string (all `400`). **One explicit exception:** an action the engine *refuses* (`accepted: false`) is `409` with an
+`action_result` body, not an `error`.
 
 | Status | Codes |
 | --- | --- |
 | 400 | `invalid_json`, `invalid_submission`, `invalid_action`, `invalid_task_id`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `invalid_request` |
+| 408 / 503 | `request_timeout` / `overloaded` |
 | 401 / 403 | `unauthorized` / `forbidden_host` |
 | 404 / 405 | `not_found` / `method_not_allowed` |
-| 409 | `idempotency_conflict` (also `409` with an `action_result` body for a refused action) |
+| 409 | `idempotency_conflict` (and `409` with an `action_result` body for a refused action: the one non-`error` failure) |
 | 411 / 413 | `length_required` / `payload_too_large` |
 | 422 | `invalid_repo_url`, `base_ref_missing`, `base_sha_missing`, `base_sha_not_reachable` |
-| 501 | `not_implemented` |
+| 501 | `not_implemented`, `method_not_implemented` |
 | 502 | `fetch_failed`, `mirror_failed` |
 | 500 | `internal_error`, `state_unusable` and other root failures |
 
 ### Submit and idempotency
 
 The idempotency key is `(correlation_id, revision)`, the same rule as `orchidctl submit`: the task id is
-`<correlation_id>-r<revision>`. Resubmitting an identical document returns the existing task (`200`, no new events); a
+`<correlation_id>-r<revision>`. When that would exceed the 128-character task id limit (a long slug and a huge
+revision), the id is derived from a digest of the whole key instead (`<slug-prefix>-<16 hex>`), and the derived id is
+validated before any repository or database change, so a submit can never leave a task it cannot render. Resubmitting an identical document returns the existing task (`200`, no new events); a
 different document under the same pair is `409 idempotency_conflict`; a new `revision` is a new task. Validation order
 is the CLI's: JSON Schema (all violations in `details`), then server-side checks, then the repository (mirror fetch and
-base verification) before anything is written, so a failed submit leaves no task. Concurrent identical submits create
-one task.
+base verification) before anything is written, so a failed submit leaves no task. Compare-or-insert and the `DRAFT` → `READY` step are **one store transaction**
+(`StateStore.submit_intake`, `BEGIN IMMEDIATE`), so two processes (HTTP and CLI, or two servers) submitting one key
+create one task, and whichever arrives second goes through the same contract comparison as any replay: an identical
+contract is a replay, a different one is `409 idempotency_conflict`, never an acknowledged replay.
 
 ### Actions
 
@@ -77,18 +97,39 @@ The request is an `action_request` (`idempotency_key`, `action`, plus `gate`/`de
 
 | Action | Today |
 | --- | --- |
-| `cancel` | Done. Goes through `StateStore.transition_task`; idempotent by state, so a retried POST applies once. A cancel the table refuses returns `409` with `accepted: false`. |
+| `cancel` | Done, as intake (see [Cancel](#cancel)). `200` with `status: "pending"` (queued) or `"applied"` (already cancelled); `409` with `accepted: false` when the transition table has no edge (a `DONE` task). |
 | `revise {feedback}` | Done. Writes intake (see [Revise](#revise)). `200` queued, `409` refused with the reason. |
 | `approve {gate, decision}` | `501`: no human gates (`approval_required` events are not emitted yet). |
 | `continue_review` | `501`: not exposed through the API yet (it exists as an internal supervisor operation). |
 | `pause`, `resume` | Done, per task (see [Pause and resume](#pause-and-resume)). Orchid's global control mode stays `orchidctl pause`/`resume` without `--task`. |
 | `retry` | `501`: BLOCKED → REVIEW is still illegal. |
 
-A `501` changes nothing. `revise`, `pause` and `resume` use an **action idempotency ledger**
+A `501` changes nothing. `cancel`, `revise`, `pause` and `resume` use an **action idempotency ledger**
 (`api_action_ledger`, migration 0005), keyed by `(task, idempotency_key)` and the digest of the request: a replay of the
 same body returns the stored `action_result` and writes nothing (no new event, no second revision); the same key with a
 different body is `409 idempotency_conflict`. Only accepted outcomes are recorded, so a refused `revise` can be retried
-under the same key once the task reaches a revisable state. `cancel` is idempotent by state and needs no ledger.
+under the same key once the task reaches a revisable state.
+
+### Cancel
+
+`cancel {reason?}` follows the same pattern as revise and pause: **the request writes intake, the supervisor changes
+state.**
+
+- The API inserts a `pending` row in `task_cancellations` (migration 0006) keyed by the action's idempotency key and
+  appends one `cancel_requested` event. The task state does not change. The receipt is an `action_result` with
+  `accepted: true`, `status: "pending"` and the unchanged `state`.
+- The supervisor reconciles it at the top of every loop pass (`StateStore.reconcile_cancellations`, even while the task
+  is paused): in one transaction it takes the task to `CANCELLED` through the transition table (a `task_transitioned`
+  event by `supervisor`) and marks the row `applied`, or, if the table has no edge from the task's state by then
+  (it reached `DONE` first), marks it `refused` with the reason and appends a `cancel_refused` event.
+  A cancel is therefore applied at the next stage boundary, not in the middle of a provider call or test run.
+- Replaying the same key returns the recorded `event_sequence` and the intake's current `status`
+  (`pending`, `applied` or `refused`) with the current task `state`; poll the task or the events for the outcome.
+  The same key with a different `reason` is `409 idempotency_conflict`.
+- A task that is already `CANCELLED` is `accepted: true`, `status: "applied"`, `already cancelled`. A `DONE` task has no
+  edge to `CANCELLED` and is refused at intake (`accepted: false`, `status: "refused"`, `409`, not recorded).
+- Events: `state_changed` with reason `cancel requested` / `cancel refused: …`, and the cancellation itself as
+  `state_changed` `X` → `CANCELLED`.
 
 ### Revise
 
@@ -138,7 +179,8 @@ task state and of the global control mode.
 `GET /v1/events?since=<cursor>` is the durable `events` table mapped onto the contract's event types (the table in
 [ORCHIDCTL.md](ORCHIDCTL.md#events)), across all tasks, ordered by one global sequence. The cursor is the decimal
 sequence and is opaque to clients: pass a page's `next_cursor` back as `since`. `task_id` filters to one task; `limit`
-(default 500, max 1000) bounds the raw events scanned per page, and `next_cursor` advances past events that have no
+(default 500, max 1000) bounds the raw events scanned per page (the sequence and task filters and the `LIMIT` are
+applied in SQL, so a poll near the end of a long history reads only its page), and `next_cursor` advances past events that have no
 contract form. Revise and per-task pause/resume are visible as `state_changed` events whose `reason` starts with `revision requested`,
 `task paused` or `task resumed` (`from` equals `to`), and the reconcile appears as `state_changed` `DONE`/`BLOCKED`/`ESCALATED`
 → `READY` with reason `revision`. Only these event types are produced today: `accepted`, `state_changed`, `gate_result` (review), `done`,

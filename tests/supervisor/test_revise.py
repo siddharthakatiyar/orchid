@@ -185,3 +185,41 @@ def test_cli_revise_and_task_pause(fixture, capsys: pytest.CaptureFixture[str]) 
     assert cli.main(["resume", "--task", task_id, *base]) == 0
     capsys.readouterr()
     assert cli.main(["revise", "nope", "--feedback", "x", *base]) == 3
+
+
+def test_cancel_is_intake_and_the_supervisor_applies_it(fixture) -> None:
+    ctx, task_id, ticket = _ctx(fixture), fixture.ticket["task_id"], fixture.ticket
+    supervisor = fixture.supervisor()
+    supervisor._create_or_load(validate_task_contract(ticket))
+    supervisor._accept(validate_task_contract(ticket))
+
+    receipt = service.apply_action(ctx, task_id, _request("cancel", "x1", reason="superseded"))
+    assert schema.validate(receipt, "action_result") == []
+    assert receipt["accepted"] and receipt["status"] == "pending" and receipt["state"] == "READY"
+    assert ctx.store.get_task(task_id)["state"] == "READY"  # the API wrote intake only
+
+    outcome = fixture.supervisor().run(ticket)  # level-triggered: the supervisor applies the cancellation
+    assert outcome.state == "CANCELLED"
+    assert ctx.store.get_task(task_id)["attempts"] == []
+    assert [c["status"] for c in ctx.store.list_cancellations(task_id)] == ["applied"]
+    replay = service.apply_action(ctx, task_id, _request("cancel", "x1", reason="superseded"))
+    assert replay["status"] == "applied" and replay["state"] == "CANCELLED"
+    assert replay["event_sequence"] == receipt["event_sequence"]
+
+
+def test_cancel_is_applied_at_the_next_stage_boundary_even_while_paused(fixture) -> None:
+    ctx, task_id = _ctx(fixture), fixture.ticket["task_id"]
+    supervisor = fixture.supervisor()
+    original = supervisor._after_transition
+
+    def cancel_after_candidate(state: TaskState) -> None:
+        original(state)
+        if state is TaskState.SELF_TEST:
+            service.apply_action(ctx, task_id, _request("pause", "p-c"))
+            service.apply_action(ctx, task_id, _request("cancel", "x-mid"))
+
+    supervisor._after_transition = cancel_after_candidate  # type: ignore[method-assign]
+    outcome = supervisor.run(fixture.ticket)
+    assert outcome.state == "CANCELLED"  # cancel wins over the hold; no further stage ran
+    assert [c["status"] for c in ctx.store.list_cancellations(task_id)] == ["applied"]
+    assert ctx.store.list_events(task_id=task_id)[-1]["actor"] == "supervisor"

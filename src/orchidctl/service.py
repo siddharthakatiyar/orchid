@@ -36,7 +36,7 @@ from host.root import (
     load_host_root_setting,
     resolve_root,
 )
-from state import IdempotencyConflictError, InvalidTransitionError, NotFoundError, StateStore, StateStoreError, TaskState
+from state import IdempotencyConflictError, NotFoundError, StateStore, StateStoreError, TaskState
 from state.models import TERMINAL_STATES
 
 from . import schema
@@ -50,6 +50,7 @@ EXIT_REFUSED = 4  # action refused by the transition table, or idempotency confl
 EXIT_REPOSITORY = 5  # mirror fetch failed, base_ref/base_sha missing
 EXIT_ROOT = 6  # durable root unusable
 
+_TASK_ID_MAX = 128
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _GIT_OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 _GLOB_CHARS = set("*?[")
@@ -193,9 +194,34 @@ def derive_task_id(correlation_id: str, revision: int) -> str:
 
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", correlation_id).strip("-._")
     if slug != correlation_id or not slug or len(slug) > 100 or ".." in slug:
-        digest = hashlib.sha256(correlation_id.encode()).hexdigest()[:8]
+        digest = hashlib.sha256(correlation_id.encode("utf-8", "surrogatepass")).hexdigest()[:8]
         slug = f"{(slug[:80].strip('-._') or 'task')}-{digest}".replace("..", ".")
-    return f"{slug}-r{revision}"
+    task_id = f"{slug}-r{revision}"
+    if len(task_id) > _TASK_ID_MAX:
+        # An enormous revision cannot overflow the 128-character id guard: derive a bounded id from a
+        # digest of the whole idempotency key instead (ids that fit keep the readable form above).
+        full = hashlib.sha256(f"{correlation_id}\0{revision}".encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        task_id = f"{(slug[:80].strip('-._') or 'task')}-{full}"
+    return task_id
+
+
+def has_unpaired_surrogate(value: Any) -> bool:
+    """True if any string (or object key) in a decoded JSON value is not valid Unicode scalars."""
+
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
 
 
 def _canonical_submission(document: Mapping[str, Any]) -> dict[str, Any]:
@@ -249,6 +275,8 @@ def submit(ctx: Context, document: Any) -> tuple[dict[str, Any], bool]:
     errors = schema.validate(document, "task_submission") if isinstance(document, dict) else ["$: must be an object"]
     if not errors:
         errors = _semantic_errors(document)
+    if not errors and has_unpaired_surrogate(document):
+        errors = ["$: contains an unpaired UTF-16 surrogate (not valid Unicode text)"]
     if errors:
         raise CliError("invalid_submission", "submission does not satisfy execution-api.v1", EXIT_INVALID, errors)
     try:
@@ -258,9 +286,15 @@ def submit(ctx: Context, document: Any) -> tuple[dict[str, Any], bool]:
         raise CliError("invalid_repo_url", str(error), EXIT_INVALID) from None
 
     task_id = derive_task_id(document["correlation_id"], document["revision"])
-    existing = _find_task(ctx, task_id)
-    if existing is not None:
-        return _replay(ctx, existing, stored), False
+    if not _TASK_ID_RE.fullmatch(task_id):  # before any repository or database change
+        raise CliError("invalid_task_id", f"derived task id is not valid: {task_id[:64]!r}", EXIT_INVALID)
+    contract = {"execution_api": stored}
+    try:
+        replayed = ctx.store.replay_intake(task_id, contract=contract)
+    except IdempotencyConflictError:
+        raise _submit_conflict(task_id) from None
+    if replayed is not None:
+        return task_document(ctx, task_id), False
 
     repo = stored["repo"]
     try:
@@ -290,41 +324,28 @@ def submit(ctx: Context, document: Any) -> tuple[dict[str, Any], bool]:
         except sqlite3.IntegrityError:  # another submit registered the project first
             pass
     try:
-        ctx.store.create_task(
+        # Compare-or-insert and DRAFT -> READY are one store transaction: a concurrent submitter of the same key
+        # (another process, the CLI) either wins and we compare against its contract, or loses the same way.
+        _, created = ctx.store.submit_intake(
             task_id,
             project_id,
             _title(document["task"]["objective"]),
             base.base_sha,
-            contract={"execution_api": stored},
+            contract=contract,
             max_retries=document["budget"]["attempts"] - 1,
             actor="orchidctl",
         )
-        created = True
-    except sqlite3.IntegrityError:  # lost a race with an identical concurrent submit
-        created = False
-    task = ctx.store.get_task(task_id)
-    if created or task["state"] == TaskState.DRAFT.value:
-        _make_ready(ctx, task)
+    except IdempotencyConflictError:
+        raise _submit_conflict(task_id) from None
     return task_document(ctx, task_id), created
 
 
-def _replay(ctx: Context, existing: dict[str, Any], stored: Mapping[str, Any]) -> dict[str, Any]:
-    previous = existing["contract"].get("execution_api")
-    if previous != dict(stored):
-        raise CliError(
-            "idempotency_conflict",
-            f"task {existing['id']} already exists for this correlation_id and revision with a different document; "
-            "bump `revision` to submit a changed contract",
-            EXIT_REFUSED,
-        )
-    if existing["state"] == TaskState.DRAFT.value:
-        _make_ready(ctx, existing)
-    return task_document(ctx, existing["id"])
-
-
-def _make_ready(ctx: Context, task: Mapping[str, Any]) -> None:
-    ctx.store.transition_task(
-        task["id"], TaskState.READY, evidence=_commit_evidence(task["base_sha"]), actor="orchidctl"
+def _submit_conflict(task_id: str) -> CliError:
+    return CliError(
+        "idempotency_conflict",
+        f"task {task_id} already exists for this correlation_id and revision with a different document; "
+        "bump `revision` to submit a changed contract",
+        EXIT_REFUSED,
     )
 
 
@@ -428,10 +449,13 @@ def task_list(ctx: Context, *, project: str | None = None, state: str | None = N
 # --- events ---------------------------------------------------------------------------------
 
 
+_CURSOR_RE = re.compile(r"[0-9]{1,18}")  # ASCII digits only; fits a signed 64-bit event sequence
+
+
 def parse_cursor(value: str | None) -> int:
     if value is None or value == "":
         return 0
-    if not value.isdigit():
+    if not _CURSOR_RE.fullmatch(value):
         raise CliError("invalid_cursor", f"invalid cursor {value!r}: expected the next_cursor of a previous page", EXIT_INVALID)
     return int(value)
 
@@ -460,9 +484,11 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
         else:
             contract_type = "state_changed"
             payload = {"from": event["from_state"], "to": target, "reason": reason}
-    elif kind in {"revision_requested", "task_paused", "task_resumed"} and event["to_state"]:
+    elif kind in {"revision_requested", "task_paused", "task_resumed", "cancel_requested", "cancel_refused"} \
+            and event["to_state"]:
         contract_type = "state_changed"
-        label = {"revision_requested": "revision requested", "task_paused": "task paused", "task_resumed": "task resumed"}[kind]
+        label = {"revision_requested": "revision requested", "task_paused": "task paused", "task_resumed": "task resumed",
+                 "cancel_requested": "cancel requested", "cancel_refused": "cancel refused"}[kind]
         payload = {"from": event["to_state"], "to": event["to_state"],
                    "reason": f"{label}: {reason}" if reason else label}
     elif kind == "review_recorded":
@@ -488,9 +514,7 @@ def event_page(ctx: Context, task_id: str, since: int = 0) -> dict[str, Any]:
     revision = task["contract"].get("execution_api", {}).get("revision", 1)
     events = []
     last = since
-    for raw in ctx.store.list_events(task_id=task_id):
-        if raw["sequence"] <= since:
-            continue
+    for raw in ctx.store.list_events(task_id=task_id, after_sequence=since):
         last = raw["sequence"]  # advance past events with no contract form too
         converted = _contract_event(ctx, raw, revision)
         if converted is not None:
@@ -520,11 +544,8 @@ def global_event_page(
     events: list[dict[str, Any]] = []
     last = since
     scanned = 0
-    for raw in ctx.store.list_events(task_id=task_id):
-        if raw["sequence"] <= since:
-            continue
-        if scanned >= limit:
-            break
+    # Filter, order and LIMIT in SQL: only this page is read and decoded, however long the history is.
+    for raw in ctx.store.list_events(task_id=task_id, after_sequence=since, limit=limit):
         scanned += 1
         last = raw["sequence"]
         revision = revisions.get(raw["task_id"])
@@ -547,25 +568,7 @@ def is_terminal(ctx: Context, task_id: str) -> bool:
 
 
 def _latest_sequence(ctx: Context, task_id: str) -> int:
-    events = ctx.store.list_events(task_id=task_id)
-    return events[-1]["sequence"] if events else 1
-
-
-def cancel(ctx: Context, task_id: str, *, reason: str | None = None) -> dict[str, Any]:
-    """The ``cancel`` action. Cancelling an already-cancelled task is an accepted no-op."""
-
-    task = _require_task(ctx, task_id)
-    if reason is not None and not reason.strip():
-        raise CliError("invalid_reason", "reason must be non-empty when provided", EXIT_INVALID)
-    if task["state"] == TaskState.CANCELLED.value:
-        return _action_result("cancel", task, True, "already cancelled", _latest_sequence(ctx, task_id))
-    try:
-        updated = ctx.store.transition_task(
-            task_id, TaskState.CANCELLED, evidence=_commit_evidence(task["base_sha"]), actor="operator", reason=reason
-        )
-    except InvalidTransitionError as error:
-        return _action_result("cancel", task, False, str(error), _latest_sequence(ctx, task_id))
-    return _action_result("cancel", updated, True, reason, _latest_sequence(ctx, task_id))
+    return ctx.store.last_event_sequence(task_id)
 
 
 def _digest(action: str, **fields: Any) -> str:
@@ -582,7 +585,29 @@ def _new_key() -> str:
 
 def _from_ledger(ctx: Context, action: str, task_id: str, outcome: Mapping[str, Any]) -> dict[str, Any]:
     task = _require_task(ctx, task_id)
-    return _action_result(action, task, outcome["accepted"], outcome.get("reason"), outcome["event_sequence"])
+    return _action_result(action, task, outcome["accepted"], outcome.get("reason"), outcome["event_sequence"],
+                          status=outcome.get("status"))
+
+
+def cancel(ctx: Context, task_id: str, *, reason: str | None = None, idempotency_key: str | None = None) -> dict[str, Any]:
+    """The ``cancel`` action: write cancel intake. The supervisor applies or refuses it.
+
+    ``accepted: true`` with ``status: "pending"`` means the intent is recorded and the task state is unchanged;
+    the supervisor cancels the task (or refuses, ``status: "refused"``) at its next reconcile and the same key
+    then reports that outcome. An already-cancelled task is ``status: "applied"``; a DONE task is refused.
+    """
+
+    _require_task(ctx, task_id)
+    if reason is not None and not reason.strip():
+        raise CliError("invalid_reason", "reason must be non-empty when provided", EXIT_INVALID)
+    try:
+        outcome = ctx.store.request_cancellation(
+            task_id, idempotency_key=idempotency_key or _new_key(), request_sha256=_digest("cancel", reason=reason),
+            reason=reason,
+        )
+    except IdempotencyConflictError as error:
+        raise CliError("idempotency_conflict", str(error), EXIT_REFUSED) from None
+    return _from_ledger(ctx, "cancel", task_id, outcome)
 
 
 def revise(ctx: Context, task_id: str, *, feedback: str, idempotency_key: str | None = None) -> dict[str, Any]:
@@ -625,7 +650,9 @@ def hold(ctx: Context, task_id: str, *, paused: bool, reason: str | None = None,
     return _from_ledger(ctx, action, task_id, outcome)
 
 
-def _action_result(action: str, task: Mapping[str, Any], accepted: bool, reason: str | None, sequence: int) -> dict[str, Any]:
+def _action_result(
+    action: str, task: Mapping[str, Any], accepted: bool, reason: str | None, sequence: int, status: str | None = None
+) -> dict[str, Any]:
     result: dict[str, Any] = {
         "schema_version": schema.SCHEMA_VERSION,
         "kind": "action_result",
@@ -635,6 +662,8 @@ def _action_result(action: str, task: Mapping[str, Any], accepted: bool, reason:
         "state": task["state"],
         "event_sequence": sequence,
     }
+    if status:
+        result["status"] = status
     if reason:
         result["reason"] = reason[:2000]
     return result
@@ -651,8 +680,8 @@ NOT_IMPLEMENTED_ACTIONS = {
 def apply_action(ctx: Context, task_id: str, request: Any) -> dict[str, Any]:
     """``POST /v1/tasks/{id}/actions``: validate an ``action_request`` and dispatch it.
 
-    ``cancel`` goes through the transition table; ``revise``, ``pause`` and ``resume`` write intake (revision
-    row, task hold) with an idempotency ledger and never start work themselves. Every other action the
+    ``cancel``, ``revise``, ``pause`` and ``resume`` write intake (cancellation or revision row, task hold) with
+    an idempotency ledger; the supervisor makes every state change and no action starts work itself. Every other action the
     contract defines is refused with ``not_implemented`` after the request itself has been validated.
     """
 
@@ -662,7 +691,7 @@ def apply_action(ctx: Context, task_id: str, request: Any) -> dict[str, Any]:
     _require_task(ctx, task_id)
     action = request["action"]
     if action == "cancel":
-        return cancel(ctx, task_id, reason=request.get("reason"))
+        return cancel(ctx, task_id, reason=request.get("reason"), idempotency_key=request["idempotency_key"])
     if action == "revise":
         return revise(ctx, task_id, feedback=request["feedback"], idempotency_key=request["idempotency_key"])
     if action in {"pause", "resume"}:
