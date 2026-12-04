@@ -15,6 +15,23 @@ code.
 
 ### Added
 
+- Durable root by default (`docs/DURABLE_ROOT.md`): state, journals, mirrors, worktrees and logs live under `~/.orchid`,
+  overridable by `--root`, `$ORCHID_HOME` or a `root:` key in the host config. Every start checks that the root is
+  owned by the current user, mode `0700` or tighter, not an unexpected symlink, not on a temporary or memory-backed
+  filesystem and has no replaceable ancestor, and refuses with a stable error code and the remedy otherwise.
+  `orchidctl init [--fix-permissions]` creates or repairs it. Explicit `--root`/`$ORCHID_HOME` paths keep working
+  wherever they point (owner and mode are still checked; the existing group- or world-writable refusal now also covers
+  group- or world-readable).
+- Recovery across reboots (`docs/RECOVERY.md`): `orchidctl recover` reconciles tasks, jobs and worktrees after a reboot or
+  crash using `reconcile_process_journal` (the `ps` twin on macOS) and a boot marker. A task recorded as `RUNNING` with
+  no live job goes to `RETRYABLE` or `BLOCKED` (or is left for the supervisor when a result is persisted); worktrees
+  nobody owns are removed or retained and their records closed. Idempotent and journalled. Adds
+  `StateStore.set_worktree_status` and `WorktreeManager.retire_execution`.
+- Standing per-project execution policy (`docs/POLICY.md`): a durable, validated, journalled record of allowed engines and
+  providers, commands and test commands, network policy, maximum runtime, budget and the actions that still need a
+  human grant. The supervisor consults it before each provider call and before verification; anything outside it still
+  needs a per-call grant. `orchidctl policy show|set|clear` with `--json`. Migration `0004`. No policy means no change.
+
 - `orchidctl`: the Execution API v1 contract as a CLI (`submit`, `status`, `events [--follow] [--since]`,
   `list`, `cancel`, `pause`/`resume`, `provider-wait-tick`), installed as a console script and runnable
   as `python -m orchidctl`. Every command takes `--json`, emits documents that validate against

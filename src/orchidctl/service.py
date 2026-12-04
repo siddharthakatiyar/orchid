@@ -133,6 +133,55 @@ def recover(ctx: Context, log_roots: list[str] | None = None) -> dict[str, Any]:
     return report.to_json()
 
 
+# --- policy ---------------------------------------------------------------------------------
+
+POLICY_ACTOR = "operator"
+
+
+def _policy_json(record: Any) -> dict[str, Any]:
+    return {"kind": "policy", "schema_version": schema.SCHEMA_VERSION, **record.to_json()}
+
+
+def policy_show(ctx: Context, project: str | None, *, history: bool = False) -> dict[str, Any]:
+    """``orchidctl policy show``: the standing policy of one project (``policy: null`` when none), or all of them."""
+
+    from policy import PolicyStore
+
+    policies = PolicyStore(ctx.store)
+    if project is None:
+        document: dict[str, Any] = {
+            "kind": "policy_list", "schema_version": schema.SCHEMA_VERSION,
+            "policies": [record.to_json() for record in policies.list()],
+        }
+    else:
+        record = policies.get(project)
+        document = (
+            _policy_json(record) if record is not None
+            else {"kind": "policy", "schema_version": schema.SCHEMA_VERSION, "project_id": project, "policy": None,
+                  "version": None, "sha256": None, "updated_at": None, "updated_by": None}
+        )
+    if history:
+        document["history"] = policies.history(project)
+    return document
+
+
+def policy_set(ctx: Context, project: str, document: Any, *, reason: str | None = None) -> dict[str, Any]:
+    from policy import PolicyError, PolicyStore
+
+    try:
+        return _policy_json(PolicyStore(ctx.store).set(project, document, actor=POLICY_ACTOR, reason=reason))
+    except PolicyError as error:
+        raise CliError("invalid_policy", "policy is invalid", EXIT_INVALID, details=error.errors) from None
+
+
+def policy_clear(ctx: Context, project: str, *, reason: str | None = None) -> dict[str, Any]:
+    from policy import PolicyStore
+
+    cleared = PolicyStore(ctx.store).clear(project, actor=POLICY_ACTOR, reason=reason)
+    return {"kind": "policy", "schema_version": schema.SCHEMA_VERSION, "project_id": project, "policy": None,
+            "cleared": cleared}
+
+
 # --- submit ---------------------------------------------------------------------------------
 
 

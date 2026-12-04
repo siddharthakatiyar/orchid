@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -322,7 +323,15 @@ def test_usage_errors_exit_2(env, capsys) -> None:
 
 
 def test_every_command_accepts_json(env, capsys) -> None:
-    for command in cli.build_parser()._subparsers._group_actions[0].choices.values():  # noqa: SLF001
+    def leaves(parser):
+        nested = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]  # noqa: SLF001
+        if not nested:
+            yield parser
+        for action in nested:
+            for child in action.choices.values():
+                yield from leaves(child)
+
+    for command in leaves(cli.build_parser()):
         assert any("--json" in action.option_strings for action in command._actions)  # noqa: SLF001
 
 

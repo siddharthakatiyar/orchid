@@ -183,6 +183,7 @@ python -m compileall -q src tools
 | `src/providers/` | Mock providers, Codex CLI adapter, OpenCode review adapter |
 | `src/execution/` | Candidate layout, contained checks, managed processes |
 | `src/state/` | SQLite state store |
+| `src/policy/` | Standing per-project execution policy and its journal |
 | `src/orchidctl/` | `orchidctl` CLI (Execution API v1 over the state store) |
 | `src/host/` | Host capability detection (`python -m host qualify`) and sandbox refusal |
 | `src/config/` | YAML loader and resolved configuration |
