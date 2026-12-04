@@ -1,0 +1,443 @@
+"""Pure protocol knowledge for the ``t3_thread_v1`` engine: the pinned T3 Code version, the
+orchestration RPC method names, frame builders and tolerant readers for the messages Orchid uses.
+
+Everything here is I/O-free so a recorded or synthesised fixture can be replayed against it
+(``tests/fixtures/t3/``). T3's orchestration API is unversioned and moves between nightlies, so
+the version pin below and the contract test that replays the fixture are what make an upgrade
+fail a test instead of a production run. To move the pin: record fresh protocol messages from the
+new version, update the fixture and ``T3_PINNED_VERSION`` together, and re-run the live checklist
+in ``docs/T3_ENGINE.md``.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+T3_THREAD_ADAPTER_ALIAS = "t3_thread_v1"
+T3_THREAD_ADAPTER_VERSION = "t3_thread_v1/1"
+
+# The T3 Code release this engine was written and fixture-tested against.
+T3_PINNED_VERSION = "0.1.13"
+T3_PINNED_COMMIT = "bc0f04da94f64b5e487c598761a43b4cf06b2ac9"
+ORCHESTRATION_PROTOCOL_VERSION = 2
+ORCHESTRATION_PROTOCOL_QUERY_PARAM = "orchestrationProtocol"
+
+# The only methods the engine calls. A change to any of them is a pin change.
+METHOD_LAUNCH_THREAD = "orchestration.launchThread"
+METHOD_SUBSCRIBE_THREAD = "orchestration.subscribeThread"
+METHOD_DISPATCH_COMMAND = "orchestration.dispatchCommand"
+METHOD_GET_CONFIG = "server.getConfig"
+USED_METHODS = (
+    METHOD_LAUNCH_THREAD,
+    METHOD_SUBSCRIBE_THREAD,
+    METHOD_DISPATCH_COMMAND,
+    METHOD_GET_CONFIG,
+)
+
+COMMAND_MESSAGE_DISPATCH = "message.dispatch"
+COMMAND_RUNTIME_REQUEST_RESPOND = "runtime-request.respond"
+COMMAND_RUN_INTERRUPT = "run.interrupt"
+
+# The one runtime mode Orchid accepts for a worker. The others (auto-accept-edits, auto,
+# full-access) either skip approvals or hand them to the provider's own policy.
+RESTRICTED_RUNTIME_MODE = "approval-required"
+
+# Settings that let T3 move or resume work by itself. Routing belongs to Orchid.
+FORBIDDEN_SERVER_FLAGS = ("loadBalancingEnabled", "snoozeLimitedThreads", "autoResumeLimitedThreads")
+
+DECISION_ACCEPT = "accept"
+DECISION_DECLINE = "decline"
+DECISIONS = ("accept", "acceptForSession", "acceptAlways", "decline", "cancel")
+
+TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted", "rolled_back"})
+
+_SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+
+class ProtocolError(ValueError):
+    """A T3 message did not have the shape the pinned version promises."""
+
+
+def safe_id(value: str, *, label: str = "id") -> str:
+    if not isinstance(value, str) or _SAFE_ID.fullmatch(value) is None:
+        raise ProtocolError(f"{label} is not a bounded identifier")
+    return value
+
+
+# -- RPC framing (Effect RPC, JSON serialization) ---------------------------------------------
+
+
+def request_frame(request_id: str, tag: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    return {"_tag": "Request", "id": request_id, "tag": tag, "payload": dict(payload), "headers": []}
+
+
+def ack_frame(request_id: str) -> dict[str, Any]:
+    return {"_tag": "Ack", "requestId": request_id}
+
+
+def pong_frame() -> dict[str, Any]:
+    return {"_tag": "Pong"}
+
+
+def interrupt_frame(request_id: str) -> dict[str, Any]:
+    return {"_tag": "Interrupt", "requestId": request_id}
+
+
+def websocket_query(url: str) -> str:
+    """The upgrade URL with the protocol-version parameter T3 requires (426 without it).
+
+    The bearer token is never put in the URL; it travels in the ``Authorization`` header, so a
+    logged or traced URL cannot leak it.
+    """
+
+    separator = "&" if "?" in url else "?"
+    if f"{ORCHESTRATION_PROTOCOL_QUERY_PARAM}=" in url:
+        return url
+    return f"{url}{separator}{ORCHESTRATION_PROTOCOL_QUERY_PARAM}={ORCHESTRATION_PROTOCOL_VERSION}"
+
+
+# -- payload builders -------------------------------------------------------------------------
+
+
+def launch_payload(
+    *,
+    command_id: str,
+    project_id: str,
+    title: str,
+    instance_id: str,
+    model: str,
+    worktree_path: str,
+    branch: str | None = None,
+    options: Iterable[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """``orchestration.launchThread`` input. No environment selection is ever sent: a thread
+    launched without one stays on the server it was sent to and is never load-balanced ("Auto")."""
+
+    strategy: dict[str, Any] = {"type": "existing_worktree", "worktreePath": worktree_path}
+    if branch:
+        strategy["branch"] = branch
+    selection: dict[str, Any] = {"instanceId": instance_id, "model": model}
+    option_list = [dict(item) for item in options]
+    if option_list:
+        selection["options"] = option_list
+    return {
+        "commandId": safe_id(command_id, label="commandId"),
+        "reuseExistingThread": True,
+        "projectId": project_id,
+        "title": title,
+        "modelSelection": selection,
+        "runtimeMode": RESTRICTED_RUNTIME_MODE,
+        "interactionMode": "default",
+        "workspaceStrategy": strategy,
+    }
+
+
+def message_dispatch_payload(
+    *, command_id: str, thread_id: str, message_id: str, text: str, output_schema: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The first user message with ``outputSchema``.
+
+    At 0.1.13 ``launchThread``'s ``initialMessage`` has no ``outputSchema`` field, but the
+    ``message.dispatch`` command does, so the engine launches empty and dispatches the message.
+    """
+
+    return {
+        "type": COMMAND_MESSAGE_DISPATCH,
+        "commandId": safe_id(command_id, label="commandId"),
+        "threadId": thread_id,
+        "messageId": safe_id(message_id, label="messageId"),
+        "text": text,
+        "attachments": [],
+        "outputSchema": dict(output_schema),
+        "dispatchMode": {"type": "start_immediately"},
+    }
+
+
+def respond_payload(
+    *, command_id: str, thread_id: str, request_id: str, decision: str, feedback: str | None = None
+) -> dict[str, Any]:
+    if decision not in DECISIONS:
+        raise ProtocolError("unknown approval decision")
+    payload: dict[str, Any] = {
+        "type": COMMAND_RUNTIME_REQUEST_RESPOND,
+        "commandId": safe_id(command_id, label="commandId"),
+        "threadId": thread_id,
+        "requestId": request_id,
+        "decision": decision,
+    }
+    if feedback:
+        payload["feedback"] = feedback
+    return payload
+
+
+def interrupt_payload(*, command_id: str, thread_id: str, run_id: str | None) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": COMMAND_RUN_INTERRUPT,
+        "commandId": safe_id(command_id, label="commandId"),
+        "threadId": thread_id,
+    }
+    if run_id:
+        payload["runId"] = run_id
+    return payload
+
+
+def subscribe_payload(thread_id: str, after_sequence: int | None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"threadId": thread_id}
+    if after_sequence is not None:
+        payload["afterSequence"] = int(after_sequence)
+    return payload
+
+
+def worker_output_json_schema() -> dict[str, Any]:
+    """JSON Schema of Orchid's closed ``worker_output/v1`` report, sent as ``outputSchema``.
+
+    ``contracts.validate_worker_output`` stays the authority; this schema only makes T3 reject an
+    obviously malformed submission early.
+    """
+
+    strings = {"type": "array", "items": {"type": "string"}}
+    objects = {"type": "array", "items": {"type": "object"}}
+    sha = {"type": "string", "minLength": 40, "maxLength": 64}
+    return {
+        "type": "object",
+        "required": [
+            "contract_version", "schema", "execution_id", "task_id", "role", "status", "summary",
+            "input_sha", "head_sha", "commit_shas", "changed_files", "requirements_addressed",
+            "tests_claimed", "findings", "blockers", "open_questions",
+        ],
+        "properties": {
+            "contract_version": {"const": "1"},
+            "schema": {"const": "worker_output/v1"},
+            "execution_id": {"type": "string"},
+            "task_id": {"type": "string"},
+            "role": {"enum": ["implement", "revise", "review"]},
+            "status": {"enum": ["completed", "blocked", "failed"]},
+            "summary": {"type": "string", "minLength": 1},
+            "input_sha": sha,
+            "head_sha": {"anyOf": [sha, {"type": "null"}]},
+            "commit_shas": {"type": "array", "items": sha},
+            "changed_files": strings,
+            "requirements_addressed": strings,
+            "tests_claimed": objects,
+            "findings": objects,
+            "blockers": strings,
+            "open_questions": strings,
+        },
+    }
+
+
+# -- tolerant readers -------------------------------------------------------------------------
+
+
+def find_key(value: Any, key: str, *, depth: int = 6) -> Any:
+    """First value stored under ``key`` anywhere in a nested JSON value (breadth-limited)."""
+
+    if depth < 0:
+        return None
+    if isinstance(value, Mapping):
+        if key in value:
+            return value[key]
+        for child in value.values():
+            found = find_key(child, key, depth=depth - 1)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for child in value:
+            found = find_key(child, key, depth=depth - 1)
+            if found is not None:
+                return found
+    return None
+
+
+def forbidden_server_flags(config: Any) -> list[str]:
+    """Names of dangerous T3 settings visible and truthy anywhere in the server config."""
+
+    seen: list[str] = []
+
+    def walk(value: Any, depth: int) -> None:
+        if depth < 0:
+            return
+        if isinstance(value, Mapping):
+            for name, child in value.items():
+                if name in FORBIDDEN_SERVER_FLAGS and child not in (False, None, 0, "", "false"):
+                    seen.append(name)
+                walk(child, depth - 1)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child, depth - 1)
+
+    walk(config, 8)
+    return sorted(set(seen))
+
+
+def parse_time(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    text = value.strip()
+    text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+@dataclass(frozen=True)
+class TurnUsage:
+    turn_id: str
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    cache_creation_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    cost_usd: float | None = None
+    complete: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "turn_id": self.turn_id,
+            "input_tokens": self.input_tokens,
+            "cached_input_tokens": self.cached_input_tokens,
+            "cache_creation_tokens": self.cache_creation_tokens,
+            "output_tokens": self.output_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "cost_usd": self.cost_usd,
+            "complete": self.complete,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "TurnUsage":
+        return cls(**{name: value.get(name, default) for name, default in (
+            ("turn_id", ""), ("input_tokens", 0), ("cached_input_tokens", 0),
+            ("cache_creation_tokens", 0), ("output_tokens", 0), ("reasoning_tokens", 0),
+            ("cost_usd", None), ("complete", False))})
+
+
+def _count(value: Any) -> int:
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else 0
+
+
+def turn_usage(turn: Mapping[str, Any]) -> TurnUsage | None:
+    """Per-turn usage from a ``provider-turn.updated`` payload.
+
+    Prefers ``turnTokenUsage`` (this turn's own counts) over ``tokenUsage`` (the thread snapshot).
+    Cached input is a subset of input, as T3 reports it.
+    """
+
+    turn_id = turn.get("id")
+    if not isinstance(turn_id, str):
+        return None
+    detail = turn.get("turnTokenUsage")
+    snapshot = turn.get("tokenUsage")
+    source = detail if isinstance(detail, Mapping) else snapshot if isinstance(snapshot, Mapping) else None
+    if source is None:
+        return None
+    cost = source.get("cost")
+    if isinstance(cost, Mapping):
+        cost = cost.get("usd", cost.get("totalUsd"))
+    return TurnUsage(
+        turn_id=turn_id,
+        input_tokens=_count(source.get("inputTokens")),
+        cached_input_tokens=_count(source.get("cachedInputTokens")),
+        cache_creation_tokens=_count(source.get("cacheCreationTokens")),
+        output_tokens=_count(source.get("outputTokens")),
+        reasoning_tokens=_count(source.get("reasoningOutputTokens", source.get("reasoningTokens"))),
+        cost_usd=float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
+        complete=isinstance(detail, Mapping) and detail.get("usageStatus", "complete") == "complete",
+    )
+
+
+@dataclass(frozen=True)
+class ProviderFailure:
+    failure_class: str
+    retryable: bool | None
+    reset_at: datetime | None
+
+    @property
+    def is_usage_limit(self) -> bool:
+        return self.failure_class == "usage_limit"
+
+
+def read_provider_failure(value: Any) -> ProviderFailure | None:
+    """The typed ``providerFailure`` of a run (or attempt), without its free-text message."""
+
+    failure = find_key(value, "providerFailure")
+    if not isinstance(failure, Mapping):
+        return None
+    failure_class = failure.get("class")
+    if not isinstance(failure_class, str):
+        return None
+    retryable = failure.get("retryable")
+    return ProviderFailure(
+        failure_class, retryable if isinstance(retryable, bool) else None, parse_time(failure.get("resetAt"))
+    )
+
+
+@dataclass
+class ThreadView:
+    """What the engine has learned about one thread from snapshots and events."""
+
+    runs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    requests: dict[str, dict[str, Any]] = field(default_factory=dict)
+    nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    turns: dict[str, TurnUsage] = field(default_factory=dict)
+    attempts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    runtime_mode: str | None = None
+    instance_id: str | None = None
+
+    def ingest_projection(self, projection: Mapping[str, Any]) -> None:
+        thread = projection.get("thread")
+        if isinstance(thread, Mapping):
+            self.runtime_mode = thread.get("runtimeMode", self.runtime_mode)
+            self.instance_id = thread.get("providerInstanceId", self.instance_id)
+        for key, store in (("runs", self.runs), ("attempts", self.attempts), ("runtimeRequests", self.requests),
+                           ("requests", self.requests), ("nodes", self.nodes)):
+            for item in projection.get(key) or []:
+                if isinstance(item, Mapping) and isinstance(item.get("id"), str):
+                    store[item["id"]] = dict(item)
+        for item in projection.get("providerTurns") or []:
+            self._turn(item)
+
+    def _turn(self, item: Any) -> None:
+        if isinstance(item, Mapping):
+            usage = turn_usage(item)
+            if usage is not None:
+                self.turns[usage.turn_id] = usage
+
+    def ingest_event(self, event: Mapping[str, Any]) -> None:
+        kind = event.get("type")
+        payload = event.get("payload")
+        if not isinstance(payload, Mapping):
+            return
+        if kind in ("run.created", "run.updated") and isinstance(payload.get("id"), str):
+            merged = dict(self.runs.get(payload["id"], {}))
+            merged.update(payload)
+            self.runs[payload["id"]] = merged
+        elif kind == "run.output-submitted":
+            run_id = payload.get("runId")
+            if isinstance(run_id, str):
+                self.runs.setdefault(run_id, {"id": run_id})["output"] = payload.get("output")
+        elif kind in ("run-attempt.created", "run-attempt.updated") and isinstance(payload.get("id"), str):
+            self.attempts[payload["id"]] = dict(payload)
+        elif kind == "runtime-request.updated" and isinstance(payload.get("id"), str):
+            self.requests[payload["id"]] = dict(payload)
+        elif kind == "node.updated" and isinstance(payload.get("id"), str):
+            self.nodes[payload["id"]] = dict(payload)
+        elif kind == "provider-turn.updated":
+            self._turn(payload)
+        elif kind == "thread.runtime-mode-updated":
+            mode = payload.get("runtimeMode") if "runtimeMode" in payload else payload.get("mode")
+            if isinstance(mode, str):
+                self.runtime_mode = mode
+
+    def latest_run(self) -> dict[str, Any] | None:
+        runs = [run for run in self.runs.values() if isinstance(run, Mapping)]
+        return max(runs, key=lambda run: int(run.get("ordinal") or 0), default=None)
+
+    def pending_requests(self) -> list[dict[str, Any]]:
+        return [dict(req) for req in self.requests.values() if req.get("status") == "pending"]
+

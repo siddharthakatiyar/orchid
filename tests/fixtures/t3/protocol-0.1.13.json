@@ -1,0 +1,82 @@
+{
+  "t3_version": "0.1.13",
+  "t3_commit": "bc0f04da94f64b5e487c598761a43b4cf06b2ac9",
+  "orchestration_protocol_version": 2,
+  "provenance": "Synthesised from the public T3 Code source at tag v0.1.13 (packages/contracts/src/orchestrationV2.ts and apps/server/src/ws.ts). It is NOT recorded from a live server: the Effect RPC frame envelope and the exact payload of server.getConfig are the parts still to be confirmed by the live checklist in docs/T3_ENGINE.md. When the pin moves, replace this file with messages recorded from the new version.",
+  "methods": [
+    "orchestration.dispatchCommand",
+    "orchestration.launchThread",
+    "orchestration.subscribeThread",
+    "server.getConfig"
+  ],
+  "upgrade_url": "ws://127.0.0.1:3773/ws?orchestrationProtocol=2",
+  "launch": {
+    "request": {
+      "_tag": "Request",
+      "id": "1",
+      "tag": "orchestration.launchThread",
+      "headers": [],
+      "payload": {
+        "commandId": "exec-1",
+        "reuseExistingThread": true,
+        "projectId": "proj-1",
+        "title": "orchid CP-1 implement #1",
+        "modelSelection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"},
+        "runtimeMode": "approval-required",
+        "interactionMode": "default",
+        "workspaceStrategy": {"type": "existing_worktree", "worktreePath": "/work/wt", "branch": "orchid/cp-1"}
+      }
+    },
+    "exit": {
+      "_tag": "Exit",
+      "requestId": "1",
+      "exit": {
+        "_tag": "Success",
+        "value": {
+          "threadId": "thread-1",
+          "resumed": false,
+          "sequence": 0,
+          "projection": {
+            "thread": {"id": "thread-1", "runtimeMode": "approval-required", "providerInstanceId": "claudeAgent"},
+            "runs": [], "attempts": [], "nodes": [], "providerTurns": [], "runtimeRequests": []
+          }
+        }
+      }
+    }
+  },
+  "message_dispatch": {
+    "type": "message.dispatch",
+    "commandId": "exec-1-message",
+    "threadId": "thread-1",
+    "messageId": "exec-1-m1",
+    "text": "prompt",
+    "attachments": [],
+    "outputSchema": {"type": "object"},
+    "dispatchMode": {"type": "start_immediately"}
+  },
+  "subscribe_request_payload": {"threadId": "thread-1", "afterSequence": 7},
+  "stream_items": [
+    {"kind": "event", "sequence": 8, "event": {"id": "e8", "threadId": "thread-1", "type": "run.created",
+      "payload": {"id": "run-1", "ordinal": 1, "status": "running"}}},
+    {"kind": "event", "sequence": 9, "event": {"id": "e9", "threadId": "thread-1", "type": "runtime-request.updated",
+      "payload": {"id": "req-1", "nodeId": "node-1", "kind": "command", "status": "pending", "command": "pytest -q"}}},
+    {"kind": "event", "sequence": 10, "event": {"id": "e10", "threadId": "thread-1", "type": "provider-turn.updated",
+      "payload": {"id": "turn-1", "tokenUsage": {"usedTokens": 55143, "inputTokens": 55136, "cachedInputTokens": 54996, "outputTokens": 7},
+        "turnTokenUsage": {"usageStatus": "complete", "inputTokens": 160920, "outputTokens": 228, "cachedInputTokens": 133365, "cacheCreationTokens": 27549}}}},
+    {"kind": "event", "sequence": 11, "event": {"id": "e11", "threadId": "thread-1", "type": "run.output-submitted",
+      "payload": {"runId": "run-1", "output": {"value": {"summary": "ok"}, "submittedAt": "2026-12-04T10:00:00Z"}}}},
+    {"kind": "event", "sequence": 12, "event": {"id": "e12", "threadId": "thread-1", "type": "run.updated",
+      "payload": {"id": "run-1", "ordinal": 1, "status": "failed",
+        "providerFailure": {"class": "usage_limit", "message": "limit", "code": null, "retryable": true, "resetAt": "2026-12-04T15:00:00Z"}}}}
+  ],
+  "respond": {
+    "type": "runtime-request.respond",
+    "commandId": "exec-1-resp-req-1",
+    "threadId": "thread-1",
+    "requestId": "req-1",
+    "decision": "decline",
+    "feedback": "Declined by Orchid policy: command_not_allowed."
+  },
+  "interrupt": {"type": "run.interrupt", "commandId": "exec-1-abort", "threadId": "thread-1", "runId": "run-1"},
+  "dangerous_server_config": {"settings": {"nested": {"autoResumeLimitedThreads": true}}}
+}

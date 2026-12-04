@@ -72,6 +72,9 @@ from .outcome import (
     classify_adapter_outcome,
 )
 from .registry import ProviderRegistry
+from .t3_adapter import T3ThreadAdapter
+from .t3_config import T3EngineConfig, T3InstanceDescriptor, load_t3_config
+from .t3_protocol import T3_PINNED_VERSION, T3_THREAD_ADAPTER_ALIAS
 
 __all__ = [
     "AdapterFactory",
@@ -110,6 +113,12 @@ __all__ = [
     "ProviderGateway",
     "DeterministicMockProvider",
     "ProviderRegistry",
+    "T3EngineConfig",
+    "T3InstanceDescriptor",
+    "T3ThreadAdapter",
+    "T3_PINNED_VERSION",
+    "T3_THREAD_ADAPTER_ALIAS",
+    "load_t3_config",
     "ParsedCodexEvents",
     "OutcomeClassificationContext",
     "ORCHID_READ_ONLY_PROFILE",
