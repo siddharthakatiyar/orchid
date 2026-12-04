@@ -15,6 +15,16 @@ code.
 
 ### Added
 
+- `t3_thread_v1` engine (`docs/T3_ENGINE.md`): runs an attempt as a thread on a T3 Code server over its WebSocket
+  orchestration API, behind the provider gateway (the native Codex adapter stays). Launches with an explicit instance and
+  model, `approval-required` runtime mode and the attempt worktree (verified after launch, aborted otherwise), follows
+  events from a persisted sequence so a restart resumes, answers each approval through the project's standing policy
+  (decline on timeout and on anything outside it), collects the `worker_output/v1` report through `outputSchema`, maps
+  `usage_limit` and `resetAt` into the tracker under `t3/<instance>/<model>` (so `PROVIDER_WAIT` applies), and records
+  per-turn token and cache usage. Refuses to run with load balancing, `snoozeLimitedThreads` or `autoResumeLimitedThreads`
+  on. Config-driven capability descriptors per T3 instance keep implementer and reviewer on different provider families.
+  Pinned to T3 Code 0.1.13 with a contract-test fixture. Tested against a fake T3 server only; the live checklist is open.
+  Adds the `websockets` dependency.
 - Durable root by default (`docs/DURABLE_ROOT.md`): state, journals, mirrors, worktrees and logs live under `~/.orchid`,
   overridable by `--root`, `$ORCHID_HOME` or a `root:` key in the host config. Every start checks that the root is
   owned by the current user, mode `0700` or tighter, not an unexpected symlink, not on a temporary or memory-backed

@@ -1,0 +1,186 @@
+"""Route a T3 pending approval through Orchid's standing per-project policy.
+
+T3 asks the harness's *native* approval prompt; it does not run Orchid's gates. So every pending
+request is answered here: ``accept`` only when the project's standing policy covers it, ``decline``
+for everything else (no policy, outside policy, unreadable, unknown kind, timeout). The engine
+never presents a per-call grant, because no human is in this loop.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import shlex
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from policy.gate import STANDING_POLICY, authorize
+from policy.model import ActionRequest
+
+_SHELL_SYNTAX = set(";&|`$<>\n")
+_FILE_KINDS = frozenset({"file-read", "file-change"})
+_PROTECTED_PARTS = frozenset({".git", ".orchid"})
+
+
+@dataclass(frozen=True)
+class ApprovalQuery:
+    request_id: str
+    kind: str
+    command: tuple[str, ...] | None = None
+    paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ApprovalVerdict:
+    accept: bool
+    reason: str  # a short stable code; never request text
+
+    @property
+    def decision(self) -> str:
+        return "accept" if self.accept else "decline"
+
+
+class ApprovalAuthorizer(Protocol):
+    def decide(self, query: ApprovalQuery) -> ApprovalVerdict: ...
+
+
+class DeclineAllAuthorizer:
+    """The default when no policy gate is wired: nothing is pre-authorized."""
+
+    def decide(self, query: ApprovalQuery) -> ApprovalVerdict:
+        return ApprovalVerdict(False, "no_authorizer")
+
+
+def _first(source: Mapping[str, Any], *names: str) -> Any:
+    for name in names:
+        if source.get(name) not in (None, "", []):
+            return source[name]
+    return None
+
+
+def _argv(raw: Any) -> tuple[str, ...] | None:
+    """A plain argv, ``()`` for anything unreadable or using shell syntax, ``None`` when absent."""
+
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        if any(ch in raw for ch in _SHELL_SYNTAX):
+            return ()
+        try:
+            return tuple(shlex.split(raw))
+        except ValueError:
+            return ()
+    if isinstance(raw, Sequence) and all(isinstance(x, str) for x in raw):
+        joined = " ".join(raw)
+        return () if any(ch in joined for ch in _SHELL_SYNTAX) else tuple(raw)
+    return ()
+
+
+def build_query(request: Mapping[str, Any], node: Mapping[str, Any] | None = None) -> ApprovalQuery:
+    """Extract what a policy can judge from a runtime request and its execution node.
+
+    Anything that cannot be read with certainty is left empty, which the gate declines.
+    """
+
+    request_id = str(request.get("id", ""))
+    kind = str(request.get("kind", ""))
+    sources = [request] + ([node] if isinstance(node, Mapping) else [])
+    command: tuple[str, ...] | None = None
+    paths: list[str] = []
+    for source in sources:
+        for container in (source, source.get("input") if isinstance(source.get("input"), Mapping) else {},
+                          source.get("detail") if isinstance(source.get("detail"), Mapping) else {}):
+            if command is None:
+                command = _argv(_first(container, "command", "cmd"))
+            raw_path = _first(container, "path", "filePath", "file")
+            if isinstance(raw_path, str):
+                paths.append(raw_path)
+            raw_paths = container.get("paths")
+            if isinstance(raw_paths, list):
+                paths.extend(p for p in raw_paths if isinstance(p, str))
+    return ApprovalQuery(request_id, kind, command, tuple(dict.fromkeys(paths)))
+
+
+class PolicyApprovalGate:
+    """Authorizer backed by ``policy.gate.authorize`` for one project and one attempt worktree."""
+
+    def __init__(
+        self,
+        store: Any,
+        project_id: str,
+        *,
+        engine_alias: str,
+        provider_alias: str,
+        worktree: Path,
+        prohibited_files: Sequence[str] = (),
+    ) -> None:
+        self._store = store
+        self._project_id = project_id
+        self._engine = engine_alias
+        self._provider = provider_alias
+        self._worktree = Path(worktree).resolve()
+        self._prohibited = tuple(prohibited_files)
+
+    def decide(self, query: ApprovalQuery) -> ApprovalVerdict:
+        if query.kind == "command":
+            if not query.command:
+                return ApprovalVerdict(False, "command_unreadable")
+            request = ActionRequest(
+                kind="command", engine=self._engine, provider=self._provider, command=query.command
+            )
+        elif query.kind in _FILE_KINDS:
+            reason = self._path_problem(query.paths)
+            if reason is not None:
+                return ApprovalVerdict(False, reason)
+            request = ActionRequest(kind="file_access", engine=self._engine, provider=self._provider)
+        else:
+            return ApprovalVerdict(False, "kind_not_covered")
+        result = authorize(self._store, self._project_id, request, per_call_grant=False)
+        if result.source == STANDING_POLICY:
+            return ApprovalVerdict(True, "standing_policy")
+        reasons = result.decision.reasons if result.decision else ()
+        return ApprovalVerdict(False, reasons[0] if reasons else result.source)
+
+    def _path_problem(self, paths: Sequence[str]) -> str | None:
+        if not paths:
+            return "path_unknown"
+        for text in paths:
+            candidate = Path(text)
+            resolved = (candidate if candidate.is_absolute() else self._worktree / candidate).resolve()
+            if resolved != self._worktree and self._worktree not in resolved.parents:
+                return "path_outside_worktree"
+            relative = resolved.relative_to(self._worktree)
+            if _PROTECTED_PARTS & set(relative.parts):
+                return "path_protected"
+            if any(fnmatch.fnmatch(relative.as_posix(), pattern) for pattern in self._prohibited):
+                return "path_prohibited"
+        return None
+
+
+def policy_authorizer_factory(store: Any, project_id: str, *, engine_alias: str, provider_alias: str):
+    """A per-request factory: each attempt is gated against its own worktree and ticket scope."""
+
+    def build(request: Any) -> PolicyApprovalGate:
+        prohibited = request.worker.task.get("prohibited_files", ())
+        return PolicyApprovalGate(
+            store,
+            project_id,
+            engine_alias=engine_alias,
+            provider_alias=provider_alias,
+            worktree=request.worker.worktree_path,
+            prohibited_files=tuple(prohibited) if isinstance(prohibited, (list, tuple)) else (),
+        )
+
+    return build
+
+
+__all__ = [
+    "policy_authorizer_factory",
+    "ApprovalAuthorizer",
+    "ApprovalQuery",
+    "ApprovalVerdict",
+    "DeclineAllAuthorizer",
+    "PolicyApprovalGate",
+    "build_query",
+]

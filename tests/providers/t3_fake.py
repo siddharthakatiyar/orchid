@@ -1,0 +1,276 @@
+"""A fake T3 Code orchestration server for the ``t3_thread_v1`` tests.
+
+It speaks the same JSON frames as ``providers.t3_protocol`` (Effect RPC over WebSocket), enforces
+the bearer header and the orchestration-protocol query parameter, makes ``launchThread`` idempotent
+by ``commandId``, keeps a per-thread event log with sequence numbers that ``subscribeThread`` can
+replay from, and lets each test script what the "worker" does. Nothing here touches a real T3 app.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import threading
+from collections.abc import Awaitable, Callable
+from http import HTTPStatus
+from typing import Any
+
+import websockets
+from websockets.asyncio.server import serve
+
+TOKEN = "t3-test-bearer-0123456789abcdef"
+_SILENT = logging.Logger("fake-t3")
+_SILENT.addHandler(logging.NullHandler())
+_SILENT.setLevel(logging.CRITICAL + 1)
+
+
+class FakeThread:
+    def __init__(self, server: "FakeT3Server", thread_id: str, launch: dict[str, Any], runtime_mode: str) -> None:
+        self.server = server
+        self.id = thread_id
+        self.launch = launch
+        self.runtime_mode = runtime_mode
+        self.events: list[tuple[int, dict[str, Any]]] = []
+        self.runs: dict[str, dict[str, Any]] = {}
+        self.projected: dict[str, dict[str, dict[str, Any]]] = {
+            "providerTurns": {}, "runtimeRequests": {}, "nodes": {}, "attempts": {},
+        }
+        self.decisions: dict[str, str] = {}
+        self.dispatched: list[dict[str, Any]] = []
+        self.interrupts: list[dict[str, Any]] = []
+        self.subscriptions: list[int | None] = []  # afterSequence of every subscribe
+        self.changed = asyncio.Event()
+        self.connections: set[Any] = set()
+        self.decision_events: dict[str, asyncio.Event] = {}
+        self.resubscribed = asyncio.Event()
+        self.script_task: asyncio.Task[None] | None = None
+
+    # -- projection ---------------------------------------------------------------------------
+    def projection(self) -> dict[str, Any]:
+        selection = self.launch["modelSelection"]
+        return {
+            "thread": {
+                "id": self.id,
+                "runtimeMode": self.runtime_mode,
+                "providerInstanceId": selection["instanceId"],
+                "modelSelection": selection,
+                "worktreePath": self.launch["workspaceStrategy"].get("worktreePath"),
+            },
+            "runs": list(self.runs.values()),
+            **{name: list(items.values()) for name, items in self.projected.items()},
+        }
+
+    # -- scripting helpers --------------------------------------------------------------------
+    async def emit(self, event_type: str, payload: dict[str, Any]) -> int:
+        sequence = len(self.events) + 1
+        event = {"id": f"evt-{sequence}", "threadId": self.id, "type": event_type, "payload": payload}
+        self.events.append((sequence, event))
+        if event_type in ("run.created", "run.updated"):
+            self.runs[payload["id"]] = {**self.runs.get(payload["id"], {}), **payload}
+        projected = {"provider-turn.updated": "providerTurns", "runtime-request.updated": "runtimeRequests",
+                     "node.updated": "nodes", "run-attempt.updated": "attempts"}.get(event_type)
+        if projected:
+            self.projected[projected][payload["id"]] = {**self.projected[projected].get(payload["id"], {}), **payload}
+        if event_type == "run.output-submitted":
+            self.runs.setdefault(payload["runId"], {"id": payload["runId"]})["output"] = payload["output"]
+        self.changed.set()
+        return sequence
+
+    async def wait_decision(self, request_id: str, timeout: float = 10.0) -> str:
+        event = self.decision_events.setdefault(request_id, asyncio.Event())
+        await asyncio.wait_for(event.wait(), timeout)
+        return self.decisions[request_id]
+
+    async def drop_connections(self) -> None:
+        for connection in list(self.connections):
+            await connection.close()
+
+    async def wait_resubscribe(self, timeout: float = 10.0) -> None:
+        self.resubscribed.clear()
+        await asyncio.wait_for(self.resubscribed.wait(), timeout)
+
+    async def run_started(self, run_id: str = "run-1") -> None:
+        await self.emit("run.created", {"id": run_id, "ordinal": 1, "status": "running"})
+
+    async def turn_usage(self, turn_id: str, **usage: Any) -> None:
+        await self.emit("provider-turn.updated", {"id": turn_id, "turnTokenUsage": {"usageStatus": "complete", **usage}})
+
+    async def ask(self, request_id: str, kind: str, **detail: Any) -> None:
+        await self.emit(
+            "runtime-request.updated",
+            {"id": request_id, "nodeId": f"node-{request_id}", "kind": kind, "status": "pending", **detail},
+        )
+
+    async def finish(self, value: dict[str, Any], run_id: str = "run-1") -> None:
+        await self.emit("run.output-submitted", {"runId": run_id, "output": {"value": value, "submittedAt": "2026-12-04T10:00:00Z"}})
+        await self.emit("run.updated", {"id": run_id, "ordinal": 1, "status": "completed"})
+
+    async def fail_usage_limit(self, reset_at: str | None, run_id: str = "run-1") -> None:
+        failure: dict[str, Any] = {"class": "usage_limit", "message": "limit", "code": None, "retryable": True}
+        if reset_at:
+            failure["resetAt"] = reset_at
+        await self.emit("run.updated", {"id": run_id, "ordinal": 1, "status": "failed", "providerFailure": failure})
+
+
+Script = Callable[[FakeThread, dict[str, Any]], Awaitable[None]]
+
+
+class FakeT3Server:
+    def __init__(
+        self,
+        script: Script | None = None,
+        *,
+        token: str = TOKEN,
+        runtime_mode: str = "approval-required",
+        server_config: dict[str, Any] | None = None,
+    ) -> None:
+        self.script = script
+        self.token = token
+        self.runtime_mode = runtime_mode
+        self.server_config = server_config if server_config is not None else {"settings": {"snoozeLimitedThreads": False}}
+        self.threads: dict[str, FakeThread] = {}
+        self.by_command: dict[str, str] = {}
+        self.launches: list[dict[str, Any]] = []
+        self.paths: list[str] = []
+        self.auth_headers: list[str] = []
+        self.calls: list[str] = []
+        self.url = ""
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._stop: asyncio.Future[None] | None = None
+
+    # -- lifecycle (own thread + loop, so the adapter can use asyncio.run in the test thread) --
+    def __enter__(self) -> "FakeT3Server":
+        ready = threading.Event()
+
+        def run() -> None:
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
+            self._loop.run_until_complete(self._main(ready))
+
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+        assert ready.wait(10), "fake T3 server did not start"
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        assert self._loop is not None and self._thread is not None
+        self._loop.call_soon_threadsafe(lambda: self._stop and self._stop.set_result(None))
+        self._thread.join(10)
+
+    async def _main(self, ready: threading.Event) -> None:
+        self._stop = asyncio.get_running_loop().create_future()
+        async with serve(self._handle, "127.0.0.1", 0, process_request=self._gate, logger=_SILENT) as server:
+            port = server.sockets[0].getsockname()[1]
+            self.url = f"ws://127.0.0.1:{port}/ws"
+            ready.set()
+            await self._stop
+
+    def _gate(self, connection: Any, request: Any) -> Any:
+        self.paths.append(request.path)
+        header = request.headers.get("Authorization", "")
+        self.auth_headers.append(header)
+        if "orchestrationProtocol=2" not in request.path:
+            return connection.respond(HTTPStatus.UPGRADE_REQUIRED, "protocol\n")
+        if header != f"Bearer {self.token}":
+            return connection.respond(HTTPStatus.UNAUTHORIZED, "unauthorized\n")
+        return None
+
+    # -- protocol -----------------------------------------------------------------------------
+    async def _handle(self, connection: Any) -> None:
+        tasks: set[asyncio.Task[None]] = set()
+        try:
+            async for raw in connection:
+                frame = json.loads(raw)
+                if frame.get("_tag") == "Request":
+                    task = asyncio.create_task(self._request(connection, frame))
+                    tasks.add(task)
+                    task.add_done_callback(tasks.discard)
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            for task in tasks:
+                task.cancel()
+
+    @staticmethod
+    async def _send(connection: Any, frame: dict[str, Any]) -> None:
+        try:
+            await connection.send(json.dumps(frame))
+        except websockets.ConnectionClosed:
+            pass
+
+    async def _succeed(self, connection: Any, request_id: str, value: Any) -> None:
+        await self._send(connection, {"_tag": "Exit", "requestId": request_id, "exit": {"_tag": "Success", "value": value}})
+
+    async def _request(self, connection: Any, frame: dict[str, Any]) -> None:
+        request_id, tag, payload = frame["id"], frame["tag"], frame["payload"]
+        self.calls.append(tag)
+        if tag == "server.getConfig":
+            await self._succeed(connection, request_id, self.server_config)
+        elif tag == "orchestration.launchThread":
+            await self._launch(connection, request_id, payload)
+        elif tag == "orchestration.dispatchCommand":
+            await self._command(connection, request_id, payload)
+        elif tag == "orchestration.subscribeThread":
+            await self._subscribe(connection, request_id, payload)
+        else:
+            await self._send(connection, {"_tag": "Exit", "requestId": request_id, "exit": {"_tag": "Failure"}})
+
+    async def _launch(self, connection: Any, request_id: str, payload: dict[str, Any]) -> None:
+        self.launches.append(payload)
+        command_id = payload["commandId"]
+        existing = self.by_command.get(command_id)
+        resumed = existing is not None
+        if existing is None:
+            thread_id = f"thread-{len(self.threads) + 1}"
+            self.threads[thread_id] = FakeThread(self, thread_id, payload, self.runtime_mode)
+            self.by_command[command_id] = thread_id
+        else:
+            thread_id = existing
+        thread = self.threads[thread_id]
+        await self._succeed(
+            connection, request_id,
+            {"threadId": thread_id, "projection": thread.projection(), "resumed": resumed, "sequence": len(thread.events)},
+        )
+
+    async def _command(self, connection: Any, request_id: str, payload: dict[str, Any]) -> None:
+        thread = self.threads[payload["threadId"]]
+        kind = payload["type"]
+        if kind == "message.dispatch":
+            thread.dispatched.append(payload)
+            if self.script is not None and thread.script_task is None:
+                thread.script_task = asyncio.create_task(self.script(thread, payload))
+        elif kind == "runtime-request.respond":
+            thread.decisions[payload["requestId"]] = payload["decision"]
+            thread.decision_events.setdefault(payload["requestId"], asyncio.Event()).set()
+        elif kind == "run.interrupt":
+            thread.interrupts.append(payload)
+        await self._succeed(connection, request_id, {"sequence": len(thread.events)})
+
+    async def _subscribe(self, connection: Any, request_id: str, payload: dict[str, Any]) -> None:
+        thread = self.threads[payload["threadId"]]
+        after = payload.get("afterSequence")
+        thread.subscriptions.append(after)
+        thread.connections.add(connection)
+        thread.resubscribed.set()
+        sent = after or 0
+        try:
+            if after is None:
+                values = [{"kind": "snapshot", "snapshotSequence": len(thread.events), "projection": thread.projection()}]
+                sent = len(thread.events)
+                values.append({"kind": "synchronized"})
+                await self._send(connection, {"_tag": "Chunk", "requestId": request_id, "values": values})
+            while True:
+                pending = [(seq, event) for seq, event in thread.events if seq > sent]
+                if pending:
+                    values = [{"kind": "event", "sequence": seq, "event": event} for seq, event in pending]
+                    sent = pending[-1][0]
+                    await self._send(connection, {"_tag": "Chunk", "requestId": request_id, "values": values})
+                    continue
+                thread.changed.clear()
+                if any(seq > sent for seq, _ in thread.events):
+                    continue
+                await thread.changed.wait()
+        finally:
+            thread.connections.discard(connection)

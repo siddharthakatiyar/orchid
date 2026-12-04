@@ -22,6 +22,7 @@ self-contained with explicit cross-references to siblings.
 | [`DURABLE_ROOT.md`](DURABLE_ROOT.md) | 52 | The `~/.orchid` durable root, how it is chosen, the startup permission check and `orchidctl init`. A status report. |
 | [`RECOVERY.md`](RECOVERY.md) | 52 | `orchidctl recover`: reconciling tasks, jobs and worktrees after a reboot or crash. A status report. |
 | [`POLICY.md`](POLICY.md) | 103 | Standing per-project execution policy, how the supervisor consults it before a per-call grant, and `orchidctl policy`. A status report. |
+| [`T3_ENGINE.md`](T3_ENGINE.md) | 151 | The optional `t3_thread_v1` engine: runs an attempt as a T3 Code thread behind the provider gateway, pinned to 0.1.13. Setup, scoped session, security cautions, live-verification checklist. Fake-server tested only. |
 
 ## Key concepts
 

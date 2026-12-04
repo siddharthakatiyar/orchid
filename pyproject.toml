@@ -6,7 +6,10 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 authors = [{ name = "Siddhartha Katiyar" }]
-dependencies = ["ruamel.yaml==0.19.1"]
+dependencies = [
+    "ruamel.yaml==0.19.1",
+    "websockets==17.4",
+]
 
 [project.urls]
 Repository = "https://github.com/siddharthakatiyar/orchid"
