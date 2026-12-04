@@ -24,8 +24,10 @@ Running it twice changes nothing the second time.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import os
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -248,6 +250,10 @@ def _reconcile_worktrees(
                     "already_gone" if outcome == "absent" else "retired", f"task is {state}"))
 
 
+class RecoveryBusyError(RuntimeError):
+    """A live supervisor holds the database's single-writer lease, so recovery must not run now."""
+
+
 def recover_after_restart(
     store: StateStore,
     *,
@@ -257,7 +263,43 @@ def recover_after_restart(
     worktree_manager: Callable[[dict[str, Any]], WorktreeManager] | None = None,
     process_policy: str = "inspect",
 ) -> RecoveryReport:
-    """Reconcile durable state with what is actually alive. Idempotent; safe to run at every start."""
+    """Reconcile durable state with what is actually alive. Idempotent; safe to run at every start.
+
+    Holds the same ``<db>.supervisor.lock`` lease as ``Supervisor.run`` for the whole pass, so it
+    can never judge a task that a live supervisor has just moved to RUNNING but not yet journalled.
+    Raises :class:`RecoveryBusyError` (without changing anything) while a supervisor is running.
+    """
+
+    lock_path = store.database_path.resolve().with_name(f"{store.database_path.name}.supervisor.lock")
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RecoveryBusyError(
+                f"a supervisor is driving {store.database_path}; run recover when it has stopped"
+            ) from exc
+        return _recover_locked(
+            store,
+            log_roots=log_roots,
+            boot_marker=boot_marker,
+            current_boot=current_boot,
+            worktree_manager=worktree_manager,
+            process_policy=process_policy,
+        )
+    finally:
+        os.close(descriptor)
+
+
+def _recover_locked(
+    store: StateStore,
+    *,
+    log_roots: Sequence[str | Path],
+    boot_marker: str | Path | None,
+    current_boot: str | None,
+    worktree_manager: Callable[[dict[str, Any]], WorktreeManager] | None,
+    process_policy: str,
+) -> RecoveryReport:
 
     current = current_boot or boot_identity()
     previous = read_boot_marker(boot_marker) if boot_marker is not None else None

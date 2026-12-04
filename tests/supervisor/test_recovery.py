@@ -306,3 +306,20 @@ def test_orchidctl_recover_reconciles_a_database_in_the_durable_root(world, caps
     assert document["tasks"][0]["action"] == "retry" and document["worktrees"][0]["action"] == "retired"
     assert cli.main(["recover", "--root", str(root)]) == 0
     assert "nothing to reconcile" in capsys.readouterr().out
+
+
+def test_recovery_refuses_while_a_supervisor_holds_the_lease(world) -> None:
+    import fcntl
+
+    from supervisor.recovery import RecoveryBusyError
+
+    store = world.store()
+    lock_path = store.database_path.resolve().with_name(f"{store.database_path.name}.supervisor.lock")
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(RecoveryBusyError):
+            world.recover()
+    finally:
+        os.close(descriptor)
+    world.recover()  # lease released: recovery runs

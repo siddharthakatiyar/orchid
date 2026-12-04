@@ -126,10 +126,13 @@ def open_context(root: str | Path | None = None, db: str | Path | None = None) -
 def recover(ctx: Context, log_roots: list[str] | None = None) -> dict[str, Any]:
     """``orchidctl recover``: reconcile durable state with what survived a reboot or crash."""
 
-    from supervisor.recovery import recover_after_restart
+    from supervisor.recovery import RecoveryBusyError, recover_after_restart
 
     roots = [Path(item) for item in (log_roots or [])] or [ctx.root / "journals", ctx.root / "logs"]
-    report = recover_after_restart(ctx.store, log_roots=roots, boot_marker=ctx.root / "state" / "boot.json")
+    try:
+        report = recover_after_restart(ctx.store, log_roots=roots, boot_marker=ctx.root / "state" / "boot.json")
+    except RecoveryBusyError as error:
+        raise CliError("supervisor_running", str(error), EXIT_REFUSED) from None
     return report.to_json()
 
 
