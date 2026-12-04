@@ -4,6 +4,7 @@ from .models import TaskState
 from .store import (
     ClaimUnavailableError,
     DependencyBlockedError,
+    IdempotencyConflictError,
     InvalidTransitionError,
     NotFoundError,
     RetryExhaustedError,
@@ -15,6 +16,7 @@ from .store import (
 __all__ = [
     "ClaimUnavailableError",
     "DependencyBlockedError",
+    "IdempotencyConflictError",
     "InvalidTransitionError",
     "NotFoundError",
     "RetryExhaustedError",

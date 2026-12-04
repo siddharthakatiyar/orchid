@@ -1,0 +1,10 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "action_result",
+  "action": "revise",
+  "task_id": "FRIDAY-1422-r1",
+  "accepted": false,
+  "state": "RUNNING",
+  "event_sequence": 9050,
+  "reason": "cannot revise a task in state RUNNING; revise needs one of: BLOCKED, DONE, ESCALATED"
+}

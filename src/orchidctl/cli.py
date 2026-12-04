@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -65,10 +66,25 @@ def build_parser() -> argparse.ArgumentParser:
     cancel.add_argument("--reason")
     cancel.add_argument("--idempotency-key", help="accepted for contract compatibility; cancel is idempotent by state")
 
-    pause = commands.add_parser("pause", parents=[common], help="pause the supervisor (global control mode)")
-    pause.add_argument("--reason")
-    resume = commands.add_parser("resume", parents=[common], help="resume the supervisor (global control mode)")
-    resume.add_argument("--reason")
+    pause = commands.add_parser(
+        "pause", parents=[common], help="pause the supervisor (global control mode), or one task with --task"
+    )
+    resume = commands.add_parser(
+        "resume", parents=[common], help="resume the supervisor (global control mode), or one task with --task"
+    )
+    for hold_parser in (pause, resume):
+        hold_parser.add_argument("--reason")
+        hold_parser.add_argument("--task", dest="task_id", help="act on this task only instead of the global mode")
+        hold_parser.add_argument("--idempotency-key", help="with --task: a retried command with this key applies once")
+
+    revise = commands.add_parser(
+        "revise", parents=[common], help="queue a revision: a new attempt on a DONE, BLOCKED or ESCALATED task"
+    )
+    revise.add_argument("task_id")
+    feedback = revise.add_mutually_exclusive_group(required=True)
+    feedback.add_argument("--feedback", help="revision instructions (untrusted text, passed to the worker as data)")
+    feedback.add_argument("--feedback-file", help="read the feedback from this file, or '-' for stdin")
+    revise.add_argument("--idempotency-key", help="a retried command with this key applies once")
 
     recover = commands.add_parser(
         "recover", parents=[common],
@@ -260,6 +276,28 @@ def _cmd_cancel(ctx: Context, args: argparse.Namespace) -> int:
     return service.EXIT_OK if result["accepted"] else service.EXIT_REFUSED
 
 
+def _print_action(args: argparse.Namespace, result: dict[str, Any], done: str) -> int:
+    if args.json:
+        _out(_dump(result))
+    elif result["accepted"]:
+        _out(f"{done} {result['task_id']} (state {result['state']})")
+    else:
+        _out(f"refused: {result.get('reason', 'action refused')} (state {result['state']})")
+    return service.EXIT_OK if result["accepted"] else service.EXIT_REFUSED
+
+
+def _cmd_revise(ctx: Context, args: argparse.Namespace) -> int:
+    if args.feedback_file is not None:
+        try:
+            text = sys.stdin.read() if args.feedback_file == "-" else Path(args.feedback_file).read_text(encoding="utf-8")
+        except OSError as error:
+            raise CliError("invalid_feedback", f"cannot read feedback file: {error.strerror}", service.EXIT_INVALID) from None
+    else:
+        text = args.feedback
+    result = service.revise(ctx, args.task_id, feedback=text, idempotency_key=args.idempotency_key)
+    return _print_action(args, result, "revision queued for")
+
+
 def _cmd_recover(ctx: Context, args: argparse.Namespace) -> int:
     report = service.recover(ctx, args.log_root)
     if args.json:
@@ -312,6 +350,12 @@ def _cmd_policy(ctx: Context, args: argparse.Namespace) -> int:
 
 def _control(mode: str) -> Callable[[Context, argparse.Namespace], int]:
     def run(ctx: Context, args: argparse.Namespace) -> int:
+        if args.task_id is not None:
+            result = service.hold(ctx, args.task_id, paused=mode == "PAUSED", reason=args.reason,
+                                  idempotency_key=args.idempotency_key)
+            return _print_action(args, result, "paused" if mode == "PAUSED" else "resumed")
+        if args.idempotency_key is not None:
+            raise CliError("invalid_argument", "--idempotency-key needs --task", service.EXIT_INVALID)
         result = service.set_control(ctx, mode, reason=args.reason)
         _out(_dump(result) if args.json else f"control mode: {result['mode']}")
         return service.EXIT_OK
@@ -377,6 +421,7 @@ _COMMANDS: dict[str, Callable[[Context, argparse.Namespace], int]] = {
     "events": _cmd_events,
     "list": _cmd_list,
     "cancel": _cmd_cancel,
+    "revise": _cmd_revise,
     "pause": _control("PAUSED"),
     "resume": _control("RUNNING"),
     "recover": _cmd_recover,

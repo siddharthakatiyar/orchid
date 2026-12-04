@@ -36,6 +36,8 @@ Every command accepts `--json`, `--root` and `--db`.
 | `list [--project P] [--state S]` | All tasks, oldest first. | `task_list` (extension: `tasks[]` are `task` documents) |
 | `cancel <task_id> [--reason R]` | The `cancel` action. | `action_result` |
 | `pause [--reason R]` / `resume [--reason R]` | Set Orchid's global control mode (`PAUSED` / `RUNNING`). | `control_mode` (extension) |
+| `pause --task ID [--reason R] [--idempotency-key K]` / `resume --task ID …` | The per-task `pause` / `resume` actions. | `action_result` |
+| `revise <task_id> (--feedback TEXT \| --feedback-file PATH\|-) [--idempotency-key K]` | The `revise` action: queue a new attempt for a `DONE`, `BLOCKED` or `ESCALATED` task. | `action_result` |
 | `recover [--log-root DIR]` | Reconcile tasks, jobs and worktrees with what survived a reboot or crash ([RECOVERY.md](RECOVERY.md)). Refuses with exit 4 (`supervisor_running`) while a supervisor holds the database lease. | `recovery` (extension) |
 | `policy show [--project P] [--history]` / `policy set --project P <file\|-\|json> [--reason R]` / `policy clear --project P` | Standing per-project execution policy and its journal ([POLICY.md](POLICY.md)). | `policy`, `policy_list` (extensions) |
 | `capacity` | Worker slots and live provider availability. | `capacity` |
@@ -113,7 +115,14 @@ prints an `action_result` (`accepted: false`, with the reason) and exits 4. Canc
 already-cancelled task reports `accepted: true`. `--idempotency-key` is accepted for contract compatibility and
 has no extra effect.
 
-`pause` and `resume` are the global control mode (`PAUSED`/`RUNNING`), not per-task actions. While paused,
+### revise, per-task pause and resume
+
+`revise` and `pause|resume --task` print an `action_result` and exit 4 when refused (wrong state, a revision already
+pending), 4 on an `idempotency_conflict`, 3 for an unknown task. Without `--idempotency-key` the CLI generates a fresh
+key, so only an explicit key makes a retried command idempotent. `revise` writes intake only; run the supervisor to
+start the attempt. Semantics: [EXECUTION_API.md](EXECUTION_API.md#revise).
+
+`pause` and `resume` without `--task` are the global control mode (`PAUSED`/`RUNNING`). While paused,
 `provider-wait-tick` skips (`skipped: control_mode:PAUSED`), exactly as `orchid-state provider-wait-tick` does.
 
 ## Remote repositories (`repo_url`)

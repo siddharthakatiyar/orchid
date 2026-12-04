@@ -48,7 +48,7 @@ from providers import DeterministicMockProvider, ProviderGateway, ProviderRegist
 from state import ClaimUnavailableError, InvalidTransitionError, NotFoundError, StateStore, TaskState
 from state.availability import DEFAULT_ACCOUNT, AvailabilityStore
 
-from .context import ContextBuilder
+from .context import ContextBuilder, wrap_operator_feedback
 from .configured_execution import (
     ConfiguredExecutionService,
     PreparedInvocation,
@@ -256,6 +256,15 @@ class TruthSliceSupervisor:
             if not self._checkpoint():
                 return self._outcome(str(task["task_id"]), reason="STOP_ALL")
             durable = self.store.get_task(str(task["task_id"]))
+            if self.store.is_task_paused(str(task["task_id"])) and durable["state"] not in {
+                TaskState.DONE.value, TaskState.CANCELLED.value
+            }:
+                # Per-task pause: stop at the stage boundary; durable state is untouched (docs/EXECUTION_API.md).
+                return self._outcome(str(task["task_id"]), reason="task_paused")
+            if self.store.begin_revision(str(task["task_id"])) is not None:
+                # Level-triggered intake: a pending `revise` row becomes READY plus a new attempt.
+                self._after_transition(TaskState.READY)
+                durable = self.store.get_task(str(task["task_id"]))
             state = TaskState(durable["state"])
             if state in {TaskState.READY, TaskState.RUNNING, TaskState.SELF_TEST, TaskState.RETRYABLE}:
                 from supervisor.review_continuation import enforce_review_only
@@ -460,14 +469,18 @@ class TruthSliceSupervisor:
             path=str(record.path),
             base_sha=record.base_sha,
         )
+        extra: dict[str, Any] = (
+            {"mock_plan": self.implementation_plan} if self.configured_execution is None else {}
+        )
+        revision = next(
+            (r for r in self.store.list_revisions(task_id) if r["attempt_number"] == attempt_number), None
+        )
+        if revision is not None:
+            extra["operator_feedback"] = wrap_operator_feedback(revision)
         packet = self.context_builder.build(
             task,
             manifest_id=f"ctx-{execution_id}",
-            extra=(
-                {"mock_plan": self.implementation_plan}
-                if self.configured_execution is None
-                else {}
-            ),
+            extra=extra,
         )
         context_path, context_hash = self.context_builder.write(
             packet, self._task_artifacts(task_id) / execution_id / "context.json"
@@ -1103,12 +1116,15 @@ class TruthSliceSupervisor:
             action["idempotency_key"], details={"integration_result_id": result["id"]}
         )
         integrated_sha = str(result["integrated_sha"])
+        attempt_number = len(self.store.get_task(task_id)["attempts"])
         mark = self._plan_action(
             task_id,
             kind="MARK_DONE",
             from_state="INTEGRATION",
             to_state="DONE",
-            input_key=integrated_sha,
+            # A revision can integrate to the SHA an earlier attempt already reached (identical patch dropped by
+            # the rebase), so later attempts get their own decision key.
+            input_key=integrated_sha if attempt_number == 1 else f"{integrated_sha}:a{attempt_number}",
             reason_code="integration_verified",
             candidate_sha=integrated_sha,
             evidence=[
