@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
@@ -123,6 +124,7 @@ class StateStore:
             else Path(__file__).resolve().parents[2] / "migrations"
         )
         self.implementation_cap = implementation_cap
+        self._txn = threading.local()  # the open write transaction of this thread, so writes can compose
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self.migrate()
 
@@ -829,18 +831,34 @@ class StateStore:
         finally:
             conn.close()
 
-    def list_events(self, *, task_id: str | None = None) -> list[dict[str, Any]]:
-        """List append-only events in their durable total order."""
+    def list_events(
+        self, *, task_id: str | None = None, after_sequence: int = 0, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        """List append-only events in their durable total order.
+
+        ``after_sequence`` and ``limit`` are applied in SQL, so only the requested page is read and decoded.
+        """
+
+        clauses, params = ["sequence > ?"], [int(after_sequence)]
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        statement = f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY sequence"
+        if limit is not None:
+            statement += " LIMIT ?"
+            params.append(int(limit))
+        conn = self._connect()
+        try:
+            return [self._event_from_row(row) for row in conn.execute(statement, params)]
+        finally:
+            conn.close()
+
+    def last_event_sequence(self, task_id: str) -> int:
+        """Sequence of the task's newest event (1 when it has none)."""
 
         conn = self._connect()
         try:
-            if task_id is None:
-                rows = conn.execute("SELECT * FROM events ORDER BY sequence")
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM events WHERE task_id = ? ORDER BY sequence", (task_id,)
-                )
-            return [self._event_from_row(row) for row in rows]
+            return self._last_sequence(conn, task_id)
         finally:
             conn.close()
 
@@ -1856,6 +1874,178 @@ class StateStore:
     def is_task_paused(self, task_id: str) -> bool:
         return self.get_task_hold(task_id) is not None
 
+    # --- atomic idempotent intake (Execution API submit) ------------------------------------------
+
+    def _replay_intake(
+        self, conn: sqlite3.Connection, task_id: str, contract: Mapping[str, Any], contract_key: str, actor: str
+    ) -> dict[str, Any] | None:
+        """Compare an existing task's stored contract with ``contract`` and finish its DRAFT -> READY step.
+
+        Runs inside the caller's write transaction. Raises ``IdempotencyConflictError`` on a different contract.
+        """
+
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            return None
+        previous = _json_from_db(row["contract_json"]).get(contract_key)
+        if previous != contract.get(contract_key):
+            raise IdempotencyConflictError(
+                f"task {task_id} already exists for this idempotency key with a different contract"
+            )
+        if row["state"] == TaskState.DRAFT.value:
+            self.transition_task(task_id, TaskState.READY, evidence=self._task_evidence(row), actor=actor)
+        return self._task_from_row(self._task_row(conn, task_id))
+
+    def replay_intake(
+        self, task_id: str, *, contract: Mapping[str, Any], contract_key: str = "execution_api",
+        actor: str = "orchidctl",
+    ) -> dict[str, Any] | None:
+        """One transaction: ``None`` if the task does not exist, else compare-contract and make it READY."""
+
+        return self._write(lambda conn: self._replay_intake(conn, task_id, contract, contract_key, actor))
+
+    def submit_intake(
+        self, task_id: str, project_id: str, title: str, base_sha: str, *, contract: Mapping[str, Any],
+        max_retries: int, actor: str = "orchidctl", contract_key: str = "execution_api",
+    ) -> tuple[dict[str, Any], bool]:
+        """Compare-or-insert the task and take it DRAFT -> READY in one ``BEGIN IMMEDIATE`` transaction.
+
+        Two processes submitting the same key serialize here: the second sees the first's committed task and
+        goes through the same contract comparison as any replay, so a different contract is a conflict and
+        never an acknowledged replay. Returns ``(task, created)``.
+        """
+
+        def operation(conn: sqlite3.Connection) -> tuple[dict[str, Any], bool]:
+            existing = self._replay_intake(conn, task_id, contract, contract_key, actor)
+            if existing is not None:
+                return existing, False
+            self.create_task(
+                task_id, project_id, title, base_sha, contract=contract, max_retries=max_retries, actor=actor
+            )
+            task = self._task_row(conn, task_id)
+            self.transition_task(task_id, TaskState.READY, evidence=self._task_evidence(task), actor=actor)
+            return self._task_from_row(self._task_row(conn, task_id)), True
+
+        return self._write(operation)
+
+    # --- cancel intake (migration 0006) -------------------------------------------------------------
+
+    @staticmethod
+    def _cancel_receipt(task_state: str, row: sqlite3.Row, event_sequence: int) -> dict[str, Any]:
+        status = row["status"]
+        if status == "pending":
+            reason = "cancellation queued; the supervisor will apply or refuse it"
+        else:
+            reason = row["result_reason"] or row["reason"]
+        return {"accepted": status != "refused", "status": status, "state": task_state, "reason": reason,
+                "event_sequence": event_sequence}
+
+    def request_cancellation(
+        self, task_id: str, *, idempotency_key: str, request_sha256: str, reason: str | None = None,
+        actor: str = "operator",
+    ) -> dict[str, Any]:
+        """Write cancel intake. Never changes the task state; the supervisor applies or refuses it.
+
+        Returns ``{accepted, status, state, reason, event_sequence, replayed}`` where ``status`` is ``pending``
+        (queued), ``applied`` (the task is CANCELLED, including an already-cancelled task) or ``refused``.
+        A DONE task has no edge to CANCELLED and is refused at intake (not recorded). A replay of the same
+        key reports the intake's current status.
+        """
+
+        self._require_non_empty("idempotency_key", idempotency_key)
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            task = self._task_row(conn, task_id)
+            replay = self._ledger_replay(conn, task_id, idempotency_key, request_sha256)
+            if replay is not None:
+                row = conn.execute(
+                    "SELECT * FROM task_cancellations WHERE task_id = ? AND idempotency_key = ?",
+                    (task_id, idempotency_key),
+                ).fetchone()
+                if row is not None:
+                    return {**self._cancel_receipt(task["state"], row, replay["event_sequence"]), "replayed": True}
+                return {**replay, "state": task["state"], "replayed": True}
+            state = self._parse_state(task["state"])
+            if state is TaskState.CANCELLED:
+                result = {"accepted": True, "status": "applied", "state": state.value, "reason": "already cancelled",
+                          "event_sequence": self._last_sequence(conn, task_id)}
+                self._ledger_put(conn, task_id, idempotency_key, "cancel", request_sha256, result)
+                return {**result, "replayed": False}
+            if TaskState.CANCELLED not in ALLOWED_TRANSITIONS[state]:
+                return {"accepted": False, "status": "refused", "state": state.value, "replayed": False,
+                        "reason": f"cannot transition {state.value} -> CANCELLED",
+                        "event_sequence": self._last_sequence(conn, task_id)}
+            now = _utc_now()
+            cursor = conn.execute(
+                "INSERT INTO task_cancellations(task_id, idempotency_key, reason, requested_by, requested_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (task_id, idempotency_key, reason, actor, now),
+            )
+            self._append_event(
+                conn, task_id=task_id, event_type="cancel_requested", from_state=state, to_state=state,
+                actor=actor, evidence=self._task_evidence(task),
+                details={"cancellation_id": cursor.lastrowid, "reason": reason},
+            )
+            result = {"accepted": True, "status": "pending", "state": state.value,
+                      "reason": "cancellation queued; the supervisor will apply or refuse it",
+                      "event_sequence": self._last_sequence(conn, task_id)}
+            self._ledger_put(conn, task_id, idempotency_key, "cancel", request_sha256, result)
+            return {**result, "replayed": False}
+
+        return self._write(operation)
+
+    def reconcile_cancellations(self, task_id: str, *, actor: str = "supervisor") -> list[dict[str, Any]]:
+        """Apply or refuse every pending cancellation of ``task_id``, oldest first, in one transaction.
+
+        A cancellation is applied through the transition table (``task_transitioned`` event by ``actor``) and
+        refused (``cancel_refused`` event) when the table has no edge from the task's current state. Both
+        outcomes are recorded on the intake row. Cancel is honoured while the task is paused.
+        """
+
+        def operation(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                "SELECT * FROM task_cancellations WHERE task_id = ? AND status = 'pending' ORDER BY id", (task_id,)
+            ).fetchall()
+            resolved: list[dict[str, Any]] = []
+            for row in rows:
+                task = self._task_row(conn, task_id)
+                state = self._parse_state(task["state"])
+                now = _utc_now()
+                if state is TaskState.CANCELLED:
+                    status, note = "applied", "already cancelled"
+                else:
+                    try:
+                        self.transition_task(
+                            task_id, TaskState.CANCELLED, evidence=self._task_evidence(task), actor=actor,
+                            reason=row["reason"],
+                        )
+                        status, note = "applied", row["reason"] or "cancelled"
+                    except InvalidTransitionError as error:
+                        status, note = "refused", str(error)
+                        self._append_event(
+                            conn, task_id=task_id, event_type="cancel_refused", from_state=state, to_state=state,
+                            actor=actor, evidence=self._task_evidence(task),
+                            details={"cancellation_id": row["id"], "reason": note},
+                        )
+                conn.execute(
+                    "UPDATE task_cancellations SET status = ?, resolved_at = ?, result_reason = ? WHERE id = ?",
+                    (status, now, note[:2000], row["id"]),
+                )
+                resolved.append({"id": row["id"], "idempotency_key": row["idempotency_key"], "status": status,
+                                 "reason": note})
+            return resolved
+
+        return self._write(operation)
+
+    def list_cancellations(self, task_id: str) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            self._task_row(conn, task_id)
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM task_cancellations WHERE task_id = ? ORDER BY id", (task_id,))]
+        finally:
+            conn.close()
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
             self.database_path,
@@ -1871,10 +2061,17 @@ class StateStore:
         return conn
 
     def _write(self, operation: Callable[[sqlite3.Connection], T]) -> T:
+        active = getattr(self._txn, "conn", None)
+        if active is not None:  # composed inside a larger store transaction: commit or roll back together
+            return operation(active)
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            result = operation(conn)
+            self._txn.conn = conn
+            try:
+                result = operation(conn)
+            finally:
+                self._txn.conn = None
             conn.commit()
             return result
         except Exception:

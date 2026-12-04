@@ -110,10 +110,12 @@ they arrive, and **exits 0 once the task is terminal (`DONE`/`CANCELLED`) and dr
 
 ### cancel, pause, resume
 
-`cancel` goes through `StateStore.transition_task`, so the transition table decides. A refused action still
-prints an `action_result` (`accepted: false`, with the reason) and exits 4. Cancel is idempotent by state: an
-already-cancelled task reports `accepted: true`. `--idempotency-key` is accepted for contract compatibility and
-has no extra effect.
+`cancel` writes intake only (a `task_cancellations` row and a `cancel_requested` event) and prints an
+`action_result` with `accepted: true`, `status: "pending"` and the unchanged state; the supervisor applies it through
+`StateStore.transition_task` (or refuses it, `status: "refused"`) at its next reconcile. A task with no edge to
+CANCELLED (DONE) is refused at once (`accepted: false`, exit 4). An already-cancelled task reports `accepted: true`,
+`status: "applied"`. `--idempotency-key` deduplicates a retried cancel (same key and reason replays the recorded
+outcome; the same key with a different reason is `idempotency_conflict`).
 
 ### revise, per-task pause and resume
 

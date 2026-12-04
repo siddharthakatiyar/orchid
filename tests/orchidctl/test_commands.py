@@ -212,15 +212,20 @@ def test_follow_rejects_a_non_positive_interval(env, capsys) -> None:
 # --- cancel ---------------------------------------------------------------------------------
 
 
-def test_cancel_transitions_and_reports_an_action_result(env, capsys) -> None:
+def test_cancel_writes_intake_and_reports_a_pending_receipt(env, capsys) -> None:
     env.submit(capsys)
     code, result = env.json(capsys, "cancel", TASK, "--reason", "no longer needed")
     assert code == 0
     assert_valid(result, "action_result")
-    assert result["accepted"] is True and result["state"] == "CANCELLED" and result["action"] == "cancel"
+    assert result["accepted"] is True and result["status"] == "pending" and result["action"] == "cancel"
+    assert result["state"] == "READY"  # the CLI wrote intake only; the supervisor owns the transition
     _, page = env.json(capsys, "events", TASK)
     assert result["event_sequence"] == page["events"][-1]["sequence"]
     assert page["events"][-1]["actor"] == "operator"
+    assert page["events"][-1]["payload"]["reason"] == "cancel requested: no longer needed"
+    _, task = env.json(capsys, "status", TASK)
+    assert task["state"] == "READY"
+    env.store.reconcile_cancellations(TASK)  # what the supervisor does at its next pass
     _, task = env.json(capsys, "status", TASK)
     assert task["state"] == "CANCELLED"
 
@@ -248,6 +253,8 @@ def test_cancel_of_a_finished_task_is_refused_with_exit_4(env, capsys) -> None:
 
 def test_cancel_human_output_and_unknown_task(env, capsys) -> None:
     env.submit(capsys)
+    assert env.run(capsys, "cancel", TASK)[:2] == (0, f"cancel requested for {TASK} (state READY; the supervisor applies it)\n")
+    env.store.reconcile_cancellations(TASK)
     assert env.run(capsys, "cancel", TASK)[:2] == (0, f"cancelled {TASK} (state CANCELLED)\n")
     assert env.json(capsys, "cancel", "nope")[0] == 3
 

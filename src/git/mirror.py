@@ -275,8 +275,12 @@ class MirrorStore:
         return result.stdout
 
 
+# Orchid API credentials must never reach git, its credential helpers or its ssh wrappers.
+_SECRET_ENV = re.compile(r"^ORCHID_API_TOKEN|^ORCHID_.*(TOKEN|SECRET|PASSWORD)", re.IGNORECASE)
+
+
 def _git_env() -> dict[str, str]:
-    env = dict(os.environ)
+    env = {name: value for name, value in os.environ.items() if not _SECRET_ENV.match(name)}
     env["GIT_TERMINAL_PROMPT"] = "0"  # fail instead of prompting for credentials
     env.setdefault("GIT_ASKPASS", "true")
     return env
