@@ -1,0 +1,7 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "action_request",
+  "idempotency_key": "slack-revise-812-1",
+  "action": "revise",
+  "feedback": "Keep the token store interface unchanged; rotate only the expiry field."
+}

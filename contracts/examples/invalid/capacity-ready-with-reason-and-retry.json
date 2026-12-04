@@ -1,0 +1,14 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "capacity",
+  "observed_at": "2026-12-04T10:04:00Z",
+  "workers": { "slots_total": 4, "slots_free": 1, "running": 3 },
+  "providers": [
+    {
+      "key": { "engine": "codex_cli", "provider": "openai", "account": "primary" },
+      "status": "READY",
+      "reason_code": "transient_failure",
+      "retry_at": "2026-12-04T10:14:00Z"
+    }
+  ]
+}

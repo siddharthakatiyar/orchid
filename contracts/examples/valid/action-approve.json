@@ -1,0 +1,9 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "action_request",
+  "idempotency_key": "slack-approval-812-1",
+  "action": "approve",
+  "gate": "independent_review",
+  "decision": "approve",
+  "reason": "reviewed by the owner in #eng"
+}
