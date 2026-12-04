@@ -77,6 +77,31 @@ layer is planned only. See [`docs/INTEGRATION.md`](docs/INTEGRATION.md).
 Native Codex, OpenCode, Bubblewrap, and AppArmor runs need the qualified Ubuntu
 host. They are not part of the quick start.
 
+## macOS quick start
+
+The offline, mock-provider paths (the supervisor loop, the demo, state, config, git
+worktrees and the offline test suite) run natively on macOS with `uv`. Real-agent
+execution does **not**: Orchid has no macOS sandbox backend yet. Codex, OpenCode and any
+other engine that needs the systemd-run + Bubblewrap + AppArmor stack are refused with
+`SandboxUnavailableError`, and managed (systemd) jobs are unavailable.
+
+```sh
+uv sync --frozen --group dev
+PYTHONPATH=src uv run --frozen python -m supervisor.demo   # prints outcome.state DONE
+uv run --frozen python -m pytest -q                        # linux_only tests are skipped
+PYTHONPATH=src uv run --frozen python -m host qualify      # what this host can run
+```
+
+How it works: `execution.process` selects the process runner for the host in one place
+(`src/execution/process/selection.py`). Linux keeps `LocalProcessRunner` (`/proc` identity)
+and the systemd `UserManager`; macOS uses `MacProcessRunner` (subprocess + process groups,
+identity from `ps`, one-second start-time resolution). Host tool paths live in
+[`config/host.yaml`](config/host.yaml) (override with `ORCHID_HOST_CONFIG`).
+`python -m host qualify` prints a JSON capability report (`systemd_user`, `bwrap`,
+`apparmor`, `sandbox`, ...); `--require sandbox` exits 2 when the sandbox stack is absent.
+Tests that need the Linux host carry `@pytest.mark.linux_only` and are skipped, with a
+reason, on other platforms.
+
 ## Quick start
 
 From the repository root, with Python 3.11+ and git available:
@@ -121,10 +146,10 @@ once pytest is installed.
 
 The qualified Ubuntu host has run the full suite to a green result (see
 [`docs/PHASE2D4_2_REVIEW_ONLY_CONTINUATION_REPORT.md`](docs/PHASE2D4_2_REVIEW_ONLY_CONTINUATION_REPORT.md)).
-Other machines, including macOS, can fail or skip tests that need that host's
-systemd user manager, Bubblewrap, AppArmor, or pinned native fixtures. Those
-failures are expected away from the qualified host. Do not weaken the tests to
-make them pass locally. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
+Other machines skip the tests marked `linux_only` (they need that host's
+systemd user manager, Bubblewrap, AppArmor, or pinned native fixtures); the
+skip reason says so. Do not weaken or delete those tests to make them pass
+locally. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 A portable check that does not run the suite:
 
@@ -140,6 +165,7 @@ python -m compileall -q src tools
 | `src/providers/` | Mock providers, Codex CLI adapter, OpenCode review adapter |
 | `src/execution/` | Candidate layout, contained checks, managed processes |
 | `src/state/` | SQLite state store |
+| `src/host/` | Host capability detection (`python -m host qualify`) and sandbox refusal |
 | `src/config/` | YAML loader and resolved configuration |
 | `src/git/`, `src/tmux/`, `src/contracts/` | Worktrees, session helpers, frozen task shapes |
 | `config/` | Control-plane YAML and profiles |

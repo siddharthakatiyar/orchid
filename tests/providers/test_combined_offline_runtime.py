@@ -15,12 +15,14 @@ from providers.codex_qualification import evaluate_qualification, READ_ONLY_LAUN
 from tests.providers.test_codex_containment_qualification import _evidence, _facts, _inside_window
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('candidate', [launch.REVIEWED_CANDIDATE, 'orchid-codex-0.153.4-owned-masks', Path('/usr/bin/codex'), None])
 def test_artifact_eligibility_is_closed(candidate):
     with pytest.raises(ValueError, match='unreviewed offline native'):
         launch.reviewed_offline_identity(candidate)
 
 
+@pytest.mark.linux_only
 def test_matching_version_or_observed_binary_is_not_an_eligible_qualifier(tmp_path):
     fake = tmp_path/'codex'
     fake.write_text('#!/bin/sh\necho codex-cli 0.153.4\n'); fake.chmod(0o700)
@@ -46,6 +48,7 @@ def test_old_matrix_cannot_stand_in_for_combined_matrix():
     assert not incomplete.probes_consistent()
 
 
+@pytest.mark.linux_only
 def test_prepared_policy_and_environment_have_one_concrete_mapping(tmp_path):
     work=tmp_path/'work';work.mkdir(mode=0o700)
     parent=tmp_path/'parent';parent.mkdir(mode=0o700)
@@ -65,6 +68,7 @@ def test_prepared_policy_and_environment_have_one_concrete_mapping(tmp_path):
     with pytest.raises(CodexPermissionError):validate_temp_profile(profile)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('module', ['tools.probe_candidate_scaffolds','tools.probe_native_retirement',
     'tools.probe_candidate_completion','tools.probe_account_proposal',
     'tools.probe_managed_transport','tools.probe_private_runtime','tools.probe_managed_codex','tools.probe_writer_metadata'])
@@ -124,6 +128,7 @@ def test_postflight_rechecks_prepared_temporary_directory_identities(tmp_path):
         scoped_postflight(inputs,source,intent)
 
 
+@pytest.mark.linux_only
 def test_mismatched_record_cannot_select_even_the_exact_artifact(tmp_path):
     from tests.providers.test_codex_containment_qualification import _mapping
     value=_mapping()

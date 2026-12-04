@@ -63,6 +63,7 @@ def produced(tmp_path, monkeypatch):
     return operation, bridge, result
 
 
+@pytest.mark.linux_only
 def test_prospective_worker_completion(tmp_path, monkeypatch):
     operation, bridge, candidate = produced(tmp_path, monkeypatch)
     inputs = operation.request.inputs
@@ -188,6 +189,7 @@ def changed_record(inputs, stage, change):
         update(row['payload'], row['sha256'])
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('stage', ['assignment', 'native-runtime-binding', 'managed-job-completion',
     'source-layout', 'source-projection', 'capture', 'admission', 'intent', 'objects', 'receipt', 'object-verification',
     'test-disposition', 'contained-result-independent-acceptance', 'proposal-transport'])
@@ -221,6 +223,7 @@ def test_missing_evidence_cannot_complete(pending_candidate, stage):
     ('test-disposition', 'candidate_sha', '0' * 40),
     ('proposal-transport', 'native_session_id', 'foreign-session'),
 ])
+@pytest.mark.linux_only
 def test_foreign_rehashed_evidence_is_not_authority(pending_candidate, stage, key, value):
     operation, bridge, _ = pending_candidate
     inputs = operation.request.inputs
@@ -230,6 +233,7 @@ def test_foreign_rehashed_evidence_is_not_authority(pending_candidate, stage, ke
     assert inputs.store.list_executions('TS-0001') == []
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('mode', ['simulated', 'failed', 'wrong-check'])
 def test_real_acceptance_cannot_be_replaced(pending_candidate, mode):
     operation, bridge, _ = pending_candidate
@@ -243,6 +247,7 @@ def test_real_acceptance_cannot_be_replaced(pending_candidate, mode):
             bridge.complete(EXECUTION)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('kind', ['symbolic', 'conflict', 'physical'])
 def test_assigned_ref_conflicts_preserve_main(pending_candidate, kind):
     operation, bridge, _ = pending_candidate
@@ -265,6 +270,7 @@ def test_assigned_ref_conflicts_preserve_main(pending_candidate, kind):
         ref.write_bytes(original)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('kind', ['token', 'stop_all'])
 def test_cancellation_prevents_completion(pending_candidate, kind):
     operation, bridge, _ = pending_candidate
@@ -280,6 +286,7 @@ def test_cancellation_prevents_completion(pending_candidate, kind):
         if kind == 'stop_all': inputs.store.set_control_mode('RUNNING')
 
 
+@pytest.mark.linux_only
 def test_report_directory_substitution(pending_candidate):
     operation, bridge, _ = pending_candidate
     assignment = bridge._load(EXECUTION, 'assignment')
@@ -295,6 +302,7 @@ def test_report_directory_substitution(pending_candidate):
         backup.rename(directory)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('name', ['untracked.py', '.orchid/extra.json', '.orchid/worker-output.json'])
 def test_extra_or_premature_outputs_remain_nonaccepted(pending_candidate, name):
     operation, bridge, _ = pending_candidate
@@ -310,12 +318,14 @@ def test_extra_or_premature_outputs_remain_nonaccepted(pending_candidate, name):
         path.unlink()
 
 
+@pytest.mark.linux_only
 def test_assignment_cannot_be_backdated(pending_candidate):
     operation, bridge, _ = pending_candidate
     with pytest.raises(CandidateError, match='too_late'):
         bridge.bind(operation.request.source, operation.request.snapshot)
 
 
+@pytest.mark.linux_only
 def test_minimum_commit_count_is_not_reinterpreted(tmp_path, monkeypatch):
     with pytest.raises(CandidateError, match='commit_count_unsupported'):
         assigned(tmp_path, monkeypatch, minimum_commits=2)

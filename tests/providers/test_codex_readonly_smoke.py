@@ -118,6 +118,7 @@ def _prepared(tmp_path, *, timeout=3):
     )
 
 
+@pytest.mark.linux_only
 def test_complete_readonly_smoke_through_real_gateway(tmp_path):
     smoke = _prepared(tmp_path)
     assert smoke.request.output_path == smoke.worktree / SMOKE_OUTPUT
@@ -169,6 +170,7 @@ def test_reserved_path_rejects_preexisting_or_redirected_output(tmp_path, kind):
     assert smoke.runner.handle is None
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('mode', ['invalid', 'timeout', 'orphan', 'unexpected', 'replaced', 'early_output'])
 def test_failed_or_uncertain_execution_cannot_pass_smoke(tmp_path, mode):
     smoke = _prepared(tmp_path, timeout=.3 if mode == 'timeout' else 3)
@@ -181,6 +183,7 @@ def test_failed_or_uncertain_execution_cannot_pass_smoke(tmp_path, mode):
     assert live_process_group_members(smoke.runner.handle.pgid) == ()
 
 
+@pytest.mark.linux_only
 def test_valid_translation_with_swapped_file_summaries_is_not_smoke_success(tmp_path):
     smoke = _prepared(tmp_path)
     result, failures, retained = run_readonly_smoke(smoke, child_environment={'SMOKE_FAKE_MODE': 'wrong_summary'})
@@ -214,6 +217,7 @@ def test_qualification_changed_after_manifest_prevents_spawn(tmp_path, monkeypat
     ('tests_claim', 'inspection claimed unrelated work'),
     ('escalation', 'inspection not completed without escalation'),
 ])
+@pytest.mark.linux_only
 def test_native_semantics_are_independent_of_structural_success(tmp_path, mode, reason):
     smoke = _prepared(tmp_path)
     result, failures, retained = run_readonly_smoke(smoke, child_environment={'SMOKE_FAKE_MODE': mode})
@@ -226,6 +230,7 @@ def test_native_semantics_are_independent_of_structural_success(tmp_path, mode, 
         assert json.loads(smoke.output_path.read_text())['findings'] == [dict(result.worker_output.findings[0])]
 
 
+@pytest.mark.linux_only
 def test_exact_historical_native_failure_replayed_through_complete_harness(tmp_path):
     fixture = Path('tests/fixtures/codex/phase2a3d-native-failure.json').resolve()
     data = fixture.read_bytes()
@@ -248,6 +253,7 @@ def test_exact_historical_native_failure_replayed_through_complete_harness(tmp_p
     assert not smoke.output_path.exists()
 
 
+@pytest.mark.linux_only
 def test_prompt_and_schema_bound_before_spawn(tmp_path, monkeypatch):
     from execution.process import LocalProcessRunner
     smoke = _prepared(tmp_path)
@@ -271,6 +277,7 @@ def test_prompt_and_schema_bound_before_spawn(tmp_path, monkeypatch):
     assert run_readonly_smoke(smoke)[1] == ()
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('mode', ['wrong_sha', 'short_sha', 'null_sha'])
 def test_gateway_rejects_terminal_review_revision_before_publication(tmp_path, mode):
     smoke = _prepared(tmp_path)
@@ -283,6 +290,7 @@ def test_gateway_rejects_terminal_review_revision_before_publication(tmp_path, m
     assert native['head_sha'] != smoke.request.worker.candidate_sha
 
 
+@pytest.mark.linux_only
 def test_progress_message_does_not_override_terminal_review(tmp_path):
     smoke = _prepared(tmp_path)
     result, failures, retained = run_readonly_smoke(smoke, child_environment={'SMOKE_FAKE_MODE': 'progress'})
@@ -291,6 +299,7 @@ def test_progress_message_does_not_override_terminal_review(tmp_path):
     assert result.worker_output.head_sha == smoke.request.worker.candidate_sha
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('mode', ['failed', 'blocked'])
 def test_unsuccessful_review_can_lack_native_revision(tmp_path, mode):
     smoke = _prepared(tmp_path)

@@ -17,6 +17,8 @@ from providers.proposal import PROPOSAL_OPERATION
 from tests.execution.test_managed_jobs import evidence as job_evidence
 from tests.providers.test_candidate_proposal import prepared
 
+pytestmark = pytest.mark.linux_only
+
 
 def fixture(tmp_path, monkeypatch, *, account_runtime=None):
     binary = tmp_path / 'native-fixture'; binary.write_text('simulated native bytes'); binary.chmod(0o700)

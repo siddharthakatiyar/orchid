@@ -41,6 +41,7 @@ def second_fixture(tmp_path, monkeypatch, *, issue=True):
     return old, new, profile, proofs, baseline
 
 
+@pytest.mark.linux_only
 def test_second_trial_public_dispatch_and_first_family_remains_consumed(tmp_path, monkeypatch):
     old, new, profile, proofs, baseline = second_fixture(tmp_path, monkeypatch)
     assert new.prepared.selected_target.timeout_seconds == 180
@@ -69,6 +70,7 @@ def test_second_trial_public_dispatch_and_first_family_remains_consumed(tmp_path
     assert 'names = (' not in prompt
 
 
+@pytest.mark.linux_only
 def test_concurrent_second_issue_has_exactly_one_usable_grant(tmp_path, monkeypatch):
     _, new, profile, proofs, _ = second_fixture(tmp_path, monkeypatch, issue=False)
     def issue(_):
@@ -80,6 +82,7 @@ def test_concurrent_second_issue_has_exactly_one_usable_grant(tmp_path, monkeypa
     assert sorted(p.name for p in trial.SECOND_TRIAL_ROOT.iterdir()) == ['authorization.json']
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('mutation', ['task','source','invocation','snapshot','model','budget','first-scope',
                                      'caller-object','caller-json','arbitrary-root','stop-all','grant-missing'])
 def test_second_scope_rejects_mismatched_request(tmp_path, monkeypatch, mutation):
@@ -110,6 +113,7 @@ def test_second_scope_rejects_mismatched_request(tmp_path, monkeypatch, mutation
     assert not (trial.SECOND_TRIAL_ROOT/'reservation.json').exists()
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('when', ['before-invocation','before-release','concurrent'])
 def test_second_reservation_cancellation_and_concurrency(tmp_path,monkeypatch,when):
     _,new,profile,_,_=second_fixture(tmp_path,monkeypatch)
@@ -131,6 +135,7 @@ def test_second_reservation_cancellation_and_concurrency(tmp_path,monkeypatch,wh
         assert other.proposal is None and len(calls)==1
 
 
+@pytest.mark.linux_only
 def test_second_issuance_rejects_old_budget_without_publication(tmp_path,monkeypatch):
     old,_,_,proofs,_=second_fixture(tmp_path,monkeypatch,issue=False)
     # The original fixture's valid source/profile is still intact; its short
@@ -158,6 +163,7 @@ def test_second_driver_blocks_before_provisioning(tmp_path,monkeypatch,blocker):
             status_authority=tmp_path/'status',second_trial=True,implementation_head='a'*40)
 
 
+@pytest.mark.linux_only
 def test_second_configuration_changes_only_the_candidate_budget(tmp_path,monkeypatch):
     from config.schema import to_primitive
     old,new,_,_,_=second_fixture(tmp_path,monkeypatch)

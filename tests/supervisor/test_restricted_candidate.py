@@ -16,6 +16,8 @@ from providers import codex_trial_authorization as trial
 from supervisor.restricted_candidate import RestrictedCandidateExecution, real_reviewer_readiness
 from tests.providers.test_restricted_trial_authorization import native_fixture, intercept, invoke
 
+pytestmark = pytest.mark.linux_only
+
 
 def route(tmp_path, operation, *, implementation_only=True):
     return RestrictedCandidateExecution(tmp_path/'route', operation_factory=lambda *args: operation,

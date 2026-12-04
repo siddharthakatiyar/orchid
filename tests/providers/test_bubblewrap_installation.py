@@ -89,6 +89,7 @@ def sealed():
         assert stat.S_IMODE(ins.BINARY.stat().st_mode) == 0o600
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('which', ['SOURCE', 'PROFILE_SOURCE'])
 def test_wrong_hash(sandbox, which):
     getattr(ins, which).write_bytes(b'wrong')
@@ -97,6 +98,7 @@ def test_wrong_hash(sandbox, which):
     assert not ins.TOP.exists() and not sandbox.calls
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('which', ['SOURCE', 'PROFILE_SOURCE', 'TOP', 'POLICY'])
 def test_symlink_refused(sandbox, which):
     p = getattr(ins, which)
@@ -108,6 +110,7 @@ def test_symlink_refused(sandbox, which):
     assert not sandbox.calls
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('which', ['TOP', 'POLICY'])
 def test_existing_destination(sandbox, which):
     getattr(ins, which).mkdir()
@@ -116,6 +119,7 @@ def test_existing_destination(sandbox, which):
     assert not sandbox.calls
 
 
+@pytest.mark.linux_only
 def test_unsafe_parent_mode(sandbox):
     ins.TOP.parent.chmod(0o777)
     with pytest.raises(ins.Refusal, match='unsafe ownership/mode'):
@@ -129,6 +133,7 @@ def test_parent_ownership_enforcement(sandbox, uid, gid, mode):
         sandbox.real_metadata(SimpleNamespace(st_uid=uid, st_gid=gid, st_mode=stat.S_IFDIR | mode), Path('/fixture'), True)
 
 
+@pytest.mark.linux_only
 def test_copied_bytes_checked_before_parser(sandbox, monkeypatch):
     original = ins.read_file
     def corrupt(path, *args, **kw):
@@ -142,6 +147,7 @@ def test_copied_bytes_checked_before_parser(sandbox, monkeypatch):
     assert not sandbox.calls
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('name', ins.NAMES)
 def test_loaded_collision(sandbox, name):
     ins.LOADED.write_text(name + ' (enforce)\n')
@@ -150,6 +156,7 @@ def test_loaded_collision(sandbox, name):
     assert not ins.TOP.exists()
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('failure', ['validation', 'load', 'incomplete', 'wrong_mode', 'includes'])
 def test_policy_failure_leaves_private(sandbox, monkeypatch, failure, capsys):
     def runner(argv, **kw):
@@ -175,6 +182,7 @@ def test_policy_failure_leaves_private(sandbox, monkeypatch, failure, capsys):
     assert bool(report['definitions_may_have_loaded']) == (failure in {'load', 'incomplete', 'wrong_mode'})
 
 
+@pytest.mark.linux_only
 def test_optional_override_refused(sandbox):
     (ins.BASE / 'local/orchid-bwrap-012').write_text('unreviewed')
     with pytest.raises(ins.Refusal, match='already exists'):
@@ -182,6 +190,7 @@ def test_optional_override_refused(sandbox):
     assert not ins.TOP.exists()
 
 
+@pytest.mark.linux_only
 def test_success_then_second_run_refusal_and_no_unrelated_mutations(sandbox):
     sentinel = sandbox.root / 'active-pin-PATH-system-helper'
     sentinel.write_bytes(b'unchanged')
@@ -202,6 +211,7 @@ def test_success_then_second_run_refusal_and_no_unrelated_mutations(sandbox):
     assert len(sandbox.calls) == 4
 
 
+@pytest.mark.linux_only
 def test_setid_and_capabilities_refused(sandbox, monkeypatch):
     ins.SOURCE.chmod(0o4700)
     with pytest.raises(ins.Refusal, match='setid'):
@@ -213,6 +223,7 @@ def test_setid_and_capabilities_refused(sandbox, monkeypatch):
     assert not ins.TOP.exists()
 
 
+@pytest.mark.linux_only
 def test_unreadable_loaded_state_refused(sandbox):
     ins.LOADED.unlink()
     with pytest.raises(OSError):
@@ -220,6 +231,7 @@ def test_unreadable_loaded_state_refused(sandbox):
     assert not ins.TOP.exists()
 
 
+@pytest.mark.linux_only
 def test_copied_identity_swap_refused(sandbox, monkeypatch):
     def runner(argv, **kw):
         result = sandbox.runner(argv, **kw)
@@ -256,6 +268,7 @@ def test_symlink_source_ancestor_refused(sandbox):
     assert not ins.TOP.exists()
 
 
+@pytest.mark.linux_only
 def test_late_collision_stops_before_add(sandbox, monkeypatch):
     def runner(argv, **kw):
         result = sandbox.runner(argv, **kw)

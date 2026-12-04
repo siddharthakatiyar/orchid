@@ -1,7 +1,6 @@
 """Bounded local process execution with durable stdout and stderr logs."""
 
 from .runner import (
-    LocalProcessRunner,
     ProcessExecutionError,
     ProcessHandle,
     ProcessJournalContext,
@@ -9,8 +8,16 @@ from .runner import (
     ProcessRecoveryState,
     ProcessResult,
     ProcessState,
-    reconcile_process_journal,
+)
+from .selection import (
+    LinuxProcessRunner,
+    LocalProcessRunner,
+    MacProcessRunner,
+    ProcessRunner,
     live_process_group_members,
+    reconcile_process_journal,
+    select_managed_manager,
+    select_process_runner,
 )
 from execution.environment import (
     CredentialSource,
@@ -22,6 +29,11 @@ from execution.environment import (
 
 __all__ = [
     "LocalProcessRunner",
+    "LinuxProcessRunner",
+    "MacProcessRunner",
+    "ProcessRunner",
+    "select_managed_manager",
+    "select_process_runner",
     "ProcessExecutionError",
     "ProcessHandle",
     "ProcessJournalContext",

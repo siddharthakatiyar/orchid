@@ -21,6 +21,7 @@ def test_original_source_cannot_be_reconstructed(tmp_path, replacement):
         original_source(tmp_path)
 
 
+@pytest.mark.linux_only
 def test_active_managed_launch_with_unavailable_scratch_retains_reservation(tmp_path):
     worktree = tmp_path/'source'
     worktree.mkdir()

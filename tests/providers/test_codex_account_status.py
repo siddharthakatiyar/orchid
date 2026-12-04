@@ -54,6 +54,7 @@ def test_normalized_status_is_closed_and_never_credential_validation(stdout, std
     ('import os\nos.write(2,b"x"*100000)\n', 'output_limit'),
     ('import time\ntime.sleep(10)\n', 'native_timeout'),
 ])
+@pytest.mark.linux_only
 def test_capture_is_bounded_memory_and_reaps_native(tmp_path, monkeypatch, capsys, source, reason):
     binary = fake_native(tmp_path, source)
     monkeypatch.setattr(wrapper, 'NATIVE_BINARY', binary)
@@ -74,6 +75,7 @@ def test_capture_is_bounded_memory_and_reaps_native(tmp_path, monkeypatch, capsy
     assert list(tmp_path.iterdir()) == [binary]
 
 
+@pytest.mark.linux_only
 def test_standalone_wrapper_persists_only_normalized_fields(tmp_path):
     home, root = account(tmp_path)
     request, _ = status.status_request(home, root)

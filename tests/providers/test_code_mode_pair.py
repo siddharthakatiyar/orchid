@@ -6,6 +6,7 @@ import pytest
 from providers import codex_launch as launch
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('fault', ['missing','hash','wrong-file','mode','owner','capability'])
 def test_pair_refuses_host_fault_before_qualification(monkeypatch, fault):
     host = launch.REVIEWED_CODE_MODE_HOST
@@ -35,6 +36,7 @@ def test_pair_policy_binds_host_and_manifests(monkeypatch):
             assert launch.launch_policy_sha256()!=before
 
 
+@pytest.mark.linux_only
 def test_cli_only_history_is_not_pair_qualification(monkeypatch):
     import platform
     from providers.codex_qualification import CodexContainmentQualification

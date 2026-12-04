@@ -7,6 +7,8 @@ import pytest
 
 from tools.probe_writer_metadata import run
 
+pytestmark = pytest.mark.linux_only
+
 
 @pytest.mark.parametrize('case',['normal','timeout'])
 def test_native_protected_mounts_clean_after_managed_completion(case):

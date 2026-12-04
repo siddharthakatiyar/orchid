@@ -28,6 +28,8 @@ from tests.execution.test_managed_jobs import evidence as job_evidence
 from tests.providers.test_codex_account_status import account
 from tests.providers.test_managed_proposal_qualification import fixture
 
+pytestmark = pytest.mark.linux_only
+
 
 def historical(root, operation_id, template):
     """Closed simulated runtime receipt, validated by the real historical APIs."""

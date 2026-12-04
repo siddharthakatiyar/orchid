@@ -64,12 +64,16 @@ def contained_readiness(inputs, qualification_path):
     return record,QualifiedFixtureRunner(inputs,qualification_path=qualification_path,binary=native,launcher=launcher)
 
 
+# `main` is the default branch now; the original integration branch is still accepted.
+INTEGRATION_BRANCHES = ('main', 'integration/mvp-foundation')
+
+
 def verify_implementation_head(implementation_head):
     def git(*args):
         return subprocess.check_output(['/usr/bin/git',*args],cwd=REPO,text=True).strip()
     if (not re.fullmatch('[0-9a-f]{40}',implementation_head or '')
             or git('rev-parse','HEAD') != implementation_head
-            or git('branch','--show-current') != 'integration/mvp-foundation'
+            or git('branch','--show-current') not in INTEGRATION_BRANCHES
             or git('status','--porcelain')):
         raise ValueError('implementation_commit_or_clean_tree_required')
 
@@ -180,7 +184,7 @@ def execute(operation, checks, prepared_record, implementation_head):
         return subprocess.check_output(['/usr/bin/git',*args],cwd=REPO,text=True).strip()
     if (not re.fullmatch('[0-9a-f]{40}',implementation_head)
             or git('rev-parse','HEAD') != implementation_head
-            or git('branch','--show-current') != 'integration/mvp-foundation'
+            or git('branch','--show-current') not in INTEGRATION_BRANCHES
             or git('status','--porcelain')
             or managed_proposal_code_binding() != prepared_record['code_binding']):
         raise ValueError('implementation_commit_or_clean_tree_required')

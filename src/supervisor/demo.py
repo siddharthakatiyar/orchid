@@ -23,6 +23,7 @@ from config import (
 )
 from execution.environment import ExplicitEnvironmentCredentialSource
 from execution.process import LocalProcessRunner
+from host import refuse_sandboxed_engines
 from providers import DeterministicMockProvider, build_mock_composition
 
 from .configured_execution import ConfiguredExecutionService
@@ -141,6 +142,7 @@ class DemoFixture:
         resolved = build_resolved_control_plane_config(
             loaded, reload_generation=1, repository_root=repository_root
         )
+        refuse_sandboxed_engines(loaded.config)  # real engines need the Linux sandbox stack
         capabilities = AdapterCapabilityView(frozenset({"deterministic_mock_v1"}))
         availability = build_ready_availability_view(loaded.config, capabilities)
         implementation_candidate = loaded.config.roles[

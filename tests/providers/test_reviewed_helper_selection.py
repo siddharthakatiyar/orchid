@@ -19,6 +19,7 @@ from providers.codex_qualification import evaluate_qualification
 from tests.providers.test_codex_containment_qualification import _evidence, _facts, _inside_window
 
 
+@pytest.mark.linux_only
 def test_only_typed_reviewed_candidate_is_accepted():
     for candidate in ('/usr/bin/bwrap', launch.REVIEWED_CANDIDATE.value, object(), {'sha256':launch.APPROVED_BWRAP_SHA256}):
         with pytest.raises(ValueError, match='unreviewed qualification candidate'):
@@ -44,6 +45,7 @@ def approved_file(tmp_path, monkeypatch):
     return p,sha256(b'fixture').hexdigest()
 
 
+@pytest.mark.linux_only
 def test_exact_bytes_are_checked(approved_file):
     p,digest=approved_file
     assert launch._exact_file(p,digest,7,0o755)==digest
@@ -52,6 +54,7 @@ def test_exact_bytes_are_checked(approved_file):
         launch._exact_file(p,digest,7,0o755)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize('kind',['symlink','missing','mode','capability','size'])
 def test_bad_private_helper_is_rejected(approved_file,monkeypatch,kind):
     p,digest=approved_file
@@ -65,6 +68,7 @@ def test_bad_private_helper_is_rejected(approved_file,monkeypatch,kind):
         launch._exact_file(p,digest,7,0o755)
 
 
+@pytest.mark.linux_only
 def test_missing_private_file_does_not_even_search_for_fallback(monkeypatch):
     monkeypatch.setattr(launch,'_trusted_directory',lambda p:None)
     def missing(*a):raise FileNotFoundError('private helper')
@@ -75,6 +79,7 @@ def test_missing_private_file_does_not_even_search_for_fallback(monkeypatch):
     with pytest.raises(FileNotFoundError):launch.observe_parent_launch()
 
 
+@pytest.mark.linux_only
 def test_system_and_bundle_resolution_refused(monkeypatch):
     monkeypatch.setattr(launch,'_trusted_directory',lambda p:None)
     monkeypatch.setattr(launch,'_exact_file',lambda p,h,*args:h)
@@ -83,6 +88,7 @@ def test_system_and_bundle_resolution_refused(monkeypatch):
         with pytest.raises(ValueError,match='fallback prohibited'):launch.observe_parent_launch()
 
 
+@pytest.mark.linux_only
 def test_policy_mismatch_precedes_version_execution(monkeypatch):
     monkeypatch.setattr(launch,'_trusted_directory',lambda p:None)
     def file(p,h,*args):
@@ -160,6 +166,7 @@ def test_v3_record_retains_original_probe_interpretation():
     assert evaluate_qualification(record,facts,lifecycle_role='review',billing_mode='subscription',permission_profile='orchid_read_only_v1',now=_inside_window(record))==(False,'codex_qualification_probe_suite_mismatch')
 
 
+@pytest.mark.linux_only
 def test_failed_positive_startup_stops_matrix(tmp_path,monkeypatch):
     from providers import codex_host_qualification as host
     native=tmp_path/'native';native.write_bytes(b'fixture')

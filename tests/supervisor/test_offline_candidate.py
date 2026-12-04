@@ -9,6 +9,8 @@ from execution.candidate_completion import CandidateCompletionBridge, HandoffInt
 from supervisor.supervisor import SupervisorCrash
 from tools.probe_supervisor_candidate import prepare, run
 
+pytestmark = pytest.mark.linux_only
+
 TRANSPORT = Path(os.environ.get('ORCHID_TRANSPORT_EVIDENCE_ROOT',
     str(Path.home()/'.orchid-combined-20260923/final/ordinary/transport')))
 

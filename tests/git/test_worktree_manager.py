@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import shutil
 import subprocess
 import tempfile
@@ -16,7 +17,7 @@ from git.worktree import (
 class WorktreeManagerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary_directory = tempfile.TemporaryDirectory()
-        self.repo = Path(self.temporary_directory.name) / "product"
+        self.repo = Path(self.temporary_directory.name).resolve() / "product"
         self.repo.mkdir()
         self.git("init", "--initial-branch=main")
         self.git("config", "user.name", "Test User")

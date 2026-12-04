@@ -90,6 +90,7 @@ def test_required_signature_cannot_be_faked_by_success_exit(fixture, kind):
     assert not any(a[0] == "/usr/bin/meson" for a, _ in calls)
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize("kind", ["host_arch", "artifact_arch", "library", "interpreter", "rpath", "old_selinux"])
 def test_architecture_and_dependency_rejections(fixture, monkeypatch, kind):
     evidence, output, runner, _ = fixture
@@ -155,6 +156,7 @@ def test_build_failure_never_creates_ready_artifact(fixture, tool):
     assert not (output / "stage/bwrap").exists()
 
 
+@pytest.mark.linux_only
 def test_preparation_only_uses_fixed_offline_commands_and_private_environment(fixture, monkeypatch):
     evidence, output, runner, calls = fixture
     for name in ("OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY", "SSH_AUTH_SOCK", "CC", "LD_PRELOAD", "CFLAGS"):
@@ -190,6 +192,7 @@ def test_archive_member_hash_mismatch_is_not_a_source_review(fixture):
         prep.archive_members((evidence / "bubblewrap-0.12.0.tar.xz").read_bytes(), mapping)
 
 
+@pytest.mark.linux_only
 def test_changed_artifact_during_staging_is_not_ready(fixture, monkeypatch):
     evidence, output, runner, _ = fixture
     original = prep.inspect_elf

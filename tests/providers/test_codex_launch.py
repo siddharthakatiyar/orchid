@@ -40,6 +40,7 @@ def test_reviewed_parent_path_overrides_hostile_or_missing_environment(monkeypat
     assert build_codex_parent_environment(engine,child) == {'HOME':'/account-home','PATH':launch.CODEX_PARENT_PATH}
 
 
+@pytest.mark.linux_only
 def test_approved_resolution_ignores_ambient_path(fake_bwrap,monkeypatch):
     monkeypatch.setenv('PATH','/worker/bin:.')
     assert launch.observe_parent_launch()['bwrap_path'] == launch.APPROVED_BWRAP
@@ -56,18 +57,21 @@ def test_missing_or_shadowed_helper_cannot_fall_back(fake_bwrap,monkeypatch,sele
     with pytest.raises(ValueError): launch.observe_parent_launch()
 
 
+@pytest.mark.linux_only
 def test_changed_binary_hash_rejected(fake_bwrap,monkeypatch):
     def changed(*args): raise ValueError('native dependency identity changed')
     monkeypatch.setattr(launch,'_exact_file',changed)
     with pytest.raises(ValueError,match='identity changed'): launch.observe_parent_launch()
 
 
+@pytest.mark.linux_only
 def test_writable_search_directory_rejected(fake_bwrap,monkeypatch):
     def unsafe(*args): raise ValueError('unsafe executable search path')
     monkeypatch.setattr(launch,'_trusted_directory',unsafe)
     with pytest.raises(ValueError,match='search path'): launch.observe_parent_launch()
 
 
+@pytest.mark.linux_only
 def test_file_capabilities_rejected(fake_bwrap,monkeypatch):
     def unsafe(*args): raise ValueError('native dependency file capabilities are unreviewed')
     monkeypatch.setattr(launch,'_exact_file',unsafe)
@@ -98,6 +102,7 @@ def test_native_initialization_failure_blocks_read_authorization():
     assert _evaluate(evidence,lifecycle_role='review',permission_profile='orchid_read_only_v1') == (False,'codex_read_only_unqualified')
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize(('code','stdout','expected'),[(1,'',-1),(77,'',-1),(0,'',-1),
     (77,'probe_started\nprobe_denied\n',77),(0,'probe_started\nprobe_passed\n',0)])
 def test_host_probe_requires_reached_operation(tmp_path,monkeypatch,code,stdout,expected):
@@ -156,6 +161,7 @@ def test_unexpected_links_and_changed_target_fail(tmp_path,kind):
     assert scan['findings']
 
 
+@pytest.mark.linux_only
 def test_private_runtime_preparation_does_not_change_controller_mask(tmp_path):
     import subprocess, sys, json
     from providers.codex_smoke import prepare_codex_runtime
