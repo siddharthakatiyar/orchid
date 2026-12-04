@@ -1,16 +1,17 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/siddharthakatiyar/orchid/contracts/execution-api.v1.json",
-  "title": "Orchid Execution API v1 (draft)",
-  "description": "Draft contract for the Orchid Execution API (PLATFORM_ROADMAP.md 3.2 A). One file covers every document shape; `kind` is the discriminator. This is documentation only: no Orchid code implements these shapes yet. Status: v1-draft.",
-  "$comment": "All five HTTP surfaces share one schema_version const. Paths are repository-relative and always use forward slashes. Timestamps are UTC ISO-8601 with a trailing Z. All objects are closed (additionalProperties: false) except the trailer map, whose keys are chosen by the operator.",
+  "title": "Orchid Execution API v1",
+  "description": "Draft contract for the Orchid Execution API (PLATFORM_ROADMAP.md 3.2 A). One file covers every document shape; `kind` is the discriminator. Implemented by `orchidctl … --json` and by the loopback HTTP server `orchidctl serve` (docs/EXECUTION_API.md). Status: v1.",
+  "$comment": "All HTTP surfaces and every error share one schema_version const. Paths are repository-relative and always use forward slashes. Timestamps are UTC ISO-8601 with a trailing Z. All objects are closed (additionalProperties: false) except the trailer map, whose keys are chosen by the operator.",
   "oneOf": [
     { "$ref": "#/$defs/task_submission" },
     { "$ref": "#/$defs/task" },
     { "$ref": "#/$defs/action_request" },
     { "$ref": "#/$defs/action_result" },
     { "$ref": "#/$defs/event_page" },
-    { "$ref": "#/$defs/capacity" }
+    { "$ref": "#/$defs/capacity" },
+    { "$ref": "#/$defs/error" }
   ],
   "$defs": {
     "schema_version": {
@@ -915,6 +916,23 @@
           ],
           "description": "Orchid's NormalizedOutcome (src/contracts/worker.py)."
         }
+      },
+      "additionalProperties": false
+    },
+
+    "error": {
+      "type": "object",
+      "title": "Error response body (every non-2xx HTTP response; `orchidctl --json` failures)",
+      "$comment": "`code` is a stable machine string. HTTP responses carry `status` (the HTTP status); the CLI carries `exit_code`. `not_implemented` (HTTP 501) means the contract defines the action but the engine cannot perform it yet.",
+      "required": ["schema_version", "kind", "code", "message"],
+      "properties": {
+        "schema_version": { "$ref": "#/$defs/schema_version" },
+        "kind": { "const": "error" },
+        "code": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+        "message": { "type": "string", "minLength": 1 },
+        "details": { "type": "array", "items": { "type": "string" } },
+        "status": { "type": "integer", "minimum": 400, "maximum": 599 },
+        "exit_code": { "type": "integer", "minimum": 1, "maximum": 6 }
       },
       "additionalProperties": false
     },

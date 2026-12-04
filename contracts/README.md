@@ -1,8 +1,8 @@
 # Orchid Execution API contracts
 
-**Status: `v1-draft`.** The CLI transport is implemented by `orchidctl`
-([`docs/ORCHIDCTL.md`](../docs/ORCHIDCTL.md)); there is no HTTP server yet. The
-shapes may change without a deprecation cycle until the first HTTP server lands.
+**Status: `v1`.** Two transports implement the contract: `orchidctl … --json`
+([`docs/ORCHIDCTL.md`](../docs/ORCHIDCTL.md)) and the loopback HTTP server `orchidctl serve`
+([`docs/EXECUTION_API.md`](../docs/EXECUTION_API.md)). Changes follow the versioning rules below.
 
 Owner: Orchid. Consumers: F.R.I.D.A.Y. (and later any other client).
 
@@ -14,6 +14,7 @@ Owner: Orchid. Consumers: F.R.I.D.A.Y. (and later any other client).
 | `examples/valid/*.json` | Documents that must validate. |
 | `examples/invalid/*.json` | Documents that must be rejected; each exercises one rule. |
 | `validate_examples.py` | Runs both sets. `uv run --with jsonschema python3 contracts/validate_examples.py` |
+| `tests/orchidctl/` | Contract tests: every document `orchidctl` and the HTTP server emit validates against the schema. |
 
 ## Surfaces
 
@@ -24,11 +25,11 @@ Owner: Orchid. Consumers: F.R.I.D.A.Y. (and later any other client).
 | `POST /v1/tasks/{id}/actions` | `action_request` → `action_result` |
 | `GET /v1/events?since=<cursor>` | `event_page` (contains `event` items) |
 | `GET /v1/capacity` | `capacity` |
+| any non-2xx response | `error` |
 
-The Phase 1 delivery is the same contract over `orchidctl … --json`
-(`submit`, `status`, `cancel`, `events --since`; `capacity` is not implemented yet) so the shapes are
-fixed before any network listener exists. The HTTP layer is a transport over the
-same documents, not a second contract.
+The same documents travel over `orchidctl … --json` (`submit`, `status`, `cancel`,
+`events --since`, `capacity`) and over HTTP. The HTTP layer is a transport, not a second contract;
+`tests/orchidctl/test_server.py` compares the two.
 
 ## Field sources (no invented vocabulary)
 
@@ -105,5 +106,5 @@ contract tests once the API exists:
 6. **Capacity granularity.** `providers[]` is keyed by
    engine/provider/account/model. A large account set makes this document big;
    is pagination or per-engine summarisation needed?
-7. **Auth.** Bearer token, scopes and the loopback-only Phase 1 binding are not
-   modelled here; they belong to the transport contract.
+7. **Auth.** The bearer token and loopback-only binding are specified in
+   `docs/EXECUTION_API.md` (transport, not schema); scopes are not modelled.

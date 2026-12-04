@@ -36,6 +36,7 @@ KINDS = {
     "action_result": "action_result",
     "event_page": "event_page",
     "capacity": "capacity",
+    "error": "error",
 }
 
 

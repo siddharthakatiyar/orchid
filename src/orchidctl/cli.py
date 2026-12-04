@@ -94,6 +94,17 @@ def build_parser() -> argparse.ArgumentParser:
     pclear.add_argument("--project", required=True)
     pclear.add_argument("--reason")
 
+    commands.add_parser("capacity", parents=[common], help="worker slots and provider availability")
+
+    serve = commands.add_parser(
+        "serve", parents=[common],
+        help="serve the Execution API over HTTP on a loopback address (docs/EXECUTION_API.md)",
+    )
+    serve.add_argument("--host", default="127.0.0.1", help="loopback address to bind (non-loopback is refused)")
+    serve.add_argument("--port", type=int, default=8765, help="port (0 picks a free one)")
+    serve.add_argument("--token-file", help="file holding the bearer token, mode 0600 (else $ORCHID_API_TOKEN_FILE or $ORCHID_API_TOKEN)")
+    serve.add_argument("--slots", type=int, default=1, help="worker slots reported by /v1/capacity")
+
     commands.add_parser("provider-wait-tick", parents=[common], help="run one PROVIDER_WAIT reconcile pass")
     return parser
 
@@ -323,6 +334,43 @@ def _cmd_tick(ctx: Context, args: argparse.Namespace) -> int:
     return service.EXIT_OK
 
 
+def _cmd_capacity(ctx: Context, args: argparse.Namespace) -> int:
+    document = service.capacity_document(ctx)
+    if args.json:
+        _out(_dump(document))
+    else:
+        workers = document["workers"]
+        _out(f"slots: {workers['slots_free']}/{workers['slots_total']} free ({workers['running']} running)")
+        for entry in document["providers"]:
+            key = entry["key"]
+            _out(f"{key['provider']}/{key.get('account', '-')}\t{entry['status']}\t{entry.get('retry_at', '')}".rstrip("\t"))
+    return service.EXIT_OK
+
+
+def _cmd_serve(ctx: Context, args: argparse.Namespace) -> int:
+    from . import server
+
+    try:
+        httpd = server.make_server(
+            ctx, host=args.host, port=args.port, token=server.read_token(args.token_file), slots_total=args.slots
+        )
+    except server.ServerConfigError as error:
+        raise CliError("invalid_server_config", str(error), service.EXIT_INVALID) from None
+    except OSError as error:
+        raise CliError("bind_failed", f"cannot listen on {args.host}:{args.port}: {error.strerror}", service.EXIT_ERROR) from None
+    if args.json:
+        _out(_dump({"schema_version": service.schema.SCHEMA_VERSION, "kind": "server", "url": httpd.url}, compact=True))
+    else:
+        _out(f"listening on {httpd.url} (loopback only, bearer token required)")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return service.EXIT_OK
+
+
 _COMMANDS: dict[str, Callable[[Context, argparse.Namespace], int]] = {
     "submit": _cmd_submit,
     "status": _cmd_status,
@@ -333,6 +381,8 @@ _COMMANDS: dict[str, Callable[[Context, argparse.Namespace], int]] = {
     "resume": _control("RUNNING"),
     "recover": _cmd_recover,
     "policy": _cmd_policy,
+    "capacity": _cmd_capacity,
+    "serve": _cmd_serve,
     "provider-wait-tick": _cmd_tick,
 }
 

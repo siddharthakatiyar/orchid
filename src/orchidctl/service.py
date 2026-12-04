@@ -494,6 +494,46 @@ def event_page(ctx: Context, task_id: str, since: int = 0) -> dict[str, Any]:
     return {"schema_version": schema.SCHEMA_VERSION, "kind": "event_page", "next_cursor": cursor, "events": events}
 
 
+EVENT_PAGE_DEFAULT_LIMIT = 500
+EVENT_PAGE_MAX_LIMIT = 1000
+
+
+def global_event_page(
+    ctx: Context, since: int = 0, *, task_id: str | None = None, limit: int = EVENT_PAGE_DEFAULT_LIMIT
+) -> dict[str, Any]:
+    """The ``event_page`` document for ``GET /v1/events?since=<cursor>``: the ordered log across all tasks.
+
+    The cursor is the durable event sequence (a single total order). At most ``limit`` raw events are
+    scanned per page, so ``next_cursor`` advances past events that have no contract form as well.
+    """
+
+    if not 1 <= limit <= EVENT_PAGE_MAX_LIMIT:
+        raise CliError("invalid_limit", f"limit must be between 1 and {EVENT_PAGE_MAX_LIMIT}", EXIT_INVALID)
+    if task_id is not None:
+        _require_task(ctx, task_id)
+    revisions: dict[str, int] = {}
+    events: list[dict[str, Any]] = []
+    last = since
+    scanned = 0
+    for raw in ctx.store.list_events(task_id=task_id):
+        if raw["sequence"] <= since:
+            continue
+        if scanned >= limit:
+            break
+        scanned += 1
+        last = raw["sequence"]
+        revision = revisions.get(raw["task_id"])
+        if revision is None:
+            revision = revisions[raw["task_id"]] = (
+                _find_task(ctx, raw["task_id"]) or {"contract": {}}
+            )["contract"].get("execution_api", {}).get("revision", 1)
+        converted = _contract_event(ctx, raw, revision)
+        if converted is not None:
+            events.append(converted)
+    cursor = str(last) if scanned or since else None
+    return {"schema_version": schema.SCHEMA_VERSION, "kind": "event_page", "next_cursor": cursor, "events": events}
+
+
 def is_terminal(ctx: Context, task_id: str) -> bool:
     return TaskState(_require_task(ctx, task_id)["state"]) in TERMINAL_STATES
 
@@ -536,6 +576,93 @@ def _action_result(action: str, task: Mapping[str, Any], accepted: bool, reason:
     if reason:
         result["reason"] = reason[:2000]
     return result
+
+
+EXIT_NOT_IMPLEMENTED = EXIT_ERROR  # HTTP 501; the CLI never dispatches these actions
+NOT_IMPLEMENTED_ACTIONS = {
+    "pause": "per-task pause is not implemented; `orchidctl pause` sets Orchid's global control mode",
+    "resume": "per-task resume is not implemented; `orchidctl resume` sets Orchid's global control mode",
+    "revise": "the REVISING state and revise loop are not implemented yet",
+    "approve": "human approval gates are not implemented yet (no approval_required events are emitted)",
+    "continue_review": "review-only continuation is not exposed through the Execution API yet",
+    "retry": "operator retry (BLOCKED -> REVIEW) is not implemented yet",
+}
+
+
+def apply_action(ctx: Context, task_id: str, request: Any) -> dict[str, Any]:
+    """``POST /v1/tasks/{id}/actions``: validate an ``action_request`` and dispatch it.
+
+    Only ``cancel`` is wired to the engine (through the transition table). Every other action the
+    contract defines is refused with ``not_implemented`` after the request itself has been validated.
+    """
+
+    errors = schema.validate(request, "action_request") if isinstance(request, dict) else ["$: must be an object"]
+    if errors:
+        raise CliError("invalid_action", "action request does not satisfy execution-api.v1", EXIT_INVALID, errors)
+    _require_task(ctx, task_id)
+    action = request["action"]
+    if action == "cancel":
+        return cancel(ctx, task_id, reason=request.get("reason"))
+    raise CliError("not_implemented", f"action {action!r}: {NOT_IMPLEMENTED_ACTIONS[action]}", EXIT_NOT_IMPLEMENTED)
+
+
+# --- capacity -------------------------------------------------------------------------------
+
+_LIMIT_STATUS = {"rate_limit": "THROTTLED", "usage_window": "COOLDOWN", "credits_exhausted": "CREDITS_EXHAUSTED"}
+_ALIAS_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+def _alias(value: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_]+", "_", value.lower()).strip("_")
+    cleaned = cleaned if cleaned and cleaned[0].isalpha() else f"p_{cleaned}"
+    return cleaned[:64] if _ALIAS_RE.fullmatch(cleaned[:64]) else "unknown"
+
+
+def capacity_document(ctx: Context, *, slots_total: int = 1) -> dict[str, Any]:
+    """The ``capacity`` document (GET /v1/capacity): worker slots and the live provider-availability tracker.
+
+    Tracker rows are keyed ``(provider, account)``, so ``engine`` is reported as ``tracker`` (the tracker does
+    not record one). ``unknown`` rows that name no probe time cannot be expressed and are omitted.
+    """
+
+    from contracts.limits import format_utc
+    from state.availability import AvailabilityStore
+
+    if slots_total < 1:
+        raise CliError("invalid_slots", "slots_total must be at least 1", EXIT_INVALID)
+    running = len(ctx.store.list_tasks(state=TaskState.RUNNING))
+    store = AvailabilityStore(ctx.store)
+    providers: list[dict[str, Any]] = []
+    for record in store.list_records():
+        entry: dict[str, Any] = {
+            "key": {"engine": "tracker", "provider": _alias(record.provider), "account": record.account[:128] or "default"},
+            "probe_count": record.probe_count,
+        }
+        if record.last_probe_at:
+            entry["last_probe_at"] = format_utc(record.last_probe_at)
+        state = record.status.value
+        if state == "available":
+            entry["status"] = "READY"
+        elif state == "limited" or state == "credits_exhausted":
+            kind = record.limit_kind.value if record.limit_kind else state
+            retry = record.retry_at or record.next_probe_at
+            if retry is None:
+                continue
+            entry.update(status=_LIMIT_STATUS.get(kind, "COOLDOWN"), reason_code=_alias(record.reason or kind),
+                         retry_at=format_utc(retry))
+        else:
+            if record.next_probe_at is None:
+                continue
+            entry.update(status="CIRCUIT_OPEN", reason_code=_alias(record.reason or "probe_failed"),
+                         retry_at=format_utc(record.next_probe_at))
+        providers.append(entry)
+    return {
+        "schema_version": schema.SCHEMA_VERSION,
+        "kind": "capacity",
+        "observed_at": format_utc(store.now()),
+        "workers": {"slots_total": slots_total, "slots_free": max(0, slots_total - running), "running": running},
+        "providers": providers,
+    }
 
 
 def set_control(ctx: Context, mode: str, *, reason: str | None = None) -> dict[str, Any]:

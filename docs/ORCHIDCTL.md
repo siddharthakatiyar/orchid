@@ -1,8 +1,7 @@
 # orchidctl and remote repositories
 
-`orchidctl` is the Phase 1 transport of the [Execution API v1 draft](../contracts/execution-api.v1.json):
-the same documents an HTTP server would exchange, over a local command line, so the contract is fixed before a
-network listener exists. It reads and writes Orchid's durable state through `state.StateStore`; it does not
+`orchidctl` is a transport of the [Execution API v1](../contracts/execution-api.v1.json): the same documents the
+[HTTP server](EXECUTION_API.md) (`orchidctl serve`) exchanges, over a local command line. It reads and writes Orchid's durable state through `state.StateStore`; it does not
 duplicate transition rules, and it adds no migration.
 
 Run it with `uv run --frozen orchidctl …` (console script from `[project.scripts]`) or
@@ -39,12 +38,13 @@ Every command accepts `--json`, `--root` and `--db`.
 | `pause [--reason R]` / `resume [--reason R]` | Set Orchid's global control mode (`PAUSED` / `RUNNING`). | `control_mode` (extension) |
 | `recover [--log-root DIR]` | Reconcile tasks, jobs and worktrees with what survived a reboot or crash ([RECOVERY.md](RECOVERY.md)). Refuses with exit 4 (`supervisor_running`) while a supervisor holds the database lease. | `recovery` (extension) |
 | `policy show [--project P] [--history]` / `policy set --project P <file\|-\|json> [--reason R]` / `policy clear --project P` | Standing per-project execution policy and its journal ([POLICY.md](POLICY.md)). | `policy`, `policy_list` (extensions) |
+| `capacity` | Worker slots and live provider availability. | `capacity` |
+| `serve [--host H] [--port P] [--token-file F] [--slots N]` | Serve the Execution API over HTTP on a loopback address with a bearer token ([EXECUTION_API.md](EXECUTION_API.md)). | `server` (one line, extension) |
 | `provider-wait-tick` | Run one `PROVIDER_WAIT` reconcile pass: the existing `orchid-state provider-wait-tick` implementation. | `provider_wait_tick` (extension) |
 
-Documents carry `schema_version: "orchid.execution-api/v1"`. The `task`, `event_page` and `action_result`
-documents validate against the contract schema; `task_list`, `control_mode`, `provider_wait_tick` and `error`
-are orchidctl-local shapes the draft does not define (the contract has no list, global-control or error
-document). `capacity` is not implemented yet.
+Documents carry `schema_version: "orchid.execution-api/v1"`. The `task`, `event_page`, `action_result`,
+`capacity` and `error` documents validate against the contract schema; `task_list`, `control_mode`, `server`
+and `provider_wait_tick` are orchidctl-local shapes the contract does not define.
 
 Without `--json` the output is stable text for people and scripts:
 
