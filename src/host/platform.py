@@ -141,7 +141,7 @@ def detect_capabilities(
         apparmor=apparmor,
         process_groups=hasattr(os, "killpg"),
         process_inspection=inspection,
-        sandbox=name == "linux" and systemd and bwrap,
+        sandbox=name == "linux" and systemd and bwrap and apparmor,
         details=details,
     )
 
@@ -154,20 +154,18 @@ def require_sandbox(capabilities: HostCapabilities | None = None, *, what: str =
         return
     if caps.os == "darwin":
         raise SandboxUnavailableError(
-            f"{what} needs the Linux systemd-run/Bubblewrap sandbox; macOS has no sandbox "
+            f"{what} needs the Linux systemd-run/Bubblewrap/AppArmor sandbox; macOS has no sandbox "
             "backend yet, so only offline mock execution is supported"
         )
     missing = [label for label, ok in (("systemd user manager", caps.systemd_user),
-                                       ("bubblewrap", caps.bwrap)) if not ok]
+                                       ("bubblewrap", caps.bwrap),
+                                       ("AppArmor", caps.apparmor)) if not ok]
     raise SandboxUnavailableError(f"{what} needs: {', '.join(missing)} (see `python -m host qualify`)")
 
 
 def refuse_sandboxed_engines(config: Any, capabilities: HostCapabilities | None = None) -> None:
     """Refuse a resolved control-plane config that enables a real (sandboxed) engine here."""
 
-    caps = capabilities or detect_capabilities()
-    if caps.sandbox:
-        return
     engines = getattr(config, "engines", None) or {}
     enabled = [
         alias
@@ -177,4 +175,4 @@ def refuse_sandboxed_engines(config: Any, capabilities: HostCapabilities | None 
         in SANDBOXED_ENGINE_KINDS
     ]
     if enabled:
-        require_sandbox(caps, what=f"enabled engine(s) {', '.join(sorted(enabled))}")
+        require_sandbox(capabilities, what=f"enabled engine(s) {', '.join(sorted(enabled))}")

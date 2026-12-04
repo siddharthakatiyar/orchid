@@ -12,7 +12,9 @@ recovery keeps its fail-closed semantics. Differences from Linux, all deliberate
 
 from __future__ import annotations
 
+import calendar
 import os
+import re
 import signal
 import subprocess
 import time
@@ -29,7 +31,7 @@ from .runner import (
 )
 
 _PS = "/bin/ps"
-_ENV = {"LC_ALL": "C", "PATH": "/usr/bin:/bin"}
+_ENV = {"LC_ALL": "C", "PATH": "/usr/bin:/bin", "TZ": "UTC"}
 
 
 def _ps(*args: str) -> str | None:
@@ -38,7 +40,7 @@ def _ps(*args: str) -> str | None:
     try:
         result = subprocess.run(
             [_PS, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            timeout=5, env=_ENV,
+            timeout=5, env=_ENV, errors="surrogateescape",
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -55,7 +57,7 @@ class MacProcessRunner(LocalProcessRunner):
             return None
         fields = out.split()
         try:
-            started = time.mktime(time.strptime(" ".join(fields[1:6]), "%a %b %d %H:%M:%S %Y"))
+            started = calendar.timegm(time.strptime(" ".join(fields[1:6]), "%a %b %d %H:%M:%S %Y"))
         except (ValueError, IndexError):
             return None
         return fields[0], int(started)
@@ -98,12 +100,14 @@ def mac_live_process_group_members(pgid: int | None) -> tuple[int, ...]:
     if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0:
         raise ProcessExecutionError("process group identity unavailable")
     out = _ps("-ax", "-o", "pid=", "-o", "pgid=", "-o", "stat=")
-    if out is None:
+    if not out or not out.strip():
         raise ProcessExecutionError("process table unavailable")
     members = []
     for line in out.splitlines():
         fields = line.split()
-        if len(fields) >= 3 and fields[1] == str(pgid) and not fields[2].startswith(("Z", "X")):
+        if len(fields) != 3 or not fields[0].isdecimal() or not fields[1].isdecimal():
+            raise ProcessExecutionError("process table malformed")
+        if int(fields[1]) == pgid and not fields[2].startswith(("Z", "X")):
             members.append(int(fields[0]))
     return tuple(sorted(members))
 
@@ -149,14 +153,23 @@ def mac_reconcile_process_journal(
         return result(ProcessRecoveryState.TERMINAL_RECORDED, "process_terminal_recorded")
     if state != ProcessState.RUNNING.value:
         return result(ProcessRecoveryState.UNCERTAIN, "process_journal_invalid")
-    if not isinstance(pid, int) or pid <= 0 or not isinstance(pgid, int) or pgid <= 0:
+    if type(pid) is not int or pid <= 0 or type(pgid) is not int or pgid <= 0:
         return result(ProcessRecoveryState.UNCERTAIN, "process_identity_incomplete")
 
     runner = MacProcessRunner
+    started = payload.get("process_start_ticks")
+    executable = payload.get("process_executable_path")
+    command_digest = payload.get("observed_cmdline_sha256")
 
     def identity_matches() -> bool:
+        if (
+            type(started) is not int or started <= 0
+            or not isinstance(executable, str) or not Path(executable).is_absolute()
+            or not isinstance(command_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", command_digest)
+        ):
+            return False
         stat = runner._process_stat(pid)
-        if stat is None or stat[0].startswith("Z"):
+        if stat is None or stat[0].startswith(("Z", "X")):
             return False
         try:
             observed_pgid = os.getpgid(pid)
@@ -164,9 +177,9 @@ def mac_reconcile_process_journal(
             return False
         return (
             observed_pgid == pgid
-            and payload.get("process_start_ticks") == stat[1]
-            and payload.get("process_executable_path") == runner._process_executable_path(pid)
-            and payload.get("observed_cmdline_sha256") == runner._process_cmdline_sha256(pid)
+            and started == stat[1]
+            and executable == runner._process_executable_path(pid)
+            and command_digest == runner._process_cmdline_sha256(pid)
         )
 
     if not identity_matches():
@@ -180,16 +193,30 @@ def mac_reconcile_process_journal(
         os.killpg(pgid, signal.SIGTERM)
     except OSError:
         return result(ProcessRecoveryState.UNCERTAIN, "process_exited_or_unsignalable_before_cancel")
-    deadline = time.monotonic() + cancellation_grace_seconds
-    while time.monotonic() < deadline:
-        stat = runner._process_stat(pid)
-        if stat is None or stat[0].startswith("Z"):
+
+    def wait_for_empty_group(seconds: float) -> bool:
+        deadline = time.monotonic() + seconds
+        while mac_live_process_group_members(pgid):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.01, remaining))
+        return True
+
+    try:
+        if wait_for_empty_group(cancellation_grace_seconds):
             return result(ProcessRecoveryState.TERMINATED, "process_group_terminated")
-        time.sleep(0.01)
+    except ProcessExecutionError:
+        return result(ProcessRecoveryState.UNCERTAIN, "process_group_membership_unavailable")
     if not identity_matches():
         return result(ProcessRecoveryState.UNCERTAIN, "process_identity_changed_before_hard_kill")
     try:
         os.killpg(pgid, signal.SIGKILL)
     except OSError:
         return result(ProcessRecoveryState.UNCERTAIN, "process_exited_or_unsignalable_before_hard_kill")
-    return result(ProcessRecoveryState.TERMINATED, "process_group_hard_killed")
+    try:
+        if wait_for_empty_group(1.0):
+            return result(ProcessRecoveryState.TERMINATED, "process_group_hard_killed")
+    except ProcessExecutionError:
+        return result(ProcessRecoveryState.UNCERTAIN, "process_group_membership_unavailable")
+    return result(ProcessRecoveryState.UNCERTAIN, "process_group_still_running_after_hard_kill")

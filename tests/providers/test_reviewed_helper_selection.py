@@ -54,8 +54,9 @@ def test_exact_bytes_are_checked(approved_file):
         launch._exact_file(p,digest,7,0o755)
 
 
-@pytest.mark.linux_only
-@pytest.mark.parametrize('kind',['symlink','missing','mode','capability','size'])
+@pytest.mark.parametrize('kind', [
+    'symlink', 'missing', 'mode', pytest.param('capability', marks=pytest.mark.linux_only), 'size',
+])
 def test_bad_private_helper_is_rejected(approved_file,monkeypatch,kind):
     p,digest=approved_file
     if kind=='symlink':
