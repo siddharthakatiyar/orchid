@@ -8,12 +8,14 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import stat
+import pwd
 
 from execution.candidate import _directory_fd
 from execution.process.managed import write_record
 
-AUTHORIZED_TARGETS = ('/home/<USER>/.codex',
-                      '/home/<USER>/.codex/tmp')
+_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+AUTHORIZED_TARGETS = (str(_HOME / '.codex'),
+                      str(_HOME / '.codex/tmp'))
 
 
 def _metadata(path, descriptor):

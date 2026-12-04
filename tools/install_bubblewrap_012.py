@@ -10,8 +10,9 @@ import stat
 import subprocess
 import sys
 
-SOURCE = Path('/home/<USER>/.orchid-bwrap-preparation-20260921/prepared-2/stage/bwrap')
-PROFILE_SOURCE = Path('/home/<USER>/orchid/docs/phase2c2_orchid_bwrap_012.apparmor')
+REPO = Path(__file__).resolve().parents[1]   # the checkout sits directly in the staging account's home
+SOURCE = REPO.parent / '.orchid-bwrap-preparation-20260921/prepared-2/stage/bwrap'
+PROFILE_SOURCE = REPO / 'docs/phase2c2_orchid_bwrap_012.apparmor'
 BINARY_SHA = '4d53f83968b8af3e6385dd9f734d136496d9e7907a9a45a5a8897450b5cca9c0'
 PROFILE_SHA = 'c88b1d59760d55e168e88c41b55537dded7a546f5a9795b2e6a60597140519a4'
 PREPROCESSED_SHA = '4bd8d990ec73b934b6240c943ae013b946533f05a1ed684ff7fc0807030710f0'

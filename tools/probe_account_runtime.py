@@ -14,6 +14,7 @@ from providers.codex_launch import CODEX_PARENT_PATH, observe_parent_launch, REV
 from pathlib import Path
 import resource
 import time
+import pwd
 
 from execution.candidate_demo import prepare_candidate_fixture
 from execution.process.managed import digest, write_record
@@ -161,7 +162,7 @@ def run(root, real=False):
     observe_parent_launch()
     root.mkdir(mode=0o700)
     if real:
-        home=Path('/home/<USER>');account=home/'.codex'
+        home=Path(pwd.getpwuid(os.getuid()).pw_dir);account=home/'.codex'
         status=home/'.local/state/orchid/p2b2-b41-20260909/existing-account-status'
         result,_=run_case(root/'real-native',home,account,status,native_identity=(NATIVE_BINARY,NATIVE_SHA256))
     else:

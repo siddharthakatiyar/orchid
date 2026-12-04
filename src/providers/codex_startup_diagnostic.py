@@ -14,6 +14,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import pwd
 from hashlib import sha256
 from pathlib import Path
 
@@ -23,7 +24,7 @@ from .codex_launch import CODEX_PARENT_PATH, observe_parent_launch
 from .codex_host_qualification import _sandbox_command
 from .codex_permissions import CodexInvocationScratch, build_permission_profile
 
-PINNED_BINARY = Path('/home/<USER>/.codex/packages/standalone/releases/0.153.4-x86_64-unknown-linux-musl/bin/codex')
+PINNED_BINARY = Path(pwd.getpwuid(os.getuid()).pw_dir) / '.codex/packages/standalone/releases/0.153.4-x86_64-unknown-linux-musl/bin/codex'
 PINNED_SHA256 = '56ef98ab4032d317ab26e9b5e5a175650717351edb16ed9cde0cb6d1734d62da'
 STATUS_FIELDS = frozenset({'Pid', 'Uid', 'Gid', 'PPid', 'NoNewPrivs', 'Seccomp', 'Seccomp_filters',
                            'CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb'})

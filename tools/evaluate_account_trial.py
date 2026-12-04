@@ -2,6 +2,8 @@
 import argparse
 from dataclasses import replace
 import json
+import os
+import pwd
 from pathlib import Path
 
 from execution.candidate import CandidateInputs
@@ -51,7 +53,7 @@ def load_proof(root, operation_id):
 
 
 def run(root,transport,generated,actual):
-    home=Path('/home/<USER>')
+    home=Path(pwd.getpwuid(os.getuid()).pw_dir)
     operation=prepared(root,None,qualify=False,timeout=90,managed=True,native_binary=NATIVE_BINARY,
         account_runtime=(home,home/'.codex',home/'.local/state/orchid/p2b2-b41-20260909/existing-account-status'))
     _,fixture_decision=fixture_evidence(operation,transport)

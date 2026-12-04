@@ -48,7 +48,7 @@ engines:
   opencode:
     adapter: opencode_v1
     command:
-    - /home/<USER>/.opencode/bin/opencode
+    - opencode
     enabled: true
     environment:
       inherit_allowlist: []

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import threading
+import pwd
 
 from config import (AdapterCapabilityView, build_ready_availability_view,
                     build_resolved_control_plane_config, load_configuration)
@@ -95,7 +96,7 @@ def run(root, proofs_root, *, runtime_pair=False):
     def factory(inputs,source,prepared,configured):
         if operations: raise ValueError('first_contact_second_preparation_forbidden')
         bind_native_proof(inputs,source,proofs_root/'scaffolds/scaffold-proof.json')
-        home = Path('/home/<USER>')
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
         engine = CodexEngineConfig(binary_path=native,version_constraint='==0.153.4',
             auth_kind='local_account',network_isolated=True,parent_home_path=home,
             parent_codex_home_path=home/'.codex',trusted_runtime_paths=(native,),
