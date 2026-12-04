@@ -14,6 +14,7 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any, Mapping
 
 from config import (
@@ -106,6 +107,7 @@ class TruthSliceSupervisor:
         context_max_bytes: int = 64 * 1024,
         provider_timeout_seconds: float | None = None,
         crash_after_state: str | None = None,
+        mirror_refresh: Callable[[], object] | None = None,
     ) -> None:
         if configured_execution is not None and any(
             value is not None
@@ -126,6 +128,8 @@ class TruthSliceSupervisor:
         if configured_execution is not None and configured_execution.store is not store:
             raise ValueError("configured execution service must use the supervisor StateStore")
         self.store = store
+        # For repo_url tasks: fetch the bare mirror and re-verify base_sha before each dispatch.
+        self._mirror_refresh = mirror_refresh
         self.repo_path = Path(repo_path).resolve()
         self.artifact_root = Path(artifact_root).resolve()
         self.artifact_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -437,6 +441,8 @@ class TruthSliceSupervisor:
         attempt_number = int(claim["attempt_number"])
         execution_id = self._implementation_execution_id(task_id, attempt_number)
         role = "implement" if attempt_number == 1 else "revise"
+        if self._mirror_refresh is not None:
+            self._mirror_refresh()
         record = self.worktrees.create_execution_worktree(
             task_id=task_id,
             execution_id=execution_id,

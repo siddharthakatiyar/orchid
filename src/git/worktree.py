@@ -94,14 +94,22 @@ class WorktreeManager:
     makes accidental operations on the default checkout impossible.
     """
 
-    def __init__(self, repo_path: str | Path, *, default_branch: str = "main") -> None:
+    def __init__(
+        self,
+        repo_path: str | Path,
+        *,
+        default_branch: str = "main",
+        worktree_root: str | Path | None = None,
+    ) -> None:
+        """``worktree_root`` is only for bare mirrors, which have no checkout to hold ``.worktrees``."""
+
         self.repo_path = Path(repo_path).resolve()
         self.default_branch = default_branch
         self._ensure_repository()
         self.git_dir = Path(self._git("rev-parse", "--git-dir").strip())
         if not self.git_dir.is_absolute():
             self.git_dir = (self.repo_path / self.git_dir).resolve()
-        self.worktree_root = self.repo_path / ".worktrees"
+        self.worktree_root = Path(worktree_root) if worktree_root is not None else self.repo_path / ".worktrees"
         self._journal_dir = self.git_dir / "orchid-worktrees"
 
     def create_worktree(
@@ -600,6 +608,11 @@ class WorktreeManager:
         return result.returncode == 0
 
     def _ensure_repository(self) -> None:
+        if self._git("rev-parse", "--is-bare-repository").strip() == "true":
+            git_dir = Path(self._git("rev-parse", "--absolute-git-dir").strip())
+            if git_dir.resolve() != self.repo_path:
+                raise WorktreeError(f"{self.repo_path} is not the bare repository root")
+            return
         output = self._git("rev-parse", "--show-toplevel").strip()
         if Path(output).resolve() != self.repo_path:
             raise WorktreeError(f"{self.repo_path} is not the repository top level")

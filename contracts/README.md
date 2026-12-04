@@ -1,10 +1,8 @@
 # Orchid Execution API contracts
 
-**Status: `v1-draft`. Not implemented.** These are design artifacts for the
-Execution API described in `PLATFORM_ROADMAP.md` §3.2 A. No Orchid module reads
-or serves these documents yet, and nothing here changes Orchid's runtime
-behaviour. The shapes may change without a deprecation cycle until the first
-HTTP server lands.
+**Status: `v1-draft`.** The CLI transport is implemented by `orchidctl`
+([`docs/ORCHIDCTL.md`](../docs/ORCHIDCTL.md)); there is no HTTP server yet. The
+shapes may change without a deprecation cycle until the first HTTP server lands.
 
 Owner: Orchid. Consumers: F.R.I.D.A.Y. (and later any other client).
 
@@ -28,7 +26,7 @@ Owner: Orchid. Consumers: F.R.I.D.A.Y. (and later any other client).
 | `GET /v1/capacity` | `capacity` |
 
 The Phase 1 delivery is the same contract over `orchidctl … --json`
-(`submit`, `show`, `action`, `events --since`, `capacity`) so the shapes are
+(`submit`, `status`, `cancel`, `events --since`; `capacity` is not implemented yet) so the shapes are
 fixed before any network listener exists. The HTTP layer is a transport over the
 same documents, not a second contract.
 
