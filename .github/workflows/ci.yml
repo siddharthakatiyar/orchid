@@ -28,7 +28,7 @@ jobs:
         run: python -m compileall -q src tools
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v7
 
       - name: Check lockfile is current
         run: uv lock --check
