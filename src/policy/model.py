@@ -18,6 +18,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from .context_provider import ContextProviderSettings, parse_context_provider
+
 POLICY_VERSION = 1
 ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
@@ -29,7 +31,7 @@ NETWORK_MODES = ("none", "allowlist", "unrestricted")
 
 _TOP_LEVEL = {
     "policy_version", "allowed_engines", "allowed_providers", "allowed_commands", "test_commands",
-    "network", "max_runtime_seconds", "budget", "human_grant_required",
+    "network", "max_runtime_seconds", "budget", "human_grant_required", "context_provider",
 }
 
 
@@ -63,9 +65,10 @@ class ProjectPolicy:
     max_runtime_seconds: int
     budget: Budget
     human_grant_required: frozenset[str]
+    context_provider: ContextProviderSettings | None = None  # opt-in ContextOS retrieval; None = off
 
     def to_document(self) -> dict[str, Any]:
-        return {
+        document = {
             "policy_version": POLICY_VERSION,
             "allowed_engines": list(self.allowed_engines),
             "allowed_providers": list(self.allowed_providers),
@@ -76,6 +79,9 @@ class ProjectPolicy:
             "budget": {"max_usd_per_task": self.budget.max_usd_per_task, "max_usd_per_day": self.budget.max_usd_per_day},
             "human_grant_required": sorted(self.human_grant_required),
         }
+        if self.context_provider is not None:  # absent when unset, so existing policy hashes do not change
+            document["context_provider"] = self.context_provider.to_document()
+        return document
 
 
 def canonical_bytes(document: Mapping[str, Any]) -> bytes:
@@ -181,11 +187,12 @@ def parse_policy(document: Any) -> ProjectPolicy:
     for action in grants:
         if action not in GRANT_ACTIONS:
             errors.append(f"human_grant_required: unknown action {action!r} (known: {', '.join(GRANT_ACTIONS)})")
+    context_provider = parse_context_provider(document.get("context_provider"), errors)
     if errors:
         raise PolicyError(errors)
     return ProjectPolicy(
         tuple(engines), tuple(providers), commands, tests,
-        NetworkPolicy(mode, tuple(allowlist)), int(runtime), budget, frozenset(grants),
+        NetworkPolicy(mode, tuple(allowlist)), int(runtime), budget, frozenset(grants), context_provider,
     )
 
 

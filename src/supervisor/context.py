@@ -6,9 +6,12 @@ import hashlib
 import json
 import subprocess
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, TYPE_CHECKING
 
 from contracts.task import path_matches
+
+if TYPE_CHECKING:
+    from .contextos_provider import ContextOSProvider
 
 
 class ContextBuildError(RuntimeError):
@@ -46,10 +49,12 @@ def wrap_operator_feedback(revision: Mapping[str, Any]) -> dict[str, Any]:
 class ContextBuilder:
     """Build the smallest useful packet while recording every omission."""
 
-    def __init__(self, *, max_bytes: int = 64 * 1024) -> None:
+    def __init__(self, *, max_bytes: int = 64 * 1024, provider: "ContextOSProvider | None" = None) -> None:
         if max_bytes < 1024:
             raise ContextBuildError("context max_bytes must be at least 1024")
         self.max_bytes = max_bytes
+        # Optional ContextOS retrieval (opt-in, None by default). With None, build() is exactly what it always was.
+        self.provider = provider
 
     def build(
         self,
@@ -57,6 +62,7 @@ class ContextBuilder:
         *,
         manifest_id: str,
         extra: Mapping[str, Any] | None = None,
+        role: str = "implement",
     ) -> dict[str, Any]:
         repo = Path(str(task["repo_path"])).resolve()
         base_sha = str(task["base_sha"])
@@ -101,21 +107,99 @@ class ContextBuilder:
                 items.append({key: candidate[key] for key in ("source", "sha256", "purpose")})
             else:
                 omissions.append({"source": candidate["source"], "reason": "byte_budget"})
+        if self.provider is not None:
+            self._add_contextos(task, role, packet, items, omissions, manifest_id)
         manifest_core = {"manifest_id": manifest_id, "items": items, "omissions": omissions}
         manifest = {**manifest_core, "sha256": _sha256(_json_bytes(manifest_core))}
         packet["context_manifest"] = manifest
-        packet["context_bytes"] = 0
-        while True:
-            encoded = _json_bytes(packet)
-            size = len(encoded)
-            if packet["context_bytes"] == size:
-                break
-            packet["context_bytes"] = size
+        encoded = self._finalize(packet)
+        if len(encoded) > self.max_bytes and "contextos" in packet:
+            # The optional diagnostic must never be what makes the mandatory context not fit: keep only its outcome.
+            full = packet["contextos"]
+            packet["contextos"] = {key: full[key] for key in ("provider", "status", "code") if key in full}
+            encoded = self._finalize(packet)
+        if len(encoded) > self.max_bytes and "contextos" in packet:
+            del packet["contextos"]  # last resort: the diagnostic is optional, mandatory content is not
+            encoded = self._finalize(packet)
         if len(encoded) > self.max_bytes:
             raise ContextBuildError(
                 f"mandatory task context is {len(encoded)} bytes, above {self.max_bytes} byte budget"
             )
         return packet
+
+    @staticmethod
+    def _finalize(packet: dict[str, Any]) -> bytes:
+        packet["context_bytes"] = 0
+        while True:
+            encoded = _json_bytes(packet)
+            size = len(encoded)
+            if packet["context_bytes"] == size:
+                return encoded
+            packet["context_bytes"] = size
+
+    def _add_contextos(
+        self,
+        task: Mapping[str, Any],
+        role: str,
+        packet: dict[str, Any],
+        items: list[dict[str, str]],
+        omissions: list[dict[str, str]],
+        manifest_id: str,
+    ) -> None:
+        """Append verified ContextOS ranges after the mandatory content (they can never displace it).
+
+        Failure gives no ContextOS content and an explicit diagnostic under ``packet["contextos"]``. The
+        diagnostic is deterministic for a given outcome, so the packet stays byte-stable and hash-manifested.
+        """
+
+        assert self.provider is not None
+        result = self.provider.fetch(task, role=role)
+        packet["contextos"] = result.diagnostic
+        cap = self.provider.settings.max_content_bytes
+        used = 0
+        dropped = 0
+        for item in result.items:
+            if item.content is None:
+                continue  # reference items carry no bytes
+            source = f"contextos:{item.path}:{item.start_line}-{item.end_line}"
+            size = len(item.content.encode("utf-8"))
+            if used + size > cap:
+                dropped += 1
+                continue
+            candidate = {
+                "source": source,
+                "sha256": item.content_sha256 or _sha256(item.content.encode("utf-8")),
+                "purpose": f"contextos rank {item.rank}: retrieved range of blob {item.blob}",
+                "content": item.content,
+            }
+            meta = {key: candidate[key] for key in ("source", "sha256", "purpose")}
+            # Count the manifest entry too (and a worst-case context_bytes), so the final packet cannot overflow.
+            trial_core = {"manifest_id": manifest_id, "items": [*items, meta], "omissions": omissions}
+            trial = {
+                **packet,
+                "contents": [*packet["contents"], candidate],
+                "context_manifest": {**trial_core, "sha256": "0" * 64},
+                "context_bytes": 9999999,
+            }
+            if len(_json_bytes(trial)) <= self.max_bytes:
+                packet["contents"].append(candidate)
+                items.append(meta)
+                used += size
+            else:
+                dropped += 1
+        if dropped:
+            # ContextOS omissions are summarised in one bounded entry, and only if it fits: retrieval volume must
+            # never be what makes mandatory context exceed the budget.
+            summary = {"source": "contextos", "reason": f"omitted_{dropped}_ranges"}
+            trial = {
+                **packet,
+                "context_manifest": {
+                    "manifest_id": manifest_id, "items": items, "omissions": [*omissions, summary], "sha256": "0" * 64,
+                },
+                "context_bytes": 9999999,
+            }
+            if len(_json_bytes(trial)) <= self.max_bytes:
+                omissions.append(summary)
 
     @staticmethod
     def write(packet: Mapping[str, Any], path: str | Path) -> tuple[Path, str]:

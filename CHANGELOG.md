@@ -15,6 +15,15 @@ code.
 
 ### Added
 
+- Optional `ContextOSProvider` behind the `ContextBuilder` (`docs/CONTEXTOS_PROVIDER.md`), off by default and enabled by a
+  `context_provider` section of the per-project standing policy. For a task pinned to `base_sha` it runs `contextos pack`
+  (ContextOS deterministic context packs, `contextos.pack/v1`) through a configurable binary, then verifies the whole packet
+  in Python against the pinned checkout (canonical bytes, digest, closed schema, blob id and bytes, `fileSha256`, byte range
+  and lines, `chunkHash`, exact content, duplicates, request echo) and appends the verified ranges after the mandatory
+  content with their hashes in the manifest. Any mismatch, schema error, timeout, non-zero exit or missing binary fails
+  closed: no ContextOS context and an explicit `contextos` diagnostic in the packet plus a `context_provider` artifact. With
+  the provider off, nothing changes. Tests use a packet recorded from the real ContextOS CLI. Deferred: wiring into
+  `orchidctl/service.py`, token recount without `cli_verify`, facts and links.
 - `revise` and per-task `pause`/`resume` in the Execution API and `orchidctl` (`orchidctl revise`, `orchidctl pause|resume
   --task`), no longer `501`. `revise {feedback}` is accepted for `DONE`, `BLOCKED` and `ESCALATED` tasks (any other state is
   refused with the allowed states), writes a `task_revisions` intake row and never changes the state itself; the
