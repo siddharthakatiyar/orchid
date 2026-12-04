@@ -314,6 +314,8 @@ class CandidateInputs:
 
     def persist(self, operation: str, stage: str, record: Any) -> None:
         """Canonical files and the existing immutable artifact row must agree."""
+        if getattr(self, 'verify_only', False):
+            return self.verify_record(operation, stage, record)
         artifact_id = self._artifact_id(operation, stage)
         data = canonical_json_bytes(record)
         if len(data) > self.limits.manifest_bytes:

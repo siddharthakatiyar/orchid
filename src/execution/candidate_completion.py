@@ -180,7 +180,7 @@ class CandidateCompletionBridge:
             inputs.persist(source.operation_id, 'assignment', assignment)
             return assignment
 
-    def _assignment(self, source, cancellation, *, completed=False):
+    def _assignment(self, source, cancellation, *, completed=False, inspect_blocked=False):
         a = self._load(source.operation_id, 'assignment')
         snapshot = load_persisted_execution_snapshot(self.inputs.store, a['snapshot_id'])
         expected_mode = 'offline_fixture' if snapshot.selection['provider_family'] == 'local_mock' else 'restricted_native'
@@ -200,7 +200,7 @@ class CandidateCompletionBridge:
             raise CandidateError('handoff_assignment_identity_changed')
         if completed:
             task = self.inputs.store.get_task(source.task_id)
-            if (task['state'] not in {'RUNNING', 'SELF_TEST', 'REVIEW', 'INTEGRATION', 'DONE'}
+            if (task['state'] not in ({'RUNNING', 'SELF_TEST', 'REVIEW', 'INTEGRATION', 'DONE'} | ({'BLOCKED'} if inspect_blocked else set()))
                     or not task['attempts'] or task['attempts'][-1]['id'] != a['attempt_id']
                     or self.inputs.store.get_worktree(a['execution_id']) != a['worktree_record']):
                 raise CandidateError('handoff_completed_assignment_changed')
@@ -340,12 +340,13 @@ class CandidateCompletionBridge:
         self.finalizer._protected_matches(receipt.operation_id, receipt.candidate_ref,
             original['protected_sha256'], sha256_hex(canonical_json_bytes(intent)))
 
-    def verify_completion(self, operation_id):
+    def verify_completion(self, operation_id, *, inspect_blocked=False):
         """Independently reopen a completed chain; missing effects are not repaired."""
         inputs = self.inputs
         with _exclusive(inputs.store, self.supervisor):
             source = inputs.load_source(operation_id)
-            assignment, snapshot = self._assignment(source, None, completed=True)
+            assignment, snapshot = self._assignment(source, None, completed=True, inspect_blocked=inspect_blocked)
+            self.finalizer.inspect_blocked = inspect_blocked
             intent = self._load(operation_id, 'handoff-intent')
             intent_hash = sha256_hex(canonical_json_bytes(intent))
             completed = self._load(operation_id, 'handoff-receipt')

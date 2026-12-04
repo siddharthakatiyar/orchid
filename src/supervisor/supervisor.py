@@ -241,6 +241,9 @@ class TruthSliceSupervisor:
                 return self._outcome(str(task["task_id"]), reason="STOP_ALL")
             durable = self.store.get_task(str(task["task_id"]))
             state = TaskState(durable["state"])
+            if state in {TaskState.READY, TaskState.RUNNING, TaskState.SELF_TEST, TaskState.RETRYABLE}:
+                from supervisor.review_continuation import enforce_review_only
+                enforce_review_only(self, task, role='implement')
             if state is TaskState.DRAFT:
                 self._accept(task)
             elif state is TaskState.READY:
@@ -392,6 +395,8 @@ class TruthSliceSupervisor:
     def _dispatch_implementation(
         self, task: Mapping[str, Any], durable: Mapping[str, Any]
     ) -> None:
+        from supervisor.review_continuation import enforce_review_only
+        enforce_review_only(self, task, role='implement')
         task_id = str(task["task_id"])
         attempt_number = len(durable["attempts"]) + 1
         execution_id = self._implementation_execution_id(task_id, attempt_number)
@@ -648,6 +653,14 @@ class TruthSliceSupervisor:
         self.store.finish_action(action["idempotency_key"], details={"outcome": outcome})
         return outcome
 
+    def _review_execution_id(self, task_id):
+        continuation = self.store.review_continuation(task_id)
+        if continuation is not None:
+            if continuation['status'] != 'applied':
+                raise CandidateError('review_continuation_not_applied')
+            return continuation['details']['review_execution_id']
+        return f"review-{task_id}-{len(self.store.get_task(task_id)['attempts'])}"
+
     def _prepare_review(
         self,
         task: Mapping[str, Any],
@@ -657,7 +670,7 @@ class TruthSliceSupervisor:
         task_id = str(task["task_id"])
         candidate_sha = str(verification["candidate_sha"])
         attempt_number = len(self.store.get_task(task_id)["attempts"])
-        execution_id = f"review-{task_id}-{attempt_number}"
+        execution_id = self._review_execution_id(task_id)
         record = self.worktrees.create_execution_worktree(
             task_id=task_id,
             execution_id=execution_id,
@@ -723,9 +736,9 @@ class TruthSliceSupervisor:
         action = self._plan_action(
             task_id,
             kind="DISPATCH_REVIEWER",
-            from_state="SELF_TEST",
+            from_state=("REVIEW" if self.store.review_continuation(task_id) else "SELF_TEST"),
             to_state="REVIEW",
-            input_key=candidate_sha,
+            input_key=(candidate_sha + ':' + execution_id if self.store.review_continuation(task_id) else candidate_sha),
             reason_code="candidate_verified",
             candidate_sha=candidate_sha,
             evidence=[
@@ -734,6 +747,9 @@ class TruthSliceSupervisor:
             ],
             details={"review_execution_id": execution_id},
         )
+        if self.store.review_continuation(task_id) is not None:
+            self.store.finish_action(action['idempotency_key'], details={'review_request_sha256': request_hash})
+            return
         transitioned = self.store.transition_task(
             task_id,
             TaskState.REVIEW,
@@ -754,9 +770,10 @@ class TruthSliceSupervisor:
         task_id = str(task["task_id"])
         attempt = self.store.get_task(task_id)["attempts"][-1]
         candidate = self._latest_execution(task_id, roles={"implement", "revise"})["output_sha"]
-        execution_id = f"review-{task_id}-{attempt['attempt_number']}"
+        execution_id = self._review_execution_id(task_id)
         review_worktree = self.store.get_worktree(execution_id)
-        if review_worktree is None:
+        if review_worktree is None or (self.store.review_continuation(task_id) is not None
+                and self.store.get_artifact(f'review-request-{execution_id}') is None):
             verification_artifact = self.store.get_artifact(
                 f"verification-{self._implementation_execution_id(task_id, attempt['attempt_number'])}"
             )
@@ -904,7 +921,7 @@ class TruthSliceSupervisor:
                 kind="REQUEST_REVISION",
                 from_state="REVIEW",
                 to_state="RETRYABLE",
-                input_key=str(candidate),
+                input_key=(str(candidate) + ':' + execution_id if self.store.review_continuation(task_id) else str(candidate)),
                 reason_code="blocking_review_finding",
                 candidate_sha=str(candidate),
                 evidence=[self._artifact_evidence(review_artifact, "review")],
@@ -925,7 +942,7 @@ class TruthSliceSupervisor:
             kind="APPROVE_INTEGRATION",
             from_state="REVIEW",
             to_state="INTEGRATION",
-            input_key=str(candidate),
+            input_key=(str(candidate) + ':' + execution_id if self.store.review_continuation(task_id) else str(candidate)),
             reason_code="independent_review_approved",
             candidate_sha=str(candidate),
             evidence=[
@@ -1144,6 +1161,8 @@ class TruthSliceSupervisor:
         packet: Mapping[str, Any],
         contributors: tuple[ContributorIdentity, ...],
     ) -> _ConfiguredCallOutcome:
+        from supervisor.review_continuation import enforce_review_only
+        continuation = enforce_review_only(self, task, role=role, execution=execution_id, candidate=candidate_sha)
         service = self.configured_execution
         assert service is not None
         task_id = str(task["task_id"])
@@ -1272,7 +1291,8 @@ class TruthSliceSupervisor:
             )
             assert recovered_result.normalized is not None
             if (
-                recovered_result.normalized["status"] == "succeeded"
+                continuation is not None
+                or recovered_result.normalized["status"] == "succeeded"
                 or recovered_result.normalized["status"] == "cancelled"
                 or recovered_result.normalized["failure_kind"]
                 in {"worker_blocked", "worker_failed"}
@@ -1282,6 +1302,9 @@ class TruthSliceSupervisor:
         prior_failures, retry_context = self._configured_retry_history(
             task_id, execution_id
         )
+        if continuation is not None:
+            from supervisor.review_continuation import fresh_review_composition
+            service.composition = fresh_review_composition(service.composition)
         while True:
             if not self._checkpoint():
                 raise ClaimUnavailableError('provider dispatch stopped')
@@ -1304,6 +1327,16 @@ class TruthSliceSupervisor:
             )
             if isinstance(prepared, RouteExhaustedDecision):
                 return _ConfiguredCallOutcome(None, None, None, exhausted=prepared)
+            if continuation is not None:
+                target = prepared.selected_target
+                if (role != 'review' or self.offline_candidate is None
+                        or target.provider_alias != 'deepseek_primary' or target.native_model_id != 'deepseek-flash'
+                        or target.independence_group != 'deepseek_primary_organization'
+                        or target.provider_family.value != 'deepseek' or target.adapter_alias != 'opencode_v1'
+                        or target.billing_mode.value != 'api' or prepared.invocation_id != execution_id
+                        or {c.snapshot_id for c in contributors} != {continuation['details']['contributor_snapshot_id']}
+                        or any(c.independence_group == target.independence_group for c in contributors)):
+                    raise CandidateError('review_continuation_selected_snapshot_invalid')
             worker = self._worker_input(
                 task,
                 execution_id=execution_id,
@@ -1384,7 +1417,8 @@ class TruthSliceSupervisor:
                 target=prepared.selected_target,
             )
             if (
-                normalized["status"] == "succeeded"
+                continuation is not None
+                or normalized["status"] == "succeeded"
                 or normalized["status"] == "cancelled"
                 or normalized["failure_kind"] in {"worker_blocked", "worker_failed"}
             ):
@@ -1688,6 +1722,8 @@ class TruthSliceSupervisor:
         if current == TaskState.CANCELLED.value:
             return "STOP_ALL"
         reason = "uncertain_provider_invocation"
+        if self.store.review_continuation(task_id) is not None:
+            return self._block(task, evidence=[self._artifact_evidence(artifact, 'execution_result')], reason=reason)
         action = self._plan_action(
             task_id,
             kind="FAIL_TASK",
@@ -1992,6 +2028,8 @@ class TruthSliceSupervisor:
         durable = self.store.get_task(str(task["task_id"]))
         if durable["state"] == TaskState.CANCELLED.value:
             return "STOP_ALL"
+        if self.store.review_continuation(str(task['task_id'])) is not None:
+            return self._block(task, evidence=evidence, reason='review_continuation:' + reason)
         if durable["retry_count"] < durable["max_retries"]:
             transitioned = self.store.transition_task(
                 str(task["task_id"]),
@@ -2021,7 +2059,8 @@ class TruthSliceSupervisor:
             kind="BLOCK_TASK",
             from_state=state,
             to_state="BLOCKED",
-            input_key=reason,
+            input_key=(reason + ':' + self.store.review_continuation(str(task['task_id']))['id']
+                       if self.store.review_continuation(str(task['task_id'])) else reason),
             reason_code=reason,
             evidence=evidence,
         )

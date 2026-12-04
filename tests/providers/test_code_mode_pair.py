@@ -35,10 +35,17 @@ def test_pair_policy_binds_host_and_manifests(monkeypatch):
             assert launch.launch_policy_sha256()!=before
 
 
-def test_cli_only_history_is_not_pair_qualification():
+def test_cli_only_history_is_not_pair_qualification(monkeypatch):
+    import platform
     from providers.codex_qualification import CodexContainmentQualification
     historical=Path(__file__).resolve().parents[2]/'docs/phase2d3_2_installed_helper_qualification.json'
-    assert CodexContainmentQualification.load(historical).probes_consistent()
+    evidence = CodexContainmentQualification.load(historical)
+    assert evidence.probes_consistent()
+    if platform.release() != evidence.kernel:
+        with pytest.raises(ValueError, match='kernel_mismatch'):
+            launch.qualified_offline_native(historical)
+    # Even on its original kernel, CLI-only evidence cannot qualify the pair.
+    monkeypatch.setattr(platform, 'release', lambda: evidence.kernel)
     with pytest.raises(ValueError,match='probe_suite_mismatch'):
         launch.qualified_offline_native(historical)
 

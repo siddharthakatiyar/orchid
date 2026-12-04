@@ -44,7 +44,7 @@ def parse_review_stream(data, request):
         raise ValueError('opencode_usage_invalid')
     payload = json.loads(texts[0]['part']['text'])
     output = validate_worker_output(payload, request)
-    if (output.role != 'review' or output.input_sha != CANDIDATE or output.head_sha != CANDIDATE
+    if (output.role != 'review' or output.input_sha != request.worker.candidate_sha or output.head_sha != request.worker.candidate_sha
             or output.files_changed or output.commit_shas):
         raise ValueError('opencode_review_revision_invalid')
     return output, next(iter(sessions)), turn, ProviderUsage(tokens['input'], tokens['output'], None, True)
@@ -79,11 +79,36 @@ def issue_review_authorization(binding):
         'retries': 0, 'fallbacks': 0, 'implementation_calls': 0})
 
 
+def issue_continuation_review_authorization(binding, grant_root, owner_authority):
+    """A separate prospective one-call capability, never the operator state action."""
+    from supervisor.review_continuation import read_operator_authorization
+    owner, owner_hash = read_operator_authorization(owner_authority)
+    expected = {key: binding[key] for key in ('task_id', 'execution_id', 'candidate_sha',
+        'contributor_snapshot_id', 'contributor_group', 'continuation_id')}
+    if (any(owner.get(k) != v for k, v in expected.items())
+            or owner.get('purpose') != 'native_review_grant' or owner.get('api_billing_approved') is not True
+            or owner_hash != binding['owner_authority_sha256']
+            or datetime.now(UTC) >= datetime.fromisoformat(owner['expires_at'])
+            or Path(grant_root).name != binding['execution_id']
+            or binding['execution_id'] != 'review-cont-' + binding['continuation_id'].split(':')[-1]
+            or binding['model'] != 'deepseek-flash' or binding['provider'] != 'deepseek_primary'
+            or binding['independence_group'] != 'deepseek_primary_organization'
+            or binding['contributor_group'] == binding['independence_group']
+            or binding['role'] != 'review' or binding['billing'] != 'api' or binding['deadline_seconds'] != 150):
+        raise ValueError('opencode_continuation_review_authority_invalid')
+    Path(grant_root).mkdir(mode=0o700)
+    write_record(Path(grant_root)/'authorization.json', {'version': 1, 'scope': Path(grant_root).name, 'expires_at': owner['expires_at'],
+        'simulation': owner.get('simulation', False),
+        'binding': binding, 'maximum_invocations': 1, 'maximum_upstream_requests': 1,
+        'retries': 0, 'fallbacks': 0, 'implementation_calls': 0})
+
+
 class OpenCodeReviewAdapter:
-    def __init__(self, *, selected_target, root, binding):
+    def __init__(self, *, selected_target, root, binding, grant_root=None):
         self.selected_target = selected_target
         self.root = Path(root)
         self.binding = binding
+        self.grant_root = Path(grant_root) if grant_root is not None else None
 
     def identity(self):
         t = self.selected_target
@@ -94,8 +119,14 @@ class OpenCodeReviewAdapter:
         b = self.binding
         t = self.selected_target
         w = request.worker
-        if (w.task_id != TASK or w.execution_id != EXECUTION or request.invocation_id != EXECUTION
-                or w.role != 'review' or w.candidate_sha != CANDIDATE or w.input_sha != CANDIDATE
+        task, execution, candidate = ((b['task_id'], b['execution_id'], b['candidate_sha'])
+            if self.grant_root is not None else (TASK, EXECUTION, CANDIDATE))
+        if self.grant_root is not None and (not b.get('continuation_id')
+                or self.grant_root.name != execution
+                or execution != 'review-cont-' + b['continuation_id'].split(':')[-1]):
+            raise ValueError('opencode_continuation_scope_invalid')
+        if (w.task_id != task or w.execution_id != execution or request.invocation_id != execution
+                or w.role != 'review' or w.candidate_sha != candidate or w.input_sha != candidate
                 or w.branch != b['branch'] or request.provider_name != b['provider']
                 or w.maximum_attempts != 1 or w.timeout_seconds > 180
                 or 'filesystem.write' in w.permitted_tools
@@ -106,9 +137,14 @@ class OpenCodeReviewAdapter:
                 or t.credential_env_refs or str(w.worktree_path) != b['worktree']
                 or str(request.output_path) != b['output_path']):
             raise ValueError('opencode_review_request_mismatch')
-        if read_record(GRANT_ROOT/'authorization.json')['binding'] != b:
+        grant = read_record((self.grant_root or GRANT_ROOT)/'authorization.json')
+        if grant['binding'] != b:
             raise ValueError('opencode_review_grant_mismatch')
-        if not reserved and (GRANT_ROOT/'reservation.json').exists():
+        if self.grant_root is not None and (datetime.now(UTC) >= datetime.fromisoformat(grant['expires_at'])
+                or any(grant.get(k) != v for k, v in {'maximum_invocations':1, 'maximum_upstream_requests':1,
+                    'retries':0, 'fallbacks':0, 'implementation_calls':0}.items())):
+            raise ValueError('opencode_review_grant_expired_or_unbounded')
+        if not reserved and ((self.grant_root or GRANT_ROOT)/'reservation.json').exists():
             raise ValueError('opencode_review_allowance_consumed')
         if (runtime_identity() != b['runtime'] or view_identity(self.root/'source') != b['view']
                 or sha256((self.root/'prompt.txt').read_bytes()).hexdigest() != b['prompt_sha256']
@@ -134,7 +170,7 @@ class OpenCodeReviewAdapter:
         started = datetime.now(UTC).isoformat()
         if cancellation.cancelled:
             return RawAdapterOutcome(AdapterStatus.CANCELLED, started, started, cancelled=True)
-        write_record(GRANT_ROOT/'reservation.json', {'binding_sha256': digest(self.binding),
+        write_record((self.grant_root or GRANT_ROOT)/'reservation.json', {'binding_sha256': digest(self.binding),
             'invocation_id': request.invocation_id, 'allowance_reusable': False})
         scratch = self.root/'scratch'
         scratch.mkdir(mode=0o700)
@@ -150,7 +186,7 @@ class OpenCodeReviewAdapter:
         job = ManagedJob(self.root/'managed')
         try:
             command = sandbox_command(self.root/'source', scratch, self.root/'native-config.json', gate.socket_path)
-            job.start(command, operation_id=EXECUTION, environment={'PATH':'/usr/bin:/bin'},
+            job.start(command, operation_id=request.invocation_id, environment={'PATH':'/usr/bin:/bin'},
                       cwd=self.root, runtime_seconds=150, stop_seconds=2,
                       snapshot_id=self.binding['snapshot_id'], source_manifest_sha256=digest(self.binding['view']),
                       creation_mask='0077', stdin_path=self.root/'prompt.txt',
@@ -168,7 +204,7 @@ class OpenCodeReviewAdapter:
             gate.close()
             key = None
         result = job.process_result()
-        validate_completion(job.root, operation_id=EXECUTION, receipt_sha256=digest(receipt),
+        validate_completion(job.root, operation_id=request.invocation_id, receipt_sha256=digest(receipt),
             snapshot_id=self.binding['snapshot_id'], source_manifest_sha256=digest(self.binding['view']), require_success=False)
         self.verify(request, reserved=True)
         status = (AdapterStatus.TIMED_OUT if receipt['outcome'] == 'timed_out' else
@@ -188,7 +224,7 @@ class OpenCodeReviewAdapter:
                 output = None
                 status, error = AdapterStatus.INVALID_OUTPUT, 'opencode_review_output_invalid'
         proof = {'binding_sha256': digest(self.binding), 'managed_receipt_sha256': digest(receipt),
-            'snapshot_id': self.binding['snapshot_id'], 'candidate_sha': CANDIDATE,
+            'snapshot_id': self.binding['snapshot_id'], 'candidate_sha': request.worker.candidate_sha,
             'upstream_attempts': gate.attempts, 'extra_requests_denied': gate.denied,
             'status': status.value, 'native_session_id': session, 'native_turn_id': turn,
             'stdout_sha256': sha256(result.stdout_path.read_bytes()).hexdigest(),
@@ -196,7 +232,7 @@ class OpenCodeReviewAdapter:
             'output_sha256': sha256(request.output_path.read_bytes()).hexdigest() if output else None,
             'source_unchanged': True, 'account_unchanged': True, 'socket_removed': not gate.socket_path.exists()}
         write_record(self.root/'completion.json', proof)
-        write_record(GRANT_ROOT/'disposition.json', {'consumed': True, 'allowance_reusable': False,
+        write_record((self.grant_root or GRANT_ROOT)/'disposition.json', {'consumed': True, 'allowance_reusable': False,
             'upstream_attempts': gate.attempts, 'status': status.value, 'completion_sha256': digest(proof)})
         return RawAdapterOutcome(status, result.started_at, result.finished_at, exit_code=result.exit_code,
             timed_out=status is AdapterStatus.TIMED_OUT, cancelled=status is AdapterStatus.CANCELLED,

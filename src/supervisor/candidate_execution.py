@@ -111,11 +111,14 @@ class OfflineCandidateExecution:
         bridge.verify_completion(execution)
         return inputs.store.get_artifact(f'execution-result-{execution}')
 
-    def verify(self, task):
+    def verify(self, task, *, inspect_blocked=False):
         execution = self.supervisor._latest_execution(str(task['task_id']), roles={'implement'})
         op = execution['metadata']['configuration_snapshot']['execution_id']
+        if inspect_blocked and not (self.root/op/'authority'/'manifests').is_dir():
+            raise CandidateError('review_continuation_original_authority_missing')
         inputs = self.inputs(task, op)
-        normalized = CandidateCompletionBridge(inputs, self.supervisor).verify_completion(op)
+        inputs.verify_only = inspect_blocked
+        normalized = CandidateCompletionBridge(inputs, self.supervisor).verify_completion(op, inspect_blocked=inspect_blocked)
         return inputs, op, normalized
 
     def review_evidence(self, task):
@@ -249,7 +252,7 @@ class OfflineCandidateExecution:
         return results
 
 
-def authorized_protected_state(inputs, operation, expected):
+def authorized_protected_state(inputs, operation, expected, *, inspect_blocked=False):
     """Allow only persisted supervisor-owned refs; retain every checkout boundary."""
     marker=load_stage(inputs,operation,'supervisor-route')
     assignment=load_stage(inputs,operation,'assignment')
@@ -258,7 +261,7 @@ def authorized_protected_state(inputs, operation, expected):
     if marker['execution_id']!=operation or marker['snapshot_id']!=assignment['snapshot_id']:
         raise CandidateError('candidate_lifecycle_assignment_changed')
     task=inputs.store.get_task(task_id)
-    if task['state'] not in {'RUNNING','SELF_TEST','REVIEW','INTEGRATION','DONE'}:
+    if task['state'] not in ({'RUNNING','SELF_TEST','REVIEW','INTEGRATION','DONE'} | ({'BLOCKED'} if inspect_blocked else set())):
         raise CandidateError('candidate_lifecycle_not_active')
     actions=inputs.store.list_actions(task_id)
     refs=[list(row) for row in expected['protected_refs']]

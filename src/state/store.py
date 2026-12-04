@@ -320,6 +320,8 @@ class StateStore:
 
         def operation(conn: sqlite3.Connection) -> dict[str, Any]:
             task = self._task_row(conn, task_id)
+            if self._continuations(conn, task_id):
+                raise ClaimUnavailableError("review-only continuation forbids implementation claims")
             if task["state"] != TaskState.READY.value:
                 raise ClaimUnavailableError(
                     f"task {task_id} is {task['state']}, not {TaskState.READY.value}"
@@ -406,6 +408,42 @@ class StateStore:
 
         return self._write(operation)
 
+    def review_continuation(self, task_id):
+        """Latest durable review-only authority, including a not-yet-applied intent."""
+        rows = [a for a in self.list_actions(task_id)
+                if a['kind'] == 'UNBLOCK_TASK' and a['details'].get('mode') == 'review_only/v1']
+        return rows[-1] if rows else None
+
+    @staticmethod
+    def _continuations(conn, task_id):
+        return [row for row in conn.execute(
+            "SELECT * FROM supervisor_actions WHERE task_id = ? AND kind = 'UNBLOCK_TASK' ORDER BY created_at, id",
+            (task_id,)) if _json_from_db(row['details_json']).get('mode') == 'review_only/v1']
+
+    def _assert_review_continuation(self, conn, task, key):
+        rows = self._continuations(conn, task['id'])
+        if not rows or rows[-1]['idempotency_key'] != key:
+            raise InvalidTransitionError('review continuation authority missing')
+        action = rows[-1]; details = _json_from_db(action['details_json'])
+        if (action['status'] != 'planned' or action['from_state'] != 'BLOCKED'
+                or action['to_state'] != 'REVIEW' or details['expected_version'] != task['version']
+                or datetime.now(UTC) >= datetime.fromisoformat(details['expires_at'])
+                or conn.execute('SELECT mode FROM control_state WHERE singleton = 1').fetchone()['mode'] != 'RUNNING'
+                or conn.execute('SELECT 1 FROM integration_results WHERE task_id = ?', (task['id'],)).fetchone()):
+            raise InvalidTransitionError('review continuation state or authority changed')
+        implementation = conn.execute('SELECT * FROM executions WHERE id = ?', (details['implementation_id'],)).fetchone()
+        failed = conn.execute('SELECT * FROM executions WHERE id = ?', (details['failed_review_id'],)).fetchone()
+        if (implementation is None or failed is None
+                or implementation['task_id'] != task['id'] or implementation['role'] != 'implement'
+                or implementation['status'] != 'succeeded' or implementation['output_sha'] != action['candidate_sha']
+                or failed['task_id'] != task['id'] or failed['role'] != 'review'
+                or failed['input_sha'] != action['candidate_sha']
+                or failed['status'] not in {'invalid_output', 'failed', 'provider_failed', 'timed_out', 'cancelled', 'process_failed'}
+                or conn.execute('SELECT 1 FROM executions WHERE id = ? OR external_id = ?',
+                    (details['review_execution_id'], details['review_execution_id'])).fetchone()):
+            raise InvalidTransitionError('review continuation execution binding changed')
+        return action
+
     def transition_task(
         self,
         task_id: str,
@@ -415,6 +453,7 @@ class StateStore:
         actor: str = "supervisor",
         reason: str | None = None,
         unless_stopped: bool = False,
+        review_continuation_key: str | None = None,
     ) -> dict[str, Any]:
         """Apply one validated state transition and append its immutable event."""
 
@@ -436,7 +475,14 @@ class StateStore:
                     from_state=None, to_state=None, actor=actor, evidence=validated_evidence,
                     details={"requested_state": target.value, "reason": reason})
                 return self._task_from_row(task)
-            if target not in ALLOWED_TRANSITIONS[source]:
+            continuation = None
+            if review_continuation_key is not None:
+                if source is not TaskState.BLOCKED or target is not TaskState.REVIEW or actor != 'operator':
+                    raise InvalidTransitionError('review continuation requires operator BLOCKED -> REVIEW')
+                continuation = self._assert_review_continuation(conn, task, review_continuation_key)
+            if target in {TaskState.READY, TaskState.RUNNING, TaskState.RETRYABLE} and self._continuations(conn, task_id):
+                raise InvalidTransitionError('review-only continuation forbids writer scheduling')
+            if continuation is None and target not in ALLOWED_TRANSITIONS[source]:
                 raise InvalidTransitionError(f"cannot transition {source.value} -> {target.value}")
             if source is TaskState.READY and target is TaskState.RUNNING:
                 raise InvalidTransitionError("READY -> RUNNING is only allowed through claim_task")
@@ -480,6 +526,9 @@ class StateStore:
                     task_id,
                 ),
             )
+            if continuation is not None:
+                conn.execute("UPDATE supervisor_actions SET status = 'applied', applied_at = ? WHERE id = ?",
+                             (now, continuation['id']))
             self._close_active_claim_if_needed(conn, task_id, source, target, now)
             self._append_event(
                 conn,
@@ -489,7 +538,8 @@ class StateStore:
                 to_state=target,
                 actor=actor,
                 evidence=validated_evidence,
-                details={"reason": reason, "retry_count": retry_count},
+                details={"reason": reason, "retry_count": retry_count,
+                         **({"review_continuation": continuation["id"]} if continuation is not None else {})},
             )
             return self._task_from_row(self._task_row(conn, task_id))
 
@@ -1685,7 +1735,7 @@ class StateStore:
     def _assert_integration_review(self, conn: sqlite3.Connection, task_id: str) -> None:
         review = conn.execute(
             """
-            SELECT verdict, blocking_count, reviewer_org FROM reviews
+            SELECT verdict, blocking_count, reviewer_org, execution_id FROM reviews
              WHERE task_id = ?
              ORDER BY created_at DESC, id DESC LIMIT 1
             """,
@@ -1695,6 +1745,16 @@ class StateStore:
             raise ValidationError("REVIEW -> INTEGRATION requires a persisted review")
         if review["verdict"] != "APPROVED" or review["blocking_count"] != 0:
             raise ValidationError("REVIEW -> INTEGRATION requires an approved non-blocking review")
+        continuations = self._continuations(conn, task_id)
+        if continuations:
+            action = continuations[-1]
+            details = _json_from_db(action['details_json'])
+            execution = conn.execute('SELECT external_id, status FROM executions WHERE id = ?',
+                                     (review['execution_id'],)).fetchone()
+            if (action['status'] != 'applied' or execution is None or execution['status'] != 'succeeded'
+                    or execution['external_id'] != details['review_execution_id']
+                    or review['reviewer_org'] != 'deepseek_primary_organization'):
+                raise ValidationError('integration requires the current authorized continuation review')
         candidate = conn.execute(
             """
             SELECT output_sha FROM executions

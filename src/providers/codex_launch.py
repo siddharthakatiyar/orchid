@@ -37,7 +37,7 @@ REVIEWED_CODE_MODE_HOST = REVIEWED_CODEX.with_name('codex-code-mode-host')
 REVIEWED_CODE_MODE_HOST_SHA256 = '4811033bfe264a66c641bb813a8bd472e408070819418046692349d6ef330283'
 REVIEWED_HOST_BUILD = Path('/home/siddharthakatiyar/.orchid-d33-20261027/host-build.json')
 REVIEWED_HOST_BUILD_SHA256 = 'd3424c2da96a3871aeb277fd295d9d5b3380834a82357b035e38365246a04c72'
-CURRENT_OFFLINE_QUALIFICATION = Path(__file__).resolve().parents[2] / 'docs/phase2d3_3_installed_helper_qualification.json'
+CURRENT_OFFLINE_QUALIFICATION = Path(__file__).resolve().parents[2] / 'docs/phase2d4_2_installed_helper_qualification.json'
 HISTORICAL_LAUNCH_FIELDS = frozenset({'parent_path', 'bwrap_path', 'bwrap_version', 'bwrap_sha256'})
 CURRENT_LAUNCH_FIELDS = HISTORICAL_LAUNCH_FIELDS | {'bwrap_policy_path', 'bwrap_policy_sha256', 'launch_policy_sha256', 'launch_implementation_sha256'}
 

@@ -32,7 +32,9 @@ def runtime_identity():
     names = ('providers/opencode_review_runtime.py', 'providers/opencode_review_child.py',
              'providers/opencode_review_transport.py', 'providers/opencode_review.py',
              'execution/process/managed.py', 'execution/process/managed_launcher.py',
-             'supervisor/opencode_review.py', '../tools/qualify_opencode_review.py', '../tools/run_independent_review.py')
+             'supervisor/opencode_review.py', 'supervisor/review_continuation.py', 'supervisor/supervisor.py',
+             'state/store.py', 'execution/candidate_completion.py', 'execution/candidate_finalize.py',
+             'supervisor/candidate_execution.py', '../tools/qualify_opencode_review.py', '../tools/run_independent_review.py')
     return {'binary': str(BINARY), 'sha256': BINARY_SHA256, 'version': '1.18.34',
             'kernel': platform.release(), 'launch': observe_parent_launch(),
             'code': {name: sha256((root/name).read_bytes()).hexdigest() for name in names}}
