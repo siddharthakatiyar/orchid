@@ -156,6 +156,7 @@ class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "orchid-execution-api"
     sys_version = ""
+    timeout = 30.0  # seconds; a stalled client cannot hold a handler thread forever
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - quiet; never log headers or bodies
         return
