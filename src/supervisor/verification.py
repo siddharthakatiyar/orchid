@@ -209,8 +209,6 @@ class DeterministicVerifier:
                 break
             reruns = self._flaky_reruns(task)
             command = list(test["command"])
-            if reruns and not self._is_pytest(command):
-                reruns = 0  # no trusted case-level selection for this command: never rerun more than a case
             if not reruns:
                 process_result = self._run_test_once(command, test, worktree, cancellation)
                 results.append(self.store.record_test_result(self._result_row(
@@ -225,6 +223,12 @@ class DeterministicVerifier:
             if not attempts:  # cancelled before the first attempt: nothing ran
                 break
             final = attempts[-1]
+            if final["status"] == "interrupted":
+                # An interrupted attempt never passes. The result row carries the newest attempt that has logs.
+                logged = [a for a in attempts if a.get("stdout_path")]
+                if not logged:
+                    raise RuntimeError(f"no completed attempt evidence for {stage}:{test_id}")
+                final = {**logged[-1], "status": ProcessState.FAILED.value}
             row = self._result_row(task, stage, candidate_sha, test_id, command, final)
             if len(attempts) > 1:
                 # The verdict (artifact + event) and the test result that lets the gate proceed commit together,
@@ -239,20 +243,6 @@ class DeterministicVerifier:
             if final["status"] != ProcessState.SUCCEEDED.value:
                 break
         return results
-
-    @staticmethod
-    def _is_pytest(command: list[str]) -> bool:
-        """A pytest invocation whose own cache can select the failing cases (``--lf``): the only trusted selection."""
-
-        names = {"pytest", "py.test"}
-        if not command or any(arg in {"--cache-clear", "--lf", "--last-failed", "--ff", "--nf"} for arg in command):
-            return False
-        if any(command[i] == "-p" and command[i + 1] == "no:cacheprovider" for i in range(len(command) - 1)):
-            return False
-        head = Path(command[0]).name
-        return head in names or (
-            head.startswith("python") and len(command) > 2 and command[1] == "-m" and command[2] == "pytest"
-        )
 
     @staticmethod
     def _attempt_view(process_result: Any) -> dict[str, Any]:
@@ -288,43 +278,72 @@ class DeterministicVerifier:
     def _attempts_with_reruns(
         self, task, test, *, stage, candidate_sha, worktree, cancellation, reruns
     ) -> list[dict[str, Any]]:
-        """Run the test, then rerun only its failing cases, at most ``reruns`` times: bounded across restarts.
+        """Run the test; on failure rerun the **whole, unchanged command** at most ``reruns`` times.
 
-        Every attempt is committed as it finishes (a ``test_attempt`` artifact), and the persisted attempts are the
-        budget: after a restart the count is read back, never started over. A timeout, cancellation or start failure
-        is not a flake and is not retried.
+        No case selection is ever used: a flaky pass needs one complete rerun of the original command to pass. Failing
+        ids found in a failed run's output are evidence only. An attempt is *reserved* durably (``test_attempt_reservation``)
+        before it launches and completed afterwards (``test_attempt``). After a restart a reservation without a
+        completion is an interrupted attempt: it stays spent (never replenished) and counts as not passed. Recovered
+        attempt logs are re-hashed against their recorded hashes; a mismatch fails closed.
         """
 
         task_id, test_id = str(task["task_id"]), str(test["test_id"])
         prefix = f"attempt-{task_id}-{stage}-{candidate_sha}-{self._key(test_id)}-"
-        attempts = sorted(
-            (
-                {**a["payload"], "attempt": a["payload"]["attempt"]}
-                for a in self.store.list_artifacts(task_id)
-                if a["kind"] == "test_attempt" and a["id"].startswith(prefix)
-            ),
-            key=lambda item: item["attempt"],
-        )
-        failed = ProcessState.FAILED.value
+        stored = [a for a in self.store.list_artifacts(task_id) if a["id"].startswith(prefix)]
+        reserved = {int(a["payload"]["attempt"]) for a in stored if a["kind"] == "test_attempt_reservation"}
+        completed = {int(a["payload"]["attempt"]): dict(a["payload"]) for a in stored if a["kind"] == "test_attempt"}
+        attempts: list[dict[str, Any]] = []
+        for number in sorted(reserved | set(completed)):
+            if number in completed:
+                view = completed[number]
+                for path_key, hash_key in (("stdout_path", "stdout_sha256"), ("stderr_path", "stderr_sha256")):
+                    try:
+                        actual = self.file_sha256(view[path_key])
+                    except OSError:
+                        actual = None
+                    if actual != view[hash_key]:
+                        raise RuntimeError(f"persisted test attempt hash mismatch for {stage}:{test_id}#{number}")
+                attempts.append(view)
+            else:
+                attempts.append({"attempt": number, "test_id": test_id, "status": "interrupted", "exit_code": None,
+                                 "duration_seconds": None, "stdout_path": None, "stderr_path": None,
+                                 "stdout_sha256": None, "stderr_sha256": None, "failed_ids": []})
+        bad = (ProcessState.FAILED.value, "interrupted")
         while (
-            (not attempts or (attempts[-1]["status"] == failed and len(attempts) <= reruns))
+            (not attempts or (attempts[-1]["status"] in bad and len(attempts) <= reruns))
             and not cancellation.cancelled
         ):
-            command = list(test["command"])
-            if attempts:
-                command += ["--lf", "--lfnf=none"]  # pytest's own cache: only the cases that failed
-            view = self._attempt_view(self._run_test_once(command, test, worktree, cancellation))
+            number = (attempts[-1]["attempt"] if attempts else 0) + 1
+            self.store.record_artifact(  # reserve before launch: a crash after this point still spends the attempt
+                artifact_id=f"{prefix}{number}-reserved", task_id=task_id, kind="test_attempt_reservation",
+                stage=stage, git_sha=candidate_sha,
+                sha256=hashlib.sha256(f"{prefix}{number}".encode()).hexdigest(),
+                payload={"attempt": number, "test_id": test_id},
+            )
+            view = self._attempt_view(self._run_test_once(list(test["command"]), test, worktree, cancellation))
             view["stdout_sha256"] = self.file_sha256(view["stdout_path"])
             view["stderr_sha256"] = self.file_sha256(view["stderr_path"])
-            view["attempt"] = len(attempts) + 1
+            view["attempt"] = number
             view["test_id"] = test_id
+            view["failed_ids"] = self._failed_ids(view["stdout_path"]) if view["status"] == ProcessState.FAILED.value else []
             content = json.dumps(view, sort_keys=True, separators=(",", ":")).encode("utf-8")
             self.store.record_artifact(
-                artifact_id=f"{prefix}{view['attempt']}", task_id=task_id, kind="test_attempt", stage=stage,
+                artifact_id=f"{prefix}{number}", task_id=task_id, kind="test_attempt", stage=stage,
                 git_sha=candidate_sha, sha256=hashlib.sha256(content).hexdigest(), payload=view,
             )
             attempts.append(view)
         return attempts
+
+    @staticmethod
+    def _failed_ids(stdout_path: str, limit: int = 50) -> list[str]:
+        """Best-effort failing test ids (pytest ``FAILED id`` summary lines): evidence only, never a selector."""
+
+        try:
+            text = Path(stdout_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+        ids = [line[7:].split(" - ")[0].strip() for line in text.splitlines() if line.startswith("FAILED ")]
+        return ids[:limit]
 
     def _run_test_once(
         self, command: list[str], test: Mapping[str, Any], worktree: Path, cancellation: CancellationToken
@@ -375,7 +394,8 @@ class DeterministicVerifier:
             "verdict": verdict,
             "reruns_allowed": reruns,
             "attempts": [
-                {k: item[k] for k in ("status", "exit_code", "duration_seconds", "stdout_sha256", "stderr_sha256")}
+                {k: item.get(k) for k in ("status", "exit_code", "duration_seconds", "stdout_sha256", "stderr_sha256",
+                                          "failed_ids")}
                 | {"attempt": number}
                 for number, item in enumerate(attempts, start=1)
             ],

@@ -105,7 +105,7 @@ is append-only: triggers abort any `UPDATE` or `DELETE`.
 ## `flaky_reruns`
 
 An integer 0 to 5, default 0 (off; absent from the stored document, so existing policy hashes do not change). When a
-required **pytest** test fails, only its failing cases (`--lf`) are rerun up to this many times before the gate fails (other commands are never rerun; the attempt count is persisted, so it holds across restarts); a pass on rerun is recorded as a
+required test (any command) fails, the **full original command** is rerun, unchanged, up to this many times before the gate fails. No case selection is used, so the whole suite reruns (bounded). Attempts are reserved durably before launch, so the budget holds across restarts and an interrupted attempt is never replenished; a pass on rerun is recorded as a
 visible `flaky` verdict, not hidden (see [EXECUTION_API.md](EXECUTION_API.md#events)). The setting is read from the durable policy
 whenever tests run.
 

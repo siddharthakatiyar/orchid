@@ -1291,7 +1291,9 @@ class StateStore:
         return self._write(operation)
 
     def atomically(self, operation: Callable[[], T]) -> T:
-        """Run ``operation`` (store writes) in one transaction: all of its writes commit together or none do."""
+        """Run ``operation`` (store writes) in one transaction: all of its writes commit together or none do.
+
+        A nested call runs in a SAVEPOINT: a caught inner failure rolls back its own writes only."""
 
         return self._write(lambda conn: operation())
 
@@ -2132,8 +2134,18 @@ class StateStore:
 
     def _write(self, operation: Callable[[sqlite3.Connection], T]) -> T:
         active = getattr(self._txn, "conn", None)
-        if active is not None:  # composed inside a larger store transaction: commit or roll back together
-            return operation(active)
+        if active is not None:  # composed inside a larger store transaction: a SAVEPOINT, so a caught failure undoes its own writes
+            self._savepoints = getattr(self, "_savepoints", 0) + 1
+            name = f"orchid_sp_{self._savepoints}"
+            active.execute(f"SAVEPOINT {name}")
+            try:
+                result = operation(active)
+            except BaseException:
+                active.execute(f"ROLLBACK TO {name}")
+                active.execute(f"RELEASE {name}")
+                raise
+            active.execute(f"RELEASE {name}")
+            return result
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")

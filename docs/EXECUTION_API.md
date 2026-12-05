@@ -198,10 +198,11 @@ questions exist yet). They stay in the schema.
 
 **Flaky tests.** With `flaky_reruns: N` in the project's standing policy ([POLICY.md](POLICY.md)), a required test that fails
 (a plain non-zero exit; timeouts, cancellation and start failures are not retried) is rerun, at most `N` times (`N` ≤ 5;
-default 0 = off). Only a **pytest** command is rerun, and only its failing cases: the rerun appends `--lf --lfnf=none`, so pytest's
-own cache selects the cases that failed (Orchid never parses runner output to choose them). Any other command is never rerun, since
-there is no trusted way to select a case. Every attempt is committed as it finishes (a `test_attempt` artifact), so the budget holds across
-restarts. If a rerun passes the verdict is `flaky`: the gate passes and a `flaky_test` artifact records every attempt; if every rerun
+default 0 = off). The rerun is the **whole original test command, unchanged** (any command, not only pytest): no case selection (`--lf`, the runner's cache) is used, because a
+runner's cache cannot prove which cases ran. A flaky pass requires one complete rerun to pass; failing test ids found in a failed run's output are recorded
+in its attempt as evidence only. The cost is honest: the whole suite reruns, bounded by `N`. An attempt is **reserved durably** (`test_attempt_reservation`)
+before it launches and completed afterwards (`test_attempt`); after a restart an interrupted reservation stays spent (it is never replenished) and counts as not
+passed. Recovered attempt logs are re-hashed against their recorded hashes before use; a mismatch fails closed. If a rerun passes the verdict is `flaky`: the gate passes and a `flaky_test` artifact records every attempt; if every rerun
 fails the verdict is `failed` and the gate fails as before. The verdict artifact, its event and the test result commit in one transaction.
 The verdict is announced as a `gate_result` with the **existing** payload `{gate: "test_rerun:<test_id>", status: "passed" | "failed",
 report_sha256}` (`passed` = a flaky pass; `report_sha256` is the `test_report` artifact listing the attempts). No field was added to any

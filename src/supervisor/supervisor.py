@@ -774,7 +774,7 @@ class TruthSliceSupervisor:
             if not result.needs_artifact:
                 return None
             artifact = policy_gate.record_authorization(
-                self.store, task_id=task_id, artifact_id=f"policy-authorization-{execution_id}-{test['test_id']}",
+                self.store, task_id=task_id, artifact_id=f"policy-authorization-{execution_id}-{test['test_id']}-{(result.policy_sha256 or '')[:12]}",
                 stage="verification", result=result,
                 subject={"kind": "test_command", "test_id": test["test_id"], "command": list(test["command"])},
             )

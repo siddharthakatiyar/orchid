@@ -225,13 +225,13 @@ def _attempt_artifacts(ctx: Any, tid: str) -> list[dict[str, Any]]:
     return [a for a in ctx.store.list_artifacts(tid) if a["kind"] == "test_attempt"]
 
 
-def test_flaky_pass_reruns_only_the_failing_case_and_is_visible(tmp_path, monkeypatch) -> None:
+def test_flaky_pass_reruns_the_whole_original_command_and_is_visible(tmp_path, monkeypatch) -> None:
     fixture, counters = _suite_fixture(tmp_path, "flaky")
     ctx = _ctx(fixture, tmp_path, monkeypatch)
     service.policy_set(ctx, PROJECT, _policy(fixture, flaky_reruns=1))
     assert _build(ctx, fixture).run(fixture.ticket).state == "DONE"
-    # candidate: whole suite once, then ONLY the failing case; integration: whole suite once more
-    assert _runs(counters, "a") == 2, "the passing case must not be rerun with the failing one"
+    # candidate: the whole suite, then the whole suite again (never a case selection); integration: once more
+    assert _runs(counters, "a") == 3, "the rerun is the full, unchanged command"
     assert _runs(counters, "b") == 3
     tid = fixture.ticket["task_id"]
     results = ctx.store.list_test_results(tid)
@@ -323,7 +323,7 @@ def test_reruns_are_bounded_and_a_persistent_failure_is_failed_not_flaky(tmp_pat
     verdicts = [a for a in ctx.store.list_artifacts(tid) if a["kind"] == "flaky_test"]
     assert verdicts and all(a["payload"]["verdict"] == "failed" and a["payload"]["attempts"] == 3 for a in verdicts)
     assert _runs(counters, "b") == 3 * len(verdicts)  # (1 + reruns) per candidate, never unbounded
-    assert _runs(counters, "a") == len(verdicts)  # the passing case ran once per candidate, never again
+    assert _runs(counters, "a") == 3 * len(verdicts)  # the whole suite reruns, bounded
     page = service.global_event_page(ctx, 0)
     assert_valid(page, "event_page")
     gates = [e["payload"] for e in page["events"] if e["type"] == "gate_result" and e["payload"]["gate"].startswith("test_rerun:")]
@@ -359,17 +359,159 @@ def test_a_restart_never_exceeds_the_budget_for_a_persistent_failure(tmp_path, m
     assert _runs(counters, "b") == sum(per_candidate.values())
 
 
-def test_a_command_without_trusted_case_selection_is_never_rerun(tmp_path, monkeypatch) -> None:
+def test_any_command_is_rerun_whole_not_only_pytest(tmp_path, monkeypatch) -> None:
     fixture = create_demo_fixture(tmp_path / "f")
-    script, counter = tmp_path / "once.py", tmp_path / "counter"
-    script.write_text("import sys\nopen(sys.argv[1], 'a').write('x\\n')\nsys.exit(1)\n", encoding="utf-8")
+    script, counter = tmp_path / "second.py", tmp_path / "counter"
+    script.write_text(
+        "import sys\nopen(sys.argv[1], 'a').write('x\\n')\n"
+        "sys.exit(0 if len(open(sys.argv[1]).read().splitlines()) % 2 == 0 else 1)\n", encoding="utf-8")
     fixture.ticket["required_tests"][0]["command"] = [sys.executable, str(script), str(counter)]
     ctx = _ctx(fixture, tmp_path, monkeypatch)
-    service.policy_set(ctx, PROJECT, _policy(fixture, flaky_reruns=3))
+    service.policy_set(ctx, PROJECT, _policy(fixture, flaky_reruns=1))
+    assert _build(ctx, fixture).run(fixture.ticket).state == "DONE"
+    tid = fixture.ticket["task_id"]
+    assert any(a["kind"] == "flaky_test" for a in ctx.store.list_artifacts(tid))
+    assert all(a["payload"]["verdict"] == "flaky" for a in ctx.store.list_artifacts(tid) if a["kind"] == "flaky_test")
+
+
+def test_a_stale_read_only_cache_cannot_hide_a_failing_case(tmp_path, monkeypatch) -> None:
+    fixture, counters = _suite_fixture(tmp_path, "fail")
+    lastfailed = tmp_path / "cache" / "v" / "cache" / "lastfailed"
+    lastfailed.parent.mkdir(parents=True)
+    lastfailed.write_text(json.dumps({"test_suite.py::test_always_passes": True}))
+    lastfailed.chmod(0o444)
+    ctx = _ctx(fixture, tmp_path, monkeypatch)
+    service.policy_set(ctx, PROJECT, _policy(fixture, flaky_reruns=1))
     assert _build(ctx, fixture).run(fixture.ticket).state != "DONE"
     tid = fixture.ticket["task_id"]
-    assert not [a for a in ctx.store.list_artifacts(tid) if a["kind"] in {"flaky_test", "test_attempt"}]
-    assert len(counter.read_text().splitlines()) <= 1 + fixture.ticket["max_retries"]  # only the ordinary task retry
+    assert not any(r["status"] == "succeeded" for r in ctx.store.list_test_results(tid))
+    assert all(a["payload"]["verdict"] == "failed" for a in ctx.store.list_artifacts(tid) if a["kind"] == "flaky_test")
+
+
+def test_fail_fast_cannot_skip_a_failing_case(tmp_path, monkeypatch) -> None:
+    fixture, counters = _suite_fixture(tmp_path, "fail")
+    suite = Path(fixture.ticket["required_tests"][0]["command"][-1])
+    suite.write_text(
+        "import os\n"
+        f"COUNT = {str(counters)!r} + '/a'\n"
+        "def test_a():\n"
+        "    n = os.path.exists(COUNT + '.n') and int(open(COUNT + '.n').read() or 0) or 0\n"
+        "    open(COUNT + '.n', 'w').write(str(n + 1))\n"
+        "    assert n % 2 == 1\n"  # fails on its first invocation, passes on the next
+        "def test_b():\n"
+        "    open(COUNT + '.b', 'a').write('x')\n"
+        "    assert False\n", encoding="utf-8")
+    fixture.ticket["required_tests"][0]["command"].insert(4, "-x")
+    ctx = _ctx(fixture, tmp_path, monkeypatch)
+    service.policy_set(ctx, PROJECT, _policy(fixture, flaky_reruns=1))
+    assert _build(ctx, fixture).run(fixture.ticket).state != "DONE"
+    assert not any(r["status"] == "succeeded" for r in ctx.store.list_test_results(fixture.ticket["task_id"]))
+
+
+def test_an_interrupted_attempt_stays_spent_across_a_restart(tmp_path, monkeypatch) -> None:
+    fixture, counters = _suite_fixture(tmp_path, "flaky")
+    ctx = _ctx(fixture, tmp_path, monkeypatch)
+    service.policy_set(ctx, PROJECT, _policy(fixture, flaky_reruns=1))
+    real = ctx.store.record_artifact
+    hit: list[int] = []
+
+    def crash(**kwargs):
+        if kwargs.get("kind") == "test_attempt" and kwargs["payload"]["attempt"] == 2 and not hit:
+            hit.append(1)
+            raise RuntimeError("crash after the rerun exited, before its attempt was written")
+        return real(**kwargs)
+
+    monkeypatch.setattr(ctx.store, "record_artifact", crash)
+    with pytest.raises(RuntimeError, match="crash after"):
+        _build(ctx, fixture).run(fixture.ticket)
+    monkeypatch.setattr(ctx.store, "record_artifact", real)
+    assert _runs(counters, "b") == 2
+    # the reservation was durable, so recovery cannot launch a third invocation (1 + flaky_reruns = 2) and the gate fails
+    assert _build(ctx, fixture).run(fixture.ticket).state != "DONE"
+    tid = fixture.ticket["task_id"]
+    reservations = [a for a in ctx.store.list_artifacts(tid) if a["kind"] == "test_attempt_reservation"]
+    assert _runs(counters, "b") == len(reservations)
+    per_sha: dict[str, int] = {}
+    for item in reservations:
+        per_sha[item["git_sha"]] = per_sha.get(item["git_sha"], 0) + 1
+    assert max(per_sha.values()) <= 2
+    assert not any(r["status"] == "succeeded" for r in ctx.store.list_test_results(tid))
+
+
+def test_recovered_attempt_logs_are_rehashed_and_a_mismatch_fails_closed(tmp_path, monkeypatch) -> None:
+    from supervisor.verification import DeterministicVerifier
+
+    fixture, counters = _suite_fixture(tmp_path, "flaky")
+    ctx = _ctx(fixture, tmp_path, monkeypatch)
+    service.policy_set(ctx, PROJECT, _policy(fixture, flaky_reruns=1))
+    real = DeterministicVerifier._commit_rerun
+    calls: list[int] = []
+
+    def crash_once(self, *args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("interrupted before the verdict committed")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(DeterministicVerifier, "_commit_rerun", crash_once)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        _build(ctx, fixture).run(fixture.ticket)
+    tid = fixture.ticket["task_id"]
+    last = max(_attempt_artifacts(ctx, tid), key=lambda a: a["payload"]["attempt"])
+    Path(last["payload"]["stdout_path"]).write_text("tampered\n")
+    with pytest.raises(RuntimeError, match="hash mismatch"):
+        _build(ctx, fixture).run(fixture.ticket)
+    assert not [a for a in ctx.store.list_artifacts(tid) if a["kind"] == "flaky_test"]
+    assert not ctx.store.list_test_results(tid)
+
+
+def test_changing_policy_during_an_interrupted_self_test_recovers(tmp_path, monkeypatch) -> None:
+    from supervisor.verification import DeterministicVerifier
+
+    fixture, counters = _suite_fixture(tmp_path, "flaky")
+    ctx = _ctx(fixture, tmp_path, monkeypatch)
+    service.policy_set(ctx, PROJECT, _policy(fixture, flaky_reruns=1))
+    real = DeterministicVerifier._commit_rerun
+    calls: list[int] = []
+
+    def crash_once(self, *args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("interrupted")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(DeterministicVerifier, "_commit_rerun", crash_once)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        _build(ctx, fixture).run(fixture.ticket)
+    service.policy_set(ctx, PROJECT, _policy(fixture))  # standing policy changes: a new policy hash
+    _build(ctx, fixture).run(fixture.ticket)  # no ValidationError from a reused authorization artifact id
+
+
+def test_a_nested_atomically_rolls_back_a_caught_inner_failure(tmp_path, monkeypatch) -> None:
+    fixture, _ = _suite_fixture(tmp_path, "flaky")
+    ctx = _ctx(fixture, tmp_path, monkeypatch)
+    service.policy_set(ctx, PROJECT, _policy(fixture, flaky_reruns=1))
+    tid = fixture.ticket["task_id"]
+    assert _build(ctx, fixture).run(fixture.ticket).state == "DONE"  # the task row now exists
+
+    def announce(key: str) -> None:
+        ctx.store.append_event_once(task_id=tid, event_type="probe", dedup_key=key, details={},
+                                    evidence=[{"kind": "commit", "id": "base", "git_sha": fixture.base_sha}])
+
+    def inner() -> None:
+        announce("inner")
+        raise RuntimeError("inner failure")
+
+    def outer() -> None:
+        try:
+            ctx.store.atomically(inner)
+        except RuntimeError:
+            pass
+        announce("outer")
+
+    ctx.store.atomically(outer)
+    keys = [e["details"]["dedup_key"] for e in ctx.store.list_events(task_id=tid) if e["event_type"] == "probe"]
+    assert keys == ["outer"]
 
 
 def test_default_is_off_no_rerun_and_no_extra_events(tmp_path, monkeypatch) -> None:
