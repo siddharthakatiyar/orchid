@@ -391,7 +391,16 @@ class TruthSliceSupervisor:
         if "execution_api" in stored:
             # Submitted through the Execution API: the stored contract is the wire submission. The ticket must be
             # exactly its task contract plus server-supplied identity (orchidctl.loop.ticket_for builds it).
-            same = all(task.get(key) == value for key, value in stored["execution_api"]["task"].items())
+            expected = {
+                **stored["execution_api"]["task"],
+                "task_id": durable["id"],
+                "project_id": durable["project_id"],
+                "repo_path": str(self.repo_path),
+                "default_branch": project["default_branch"],
+                "base_sha": durable["base_sha"],
+                "max_retries": durable["max_retries"],
+            }
+            same = dict(task) == expected
         else:
             same = stored == dict(task)
         if not same or durable["base_sha"] != task["base_sha"]:

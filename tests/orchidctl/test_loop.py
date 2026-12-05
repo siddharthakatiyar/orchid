@@ -191,6 +191,20 @@ def test_a_changed_ticket_is_still_refused_for_an_api_task(rig: Rig, api: Client
         supervisor.run(ticket)
 
 
+@pytest.mark.parametrize("change", [
+    {"extra": 1},                       # an injected key the submission never had
+    {"max_retries": 99},                # retries differ from the durable task
+    {"base_sha": "0" * 40},             # server-side identity is part of the comparison too
+])
+def test_an_api_ticket_must_equal_the_stored_submission_exactly(rig: Rig, api: Client, change: dict) -> None:
+    api.post("/v1/tasks", rig.submission())
+    ticket = {**ticket_for(rig.ctx, rig.ctx.store.get_task(TASK)), **change}
+    project = rig.ctx.store.get_project(ticket["project_id"])
+    supervisor = service.build_supervisor(rig.ctx, ticket["project_id"], project["repo_path"], **rig.options(rig.ctx, ""))
+    with pytest.raises(ValueError):
+        supervisor.run(ticket)
+
+
 def test_serve_cli_flags_are_opt_in_and_validated(tmp_path: Path, capsys: pytest.CaptureFixture[str],
                                                   monkeypatch: pytest.MonkeyPatch) -> None:
     token = tmp_path / "token"
