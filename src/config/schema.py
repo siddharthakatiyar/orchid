@@ -440,10 +440,16 @@ class ModelConfig:
         _freeze_field(self, "allowed_risks")
 
 
+class IntegrationMode(str, Enum):
+    LOCAL_FF = "local_ff"
+    PULL_REQUEST = "pull_request"
+
+
 @dataclass(frozen=True)
 class ProjectPolicy:
     provider_allowlist: frozenset[str]
     required_capabilities_by_role: Mapping[LogicalRole, frozenset[Capability]]
+    integration_mode: IntegrationMode = IntegrationMode.LOCAL_FF
 
     def __post_init__(self) -> None:
         _freeze_field(self, "provider_allowlist")

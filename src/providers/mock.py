@@ -38,10 +38,12 @@ class DeterministicMockProvider:
         process_runner: LocalProcessRunner | None = None,
         plan: Mapping[str, Any] | None = None,
         clock: Callable[[], datetime] | None = None,
+        child_environment: Mapping[str, str] | None = None,
     ) -> None:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._identity = AdapterIdentity(name, provider_org, "mock/v1", frozenset({"cheap", "strong"}), {"cheap": model, "strong": model})
         self._process_runner = process_runner
+        self._child_environment = child_environment
         self._configured_plan = None if plan is None else deepcopy(dict(plan))
 
     def identity(self) -> AdapterIdentity:
@@ -53,7 +55,7 @@ class DeterministicMockProvider:
     def invoke_raw(
         self, request: ProviderRequest, cancellation: CancellationToken
     ) -> RawAdapterOutcome:
-        return self._invoke(request, cancellation, child_environment=None)
+        return self._invoke(request, cancellation, child_environment=self._child_environment)
 
     def invoke_raw_with_environment(
         self,

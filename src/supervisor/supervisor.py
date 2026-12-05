@@ -29,6 +29,7 @@ from config import (
     sha256_hex,
     to_primitive,
 )
+from config.schema import IntegrationMode
 from contracts import (
     AuditMetadata,
     CancellationToken,
@@ -48,6 +49,7 @@ from policy import gate as policy_gate
 from providers import DeterministicMockProvider, ProviderGateway, ProviderRegistry
 from state import ClaimUnavailableError, InvalidTransitionError, NotFoundError, StateStore, TaskState
 from state.availability import DEFAULT_ACCOUNT, AvailabilityStore
+from state.store import PULL_REQUEST_FAILURE_PREFIX
 
 from .context import ContextBuildError, ContextBuilder, wrap_operator_feedback
 from .configured_execution import (
@@ -57,6 +59,7 @@ from .configured_execution import (
 )
 from .integration import DeterministicIntegrator
 from .provider_wait import build_live_availability_view
+from .pull_request import PullRequestError, publish, worker_environment
 from .verification import DeterministicVerifier
 
 
@@ -116,6 +119,7 @@ class TruthSliceSupervisor:
         crash_after_state: str | None = None,
         mirror_refresh: Callable[[], object] | None = None,
         budget_guard=None,
+        integration_mode: IntegrationMode | None = None,
     ) -> None:
         if configured_execution is not None and any(
             value is not None
@@ -157,6 +161,8 @@ class TruthSliceSupervisor:
         )
         self.worktrees = WorktreeManager(self.repo_path)
         self.verifier = DeterministicVerifier(store, self.runner)
+        self.configured_execution = configured_execution
+        self.integration_mode = None if integration_mode is None else IntegrationMode(integration_mode)
         self.integrator = DeterministicIntegrator(
             store,
             self.worktrees,
@@ -179,7 +185,6 @@ class TruthSliceSupervisor:
         )
         self.implementation_plan = dict(implementation_plan or {})
         self.review_plan = dict(review_plan or {"summary": "No blocking findings.", "findings": []})
-        self.configured_execution = configured_execution
         # Opt-in dollar budget (policy.BudgetGuard, built from the standing policy by orchidctl.service.build_supervisor).
         self.budget_guard = budget_guard
         # Live provider availability. The clock is replaceable (``self.availability.clock``).
@@ -202,6 +207,7 @@ class TruthSliceSupervisor:
         self._active_tokens: dict[str, CancellationToken] = {}
         self._token_lock = threading.Lock()
         if configured_execution is None and gateway is None:
+            child_environment = worker_environment() if self.integration_mode is IntegrationMode.PULL_REQUEST else None
             registry = ProviderRegistry()
             registry.register(
                 self.implementation_provider,
@@ -209,6 +215,7 @@ class TruthSliceSupervisor:
                     self.implementation_provider,
                     "mock-worker-org",
                     process_runner=self.runner,
+                    child_environment=child_environment,
                 ),
             )
             registry.register(
@@ -217,6 +224,7 @@ class TruthSliceSupervisor:
                     self.review_provider,
                     "mock-review-org",
                     process_runner=self.runner,
+                    child_environment=child_environment,
                 ),
             )
             gateway = ProviderGateway(registry)
@@ -267,6 +275,8 @@ class TruthSliceSupervisor:
                 f"ticket project_id {task['project_id']!r} does not match the project this supervisor is bound to"
             )
         self._create_or_load(task)
+        pull_request = self._pull_request_mode(task["project_id"])
+        self.verifier.child_environment = worker_environment() if pull_request else None
 
         while True:
             # Level-triggered cancel intake: the API only records a pending cancellation; applying or refusing
@@ -280,10 +290,10 @@ class TruthSliceSupervisor:
             }:
                 # Per-task pause: stop at the stage boundary; durable state is untouched (docs/EXECUTION_API.md).
                 return self._outcome(str(task["task_id"]), reason="task_paused")
-            if any(r["status"] == "applied" for r in self.store.reconcile_retries(str(task["task_id"]))):
-                # Level-triggered intake: an owner `retry` row moves BLOCKED/RETRYABLE -> READY (a legal edge).
-                self._after_transition(TaskState.READY)
+            retries = self.store.reconcile_retries(str(task["task_id"]), resume_pull_request=pull_request)
+            if any(r["status"] == "applied" for r in retries):
                 durable = self.store.get_task(str(task["task_id"]))
+                self._after_transition(TaskState(durable["state"]))
             if self.store.begin_revision(str(task["task_id"])) is not None:
                 # Level-triggered intake: a pending `revise` row becomes READY plus a new attempt.
                 self._after_transition(TaskState.READY)
@@ -1157,7 +1167,73 @@ class TruthSliceSupervisor:
         self._after_transition(TaskState.INTEGRATION)
         return None
 
+    def _pull_request_mode(self, project_id: str | None) -> bool:
+        if self.integration_mode is not None:
+            return self.integration_mode is IntegrationMode.PULL_REQUEST
+        if self.configured_execution is None or project_id is None:
+            return False
+        project = self.configured_execution.resolved.config.projects.entries.get(project_id)
+        return project is not None and project.integration_mode is IntegrationMode.PULL_REQUEST
+
+    def _publish_pull_request(self, task: Mapping[str, Any]) -> str | None:
+        task_id = str(task["task_id"])
+        candidate = str(self._latest_execution(task_id, roles={"implement", "revise"})["output_sha"])
+        evidence = [self._commit_evidence("candidate", candidate)]
+        if self.offline_candidate is not None:
+            return self._block(task, evidence=evidence, reason="pull_request_requires_online_execution")
+
+        execution_id = f"integrate-{task_id}-{candidate[:12]}"
+        token = CancellationToken()
+        self.store.acquire_integration_lock(task_id, execution_id)
+        self._register_token(execution_id, token)
+
+        def active() -> bool:
+            return (
+                not token.cancelled
+                and self.store.get_control_mode()["mode"] == "RUNNING"
+                and self.store.get_task(task_id)["state"] == "INTEGRATION"
+                and not self.store.is_task_paused(task_id)
+            )
+
+        def interrupted() -> str:
+            return "STOP_ALL" if self.store.get_task(task_id)["state"] == "CANCELLED" else "publication_paused"
+
+        try:
+            record = self.integrator.prepare_worktree(task_id, execution_id, candidate)
+            if self._git(record.path, "rev-parse", "HEAD").strip() != candidate:
+                return self._block(task, evidence=evidence, reason="pull_request_candidate_changed")
+            tests = self.verifier.run_required_tests(
+                task, stage="integration", candidate_sha=candidate, worktree=record.path, cancellation=token,
+            )
+            if not active():
+                return interrupted()
+            if not tests or any(test["status"] != "succeeded" for test in tests):
+                return self._retry_or_block(task, evidence=evidence, reason="integration_failed")
+            try:
+                pr = publish(
+                    self.repo_path, task, candidate=candidate, previous=self.store.get_pull_request(task_id),
+                    timeout=self.integrator.git_timeout_seconds, active=active,
+                )
+            except PullRequestError as error:
+                if not active():
+                    return interrupted()
+                return self._block(task, evidence=evidence, reason=f"{PULL_REQUEST_FAILURE_PREFIX}{error}")
+            if pr is None or not active():
+                return interrupted()
+            result = self.store.transition_task(
+                task_id, TaskState.DONE, evidence=evidence, unless_stopped=True, pull_request=pr,
+            )
+            if result["state"] != TaskState.DONE.value:
+                return "STOP_ALL"
+            self._after_transition(TaskState.DONE)
+            return "done"
+        finally:
+            self._unregister_token(execution_id)
+            self.store.release_integration_lock(task_id, execution_id)
+
     def _integrate(self, task: Mapping[str, Any]) -> str | None:
+        if self._pull_request_mode(task["project_id"]):
+            return self._publish_pull_request(task)
         if self.offline_candidate is not None:
             self.offline_candidate.verify(task)
             self.offline_candidate.authorize_integration(task)
