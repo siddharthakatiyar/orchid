@@ -16,6 +16,7 @@ Repository = "https://github.com/siddharthakatiyar/orchid"
 
 [project.scripts]
 orchidctl = "orchidctl.cli:main"
+orchid = "bench.cli:main"
 
 [dependency-groups]
 dev = ["pytest", "jsonschema"]
@@ -29,7 +30,7 @@ build-backend = "hatchling.build"
 # migrations/ and contracts/ directories.
 [tool.hatch.build.targets.wheel]
 packages = [
-    "src/config", "src/contracts", "src/execution", "src/git", "src/host",
+    "src/bench", "src/config", "src/contracts", "src/execution", "src/git", "src/host",
     "src/orchidctl", "src/policy", "src/providers", "src/state", "src/supervisor", "src/tmux",
 ]
 
