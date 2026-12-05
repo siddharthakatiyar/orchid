@@ -155,6 +155,9 @@ class FakeT3Server:
     ) -> None:
         self.config_delay = config_delay  # seconds server.getConfig takes to answer
         self.drop_after_respond: set[str] = set()  # request ids whose answer is applied but never acknowledged
+        self.drop_after_dispatch = False  # True: the next prompt is applied (its script starts) but never acknowledged
+        # Replaces the projection of every subscribe snapshot (a malformed or foreign snapshot), when set.
+        self.snapshot_override: Callable[[FakeThread], Any] | None = None
         self.script = script
         self.honor_interrupts = honor_interrupts  # False: an interrupt is recorded but the run keeps going
         self.token = token
@@ -288,6 +291,11 @@ class FakeT3Server:
             thread.dispatched.append(payload)
             if self.script is not None and thread.script_task is None:
                 thread.script_task = asyncio.create_task(self.script(thread, payload))
+            if self.drop_after_dispatch:
+                # The prompt is accepted (the worker starts) but its acknowledgement is lost with the connection.
+                self.drop_after_dispatch = False
+                await connection.close()
+                return
         elif kind == "runtime-request.respond":
             # Like the real server: the first answer per commandId wins; a replay with the same commandId is a no-op.
             if payload["commandId"] not in thread.answered_commands:
@@ -306,12 +314,13 @@ class FakeT3Server:
                     "_tag": "Failure", "cause": [{"_tag": "Die", "defect": 'Missing key\n  at ["runId"]'}]}})
                 return
             thread.interrupts.append(payload)
-            if self.honor_interrupts:
+            # Like the real server: only the named run is interrupted (any other run of the thread keeps going).
+            run = thread.runs.get(payload["runId"])
+            live = run is not None and run.get("status") not in ("completed", "failed", "cancelled", "interrupted", "rolled_back")
+            if self.honor_interrupts and live:
                 if thread.script_task is not None and not thread.script_task.done():
                     thread.script_task.cancel()
-                for run in list(thread.runs.values()):
-                    if run.get("status") not in ("completed", "failed", "cancelled", "interrupted", "rolled_back"):
-                        await thread.emit("run.updated", {"id": run["id"], "ordinal": run.get("ordinal", 1), "status": "interrupted"})
+                await thread.emit("run.updated", {"id": run["id"], "ordinal": run.get("ordinal", 1), "status": "interrupted"})
         await self._succeed(connection, request_id, {"sequence": len(thread.events)})
 
     async def _subscribe(self, connection: Any, request_id: str, payload: dict[str, Any]) -> None:
@@ -323,7 +332,8 @@ class FakeT3Server:
         sent = after or 0
         try:
             if after is None:
-                values = [{"kind": "snapshot", "snapshotSequence": len(thread.events), "projection": thread.projection()}]
+                projection = self.snapshot_override(thread) if self.snapshot_override is not None else thread.projection()
+                values = [{"kind": "snapshot", "snapshotSequence": len(thread.events), "projection": projection}]
                 sent = len(thread.events)
                 values.append({"kind": "synchronized"})
                 await self._send(connection, {"_tag": "Chunk", "requestId": request_id, "values": values})

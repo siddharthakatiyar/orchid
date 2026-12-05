@@ -2519,10 +2519,12 @@ class TruthSliceSupervisor:
                 "adapter_status",
             )
         failure_facts: dict[str, Any] = {}
-        if status != "succeeded" and result is not None and result.failure_reason:
-            # The adapter's safe code (``t3_version_not_pinned``, ``t3_token_missing``...) and its bounded detail: the
-            # owner's answer to "why", which ``failure_kind`` (a routing class) does not carry. Never native text.
-            failure_facts["failure_reason"] = result.failure_reason
+        if status != "succeeded" and result is not None and result.failure_code:
+            # The adapter's safe code (``t3_version_not_pinned``, ``t3_thread_may_be_running``...) and its bounded detail:
+            # the owner's answer to "why", which ``failure_kind`` (a routing class) does not carry. Never native text. Only
+            # adapters that opt in set ``failure_code``; every other result (and one rebuilt from an older record during
+            # recovery) keeps the exact bytes earlier versions wrote, which the immutable writer compares.
+            failure_facts["failure_reason"] = result.failure_code
             if result.failure_detail:
                 failure_facts["failure_detail"] = dict(result.failure_detail)
         started_at = audit.started_at if audit else datetime.now(UTC).isoformat().replace("+00:00", "Z")

@@ -51,6 +51,7 @@ from .t3_protocol import (
     forbidden_server_flags,
     find_key,
     interrupt_payload,
+    is_exact_server_version,
     launch_payload,
     message_dispatch_payload,
     normalize_server_version,
@@ -85,11 +86,55 @@ def _printable_id(value: Any) -> str | None:
     return _SAFE_TEXT.sub("_", value)[:200] if isinstance(value, str) and value else None
 
 
-def _safe_version(value: str) -> str:
-    """A reported server version as a bounded, identifier-safe string (it is written into results and event reasons)."""
+UNRECOGNIZED_VERSION = "unrecognized"
 
-    text = _SAFE_TEXT.sub("_", normalize_server_version(value))[:64]
-    return text or "empty"
+
+def _safe_version(value: str, token: Secret | None) -> str:
+    """A reported server version as it may be recorded (execution result, BLOCKED reason): the version itself only when it
+    is one exact version (``MAJOR.MINOR.PATCH[-pre][+build]``, bounded) that shares nothing with the bearer token, else
+    ``unrecognized``. A server can report any string here, the token included; it is never written verbatim."""
+
+    text = normalize_server_version(value)
+    if not is_exact_server_version(text):
+        return UNRECOGNIZED_VERSION
+    secret = token.reveal() if token is not None else ""
+    if secret and (text in secret or secret in text):
+        return UNRECOGNIZED_VERSION
+    return text
+
+
+def _live_run_ids(view: ThreadView) -> set[str]:
+    """Every run of the thread that is not known terminal (a missing or unknown status counts as live)."""
+
+    return {run_id for run_id, run in view.runs.items() if run.get("status") not in TERMINAL_RUN_STATUSES}
+
+
+def _well_formed_snapshot(item: Mapping[str, Any], thread_id: str) -> bool:
+    """A snapshot the stop check may judge: this thread's projection with a ``runs`` list whose every entry has an id.
+    Anything else (another thread, no run list, a run without an id) says nothing about what runs."""
+
+    projection = item.get("projection")
+    if not isinstance(projection, Mapping):
+        return False
+    thread = projection.get("thread")
+    if not isinstance(thread, Mapping) or thread.get("id") != thread_id:
+        return False
+    runs = projection.get("runs")
+    return isinstance(runs, list) and all(
+        isinstance(run, Mapping) and isinstance(run.get("id"), str) and run["id"] for run in runs
+    )
+
+
+def _well_formed_event(item: Mapping[str, Any]) -> bool:
+    """A run event names its run; one that does not could hide a live run from the stop check."""
+
+    event = item.get("event")
+    if not isinstance(event, Mapping):
+        return False
+    if event.get("type") in ("run.created", "run.updated"):
+        payload = event.get("payload")
+        return isinstance(payload, Mapping) and isinstance(payload.get("id"), str) and bool(payload["id"])
+    return True
 
 
 def _same_path(reported: Any, expected: str) -> bool:
@@ -150,6 +195,9 @@ class _AttemptState:
     thread_id: str | None = None
     sequence: int | None = None
     message_dispatched: bool = False
+    # ``unsent`` until the prompt is about to go out, then ``sending`` (persisted before the call: its reply can be lost
+    # while T3 still starts the run), ``sent`` once acknowledged. A thread with no run is idle only while ``unsent``.
+    prompt: str = "unsent"
     responded: dict[str, str] = field(default_factory=dict)
     # Each approval's decision, persisted before it is sent and replayed unchanged (same commandId, same decision) after
     # a lost acknowledgement or a reconnect: policy is never evaluated twice for one approval.
@@ -175,6 +223,12 @@ class _AttemptState:
             state.thread_id = data.get("thread_id")
             state.sequence = data.get("sequence")
             state.message_dispatched = bool(data.get("message_dispatched"))
+            prompt = data.get("prompt")
+            if prompt in ("unsent", "sending", "sent"):
+                state.prompt = prompt
+            else:
+                # Written before prompts were tracked: once a thread existed, the prompt may have gone out.
+                state.prompt = "sent" if state.message_dispatched else ("sending" if state.thread_id else "unsent")
             state.responded = dict(data.get("responded") or {})
             state.turns = dict(data.get("turns") or {})
             state.final = data.get("final")
@@ -187,6 +241,7 @@ class _AttemptState:
             "thread_id": self.thread_id,
             "sequence": self.sequence,
             "message_dispatched": self.message_dispatched,
+            "prompt": self.prompt,
             "responded": self.responded,
             "decided": self.decided,
             "turns": self.turns,
@@ -345,6 +400,7 @@ class T3ThreadAdapter:
                 if status is not AdapterStatus.COMPLETED and isinstance(extra.get("server_version"), str)
                 else ()
             ),
+            surface_safe_error=True,
             limit_signal=extra.get("limit_signal"),
         )
 
@@ -486,6 +542,7 @@ class T3ThreadAdapter:
             options=(self.descriptor.options if self.descriptor else ()),
         )
         async with T3Client(self.config.url, token) as client:
+            await self._check_server(client, token)
             result = await client.call(METHOD_LAUNCH_THREAD, payload)
         if not isinstance(result, Mapping) or not isinstance(result.get("threadId"), str):
             return None
@@ -496,38 +553,52 @@ class T3ThreadAdapter:
         return result["threadId"]
 
     async def _stop_remote(self, token: Secret, state: _AttemptState) -> bool:
-        """Interrupt the attempt's thread on a fresh connection and wait until its latest run is terminal (or it has no
-        run). True only when that is confirmed within ``STOP_CONFIRM_SECONDS``."""
+        """Interrupt every live run of the attempt's thread on a fresh connection and wait until all are terminal. True only
+        when that is positively confirmed within ``STOP_CONFIRM_SECONDS``: a server that fails its check, a malformed
+        snapshot or event, or a thread with no run while the prompt may have been sent (its reply lost, the run not
+        visible yet) all leave the run possibly going (False)."""
 
         thread_id = state.thread_id
         if not thread_id:
             return True
+        prompt_may_be_sent = state.prompt != "unsent"
 
         async def confirm() -> bool:
             async with T3Client(self.config.url, token) as client:
+                await self._check_server(client, token)
                 view = ThreadView()
-                interrupted: str | None = None
+                synchronized = False
+                interrupted: set[str] = set()
                 stream = client.stream(METHOD_SUBSCRIBE_THREAD, subscribe_payload(thread_id, None))
                 try:
                     async for item in stream:
-                        if isinstance(item, Mapping):
-                            self._ingest(item, view, state)
-                        run = view.latest_run()
-                        if run is None and isinstance(item, Mapping) and item.get("kind") in ("snapshot", "synchronized"):
-                            return True  # launched, never started: nothing runs
-                        if run is not None and run.get("status") in TERMINAL_RUN_STATUSES:
-                            return True
-                        run_id = self._run_id(view)
-                        if run_id and run_id != interrupted:
-                            # ``run.interrupt`` names the run (``runId`` is required by 0.1.15's command schema), so the
-                            # snapshot comes first; a later run seen while waiting is interrupted too.
+                        if item is None:
+                            continue  # a poll tick of silence (``T3Client.stream``), not a server value
+                        if not isinstance(item, Mapping):
+                            return False
+                        kind = item.get("kind")
+                        if kind == "snapshot":
+                            if not _well_formed_snapshot(item, thread_id):
+                                return False
+                            synchronized = True
+                        elif kind == "event" and not _well_formed_event(item):
+                            return False
+                        self._ingest(item, view, state)
+                        if not synchronized:
+                            continue  # nothing is judged before a full snapshot of the thread
+                        live = _live_run_ids(view)
+                        for run_id in sorted(live - interrupted):
+                            # ``run.interrupt`` names one run (``runId`` is required by 0.1.15's command schema): every
+                            # live run is interrupted, not only the latest, and a run that appears while waiting too.
                             await client.call(
                                 METHOD_DISPATCH_COMMAND,
                                 interrupt_payload(
                                     command_id=f"{state.command_id}-stop-{time.time_ns()}", thread_id=thread_id, run_id=run_id
                                 ),
                             )
-                            interrupted = run_id
+                            interrupted.add(run_id)
+                        if not live and (view.runs or not prompt_may_be_sent):
+                            return True  # every run terminal, or launched and never prompted: nothing runs
                 finally:
                     await stream.aclose()
             return False
@@ -555,12 +626,14 @@ class T3ThreadAdapter:
             # Restart after the run already finished: no connection needed.
             return await self._finish(request, None, state, ThreadView(), cancelled=False, terminal=state.final)
         async with T3Client(self.config.url, token) as client:
-            await self._check_server(client)
+            await self._check_server(client, token)
             self._live(cancellation, deadline)
             self._record_intent(request, state)  # durable before the thread can exist
             thread_id, view = await self._launch(client, request, state)
             if state.final is None and not state.message_dispatched and not view.runs:
                 self._live(cancellation, deadline)
+                state.prompt = "sending"  # durable before the call: a lost reply may still start the run
+                state.save()
                 await client.call(
                     METHOD_DISPATCH_COMMAND,
                     message_dispatch_payload(
@@ -572,6 +645,7 @@ class T3ThreadAdapter:
                     ),
                 )
             state.message_dispatched = True
+            state.prompt = "sent"
             state.save()
             try:
                 return await self._follow(client, request, cancellation, state, thread_id, view, deadline)
@@ -587,6 +661,9 @@ class T3ThreadAdapter:
             self._live(cancellation, deadline)
             try:
                 async with T3Client(self.config.url, token) as client:
+                    # Every connection is checked before anything is read or answered on it: the server may have been
+                    # replaced (another version) while the connection was down.
+                    await self._check_server(client, token)
                     return await self._follow(client, request, cancellation, state, thread_id, view, deadline)
             except T3Error as error:
                 if error.code == "t3_auth_rejected":
@@ -594,7 +671,10 @@ class T3ThreadAdapter:
                 lost = error
         raise lost
 
-    async def _check_server(self, client: T3Client) -> None:
+    async def _check_server(self, client: T3Client, token: Secret | None) -> None:
+        """Run on every connection before it is used: refuses auto-routing and any server version the owner did not
+        approve (``[t3] accepted_server_versions``)."""
+
         try:
             config = await client.call(METHOD_GET_CONFIG, {})
         except T3Error:
@@ -609,10 +689,10 @@ class T3ThreadAdapter:
             if self.config.require_server_config:
                 raise _Stop(AdapterStatus.MISCONFIGURED, "t3_version_unknown")
         elif not self.config.accepts_server_version(reported):
-            # The reported version travels with the refusal (sanitized, bounded) so the owner sees which version to vet
-            # and add to ``accepted_server_versions``.
+            # The reported version travels with the refusal so the owner sees which version to vet and add to
+            # ``accepted_server_versions``; only an exact version unrelated to the token is recorded (``_safe_version``).
             raise _Stop(
-                AdapterStatus.MISCONFIGURED, "t3_version_not_pinned", server_version=_safe_version(reported)
+                AdapterStatus.MISCONFIGURED, "t3_version_not_pinned", server_version=_safe_version(reported, token)
             )
 
     async def _launch(
@@ -639,31 +719,35 @@ class T3ThreadAdapter:
         state.thread_id = thread_id
         state.save()
         if view.runtime_mode != RESTRICTED_RUNTIME_MODE:
-            await self._abort_thread(client, state, thread_id, self._run_id(view))
+            await self._abort_thread(client, state, thread_id, view)
             raise _Stop(AdapterStatus.MISCONFIGURED, "t3_runtime_mode_mismatch", thread_id=_printable_id(thread_id))
         if view.instance_id != self.instance_id:
-            await self._abort_thread(client, state, thread_id, self._run_id(view))
+            await self._abort_thread(client, state, thread_id, view)
             raise _Stop(AdapterStatus.MISCONFIGURED, "t3_instance_mismatch", thread_id=_printable_id(thread_id))
         # A thread resolved by ``commandId`` may be an older thread of the same execution id in another checkout (or
         # project): never send this attempt's prompt to it, and never accept its report.
         if not _same_path(view.worktree_path, str(worker.worktree_path)):
-            await self._abort_thread(client, state, thread_id, self._run_id(view))
+            await self._abort_thread(client, state, thread_id, view)
             raise _Stop(AdapterStatus.MISCONFIGURED, "t3_worktree_mismatch", thread_id=_printable_id(thread_id))
         if view.project_id != self.config.project_id:
-            await self._abort_thread(client, state, thread_id, self._run_id(view))
+            await self._abort_thread(client, state, thread_id, view)
             raise _Stop(AdapterStatus.MISCONFIGURED, "t3_project_mismatch", thread_id=_printable_id(thread_id))
         return thread_id, view
 
-    async def _abort_thread(self, client: T3Client, state: _AttemptState, thread_id: str, run_id: str | None = None) -> None:
-        if not run_id:
-            return  # nothing started on this thread that an interrupt could name (``runId`` is required)
-        try:
-            await client.call(
-                METHOD_DISPATCH_COMMAND,
-                interrupt_payload(command_id=f"{state.command_id}-abort", thread_id=thread_id, run_id=run_id),
-            )
-        except T3Error:
-            pass
+    async def _abort_thread(self, client: T3Client, state: _AttemptState, thread_id: str, view: ThreadView) -> None:
+        """Best effort: interrupt every live run the view knows (``runId`` is required, so a thread with no run gets
+        nothing). Whether the thread stopped is confirmed afterwards by ``_stop_remote``."""
+
+        for run_id in sorted(_live_run_ids(view)):
+            try:
+                await client.call(
+                    METHOD_DISPATCH_COMMAND,
+                    interrupt_payload(
+                        command_id=f"{state.command_id}-abort-{_digest(run_id)[:12]}", thread_id=thread_id, run_id=run_id
+                    ),
+                )
+            except T3Error:
+                pass
 
     async def _follow(
         self,
@@ -685,10 +769,10 @@ class T3ThreadAdapter:
             async for item in stream:
                 now = time.monotonic()
                 if cancellation.cancelled:
-                    await self._abort_thread(client, state, thread_id, self._run_id(view))
+                    await self._abort_thread(client, state, thread_id, view)
                     return AdapterStatus.CANCELLED, "cancelled", self._extra(thread_id, view)
                 if now > deadline:
-                    await self._abort_thread(client, state, thread_id, self._run_id(view))
+                    await self._abort_thread(client, state, thread_id, view)
                     return AdapterStatus.TIMED_OUT, "timeout", self._extra(thread_id, view)
                 if isinstance(item, Mapping):
                     self._ingest(item, view, state)
@@ -697,7 +781,8 @@ class T3ThreadAdapter:
                 )
                 self._persist(state, view)
                 run = view.latest_run()
-                if run is not None and run.get("status") in TERMINAL_RUN_STATUSES:
+                # Final only when every run of the thread is terminal: a newer finished run never hides an older live one.
+                if run is not None and run.get("status") in TERMINAL_RUN_STATUSES and not _live_run_ids(view):
                     if run.get("status") == "completed" and not run.get("output"):
                         terminal_at = terminal_at or now
                         if now - terminal_at < _OUTPUT_GRACE_SECONDS:

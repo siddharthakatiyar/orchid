@@ -112,6 +112,10 @@ class RawAdapterOutcome:
     # Bounded facts that explain ``safe_error_code`` (for example ``("server_version", "0.1.15")``): safe keys and
     # identifier-like values only, never native error text, tokens or paths.
     safe_error_detail: tuple[tuple[str, str], ...] = ()
+    # The adapter vouches that ``safe_error_code`` and ``safe_error_detail`` explain the failure to the owner, so they are
+    # surfaced in the execution result and the BLOCKED reason. Off by default: other adapters' records and reasons (and
+    # results rebuilt from older records) keep their exact bytes.
+    surface_safe_error: bool = False
     # Structured limit facts (kind and reset time only; never native text). See contracts.limits.
     limit_signal: LimitSignal | None = None
 
@@ -258,6 +262,7 @@ def classify_adapter_outcome(
         ),
     }
     outcome, failure_reason = status_map[raw_outcome.adapter_status]
+    failure_code: str | None = None
     failure_detail: tuple[tuple[str, str], ...] = ()
     if raw_outcome.adapter_status is AdapterStatus.COMPLETED and (
         raw_outcome.exit_code not in {None, 0}
@@ -268,11 +273,14 @@ def classify_adapter_outcome(
     elif raw_outcome.safe_error_code is not None and outcome is not NormalizedOutcome.SUCCESS:
         # Safe adapter detail is an execution fact, never a provider-native exception string.
         failure_reason = raw_outcome.safe_error_code
-        failure_detail = raw_outcome.safe_error_detail
+        if raw_outcome.surface_safe_error:
+            failure_code = raw_outcome.safe_error_code
+            failure_detail = raw_outcome.safe_error_detail
     return ProviderExecutionResult(
         outcome=outcome,
         audit=audit,
         failure_reason=failure_reason,
+        failure_code=failure_code,
         failure_detail=failure_detail,
         exit_code=raw_outcome.exit_code,
         stdout_path=(

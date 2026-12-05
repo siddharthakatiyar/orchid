@@ -145,7 +145,11 @@ the owner can.
    read the attempt is refused unless `require_server_config = false`. A reported `serverVersion` that is not in
    `accepted_server_versions` (default: the built-in pin) is refused (`t3_version_not_pinned`); the execution result records
    `failure_reason` and `failure_detail.server_version`, and the BLOCKED reason (`orchidctl events`) reads
-   `provider_provider_failed:needs_human:t3_version_not_pinned server_version=<reported>`. So is a missing or non-string one (`t3_version_unknown`) unless
+   `provider_provider_failed:needs_human:t3_version_not_pinned server_version=<reported>`. Only an exact version
+   (`MAJOR.MINOR.PATCH[-pre][+build]`, bounded) that shares nothing with the bearer token is recorded; anything else is
+   recorded as `unrecognized`. The check runs on every connection, a reconnect included: a server replaced by another
+   version while the connection was down gets no approval answer, no interrupt and nothing else, and the attempt is reported
+   as possibly still running (`t3_thread_may_be_running`, with the version) for a human. So is a missing or non-string one (`t3_version_unknown`) unless
    `require_server_config = false` (which `orchidctl serve` refuses).
 2. `orchestration.launchThread` with an explicit `instanceId` and model, `runtimeMode: "approval-required"`,
    `workspaceStrategy: existing_worktree` on the attempt worktree and the attempt id (`execution_id`) as `commandId`: launching again
@@ -269,6 +273,13 @@ the four methods, `orchestrationProtocol=2`, the launch, `message.dispatch` and 
 `subscribeThread` stream items (snapshot / event / synchronized), the run, request and turn-item fields the engine reads,
 `environment.serverVersion` and the two guarded settings are as at 0.1.13. One difference: `run.interrupt` requires `runId`
 there, so the engine now always names the run it interrupts (and sends no interrupt for a thread with no run).
+
+**Stopping a thread.** The engine interrupts every run of the thread that is not terminal, each by its `runId`, and reports
+the thread stopped only when a well-formed snapshot (this thread's projection, a `runs` list whose entries all have ids)
+and the events after it show every run terminal. A thread with no run counts as idle only when the prompt was never sent:
+once `message.dispatch` has gone out (even if its acknowledgement was lost) a run may still appear, so an empty thread is
+"may still be running". A malformed snapshot, a failed thread read or a server that fails the version check is never read
+as idle.
 
 **Moving the built-in pin.** `tests/fixtures/t3/protocol-0.1.13.json` and `providers.t3_protocol.T3_PINNED_VERSION` move together, and
 `tests/providers/test_t3_contract.py` fails if they do not or if a request builder or reader changes shape. To upgrade:

@@ -23,8 +23,16 @@ T3_THREAD_ADAPTER_VERSION = "t3_thread_v1/1"
 # The T3 Code release this engine was written and fixture-tested against.
 T3_PINNED_VERSION = "0.1.13"
 T3_PINNED_COMMIT = "bc0f04da94f64b5e487c598761a43b4cf06b2ac9"
-# An owner-approved server version (``[t3] accepted_server_versions``): an exact version string, never a wildcard or range.
-_SERVER_VERSION = re.compile(r"^[0-9][A-Za-z0-9.+-]{0,127}$")
+# One exact T3 version (``[t3] accepted_server_versions``, and a reported ``serverVersion`` before it is recorded): numeric
+# ``MAJOR.MINOR.PATCH``, then optional dot-separated ``-prerelease`` and ``+build`` identifiers of bounded length. Wildcards
+# (``0.1.x``, ``0.1.*``), ranges (``>=0.1``, ``0.1.13 - 0.1.15``) and anything else are refused.
+_VERSION_IDENTIFIER = r"[0-9A-Za-z-]{1,20}"
+_SERVER_VERSION = re.compile(
+    rf"^[0-9]{{1,6}}\.[0-9]{{1,6}}\.[0-9]{{1,6}}"
+    rf"(?:-{_VERSION_IDENTIFIER}(?:\.{_VERSION_IDENTIFIER})*)?"
+    rf"(?:\+{_VERSION_IDENTIFIER}(?:\.{_VERSION_IDENTIFIER})*)?$"
+)
+MAX_SERVER_VERSION_LENGTH = 64
 ORCHESTRATION_PROTOCOL_VERSION = 2
 ORCHESTRATION_PROTOCOL_QUERY_PARAM = "orchestrationProtocol"
 
@@ -78,10 +86,15 @@ def normalize_server_version(value: str) -> str:
 
 
 def is_exact_server_version(value: str) -> bool:
-    """Whether ``value`` (already normalized) is one exact version string: digits first, then letters, digits and
-    ``.+-`` only, so ``*``, ``x`` ranges such as ``>=0.1`` or ``0.1.*`` and spaces are refused."""
+    """Whether ``value`` (already normalized) is one exact version: ``MAJOR.MINOR.PATCH`` with optional ``-prerelease`` and
+    ``+build`` identifiers (``0.1.15-nightly.20261205.5786``). ``0.1.x``, ``0.1.*``, ``>=0.1``, ranges and spaces are
+    refused."""
 
-    return isinstance(value, str) and _SERVER_VERSION.fullmatch(value) is not None
+    return (
+        isinstance(value, str)
+        and len(value) <= MAX_SERVER_VERSION_LENGTH
+        and _SERVER_VERSION.fullmatch(value) is not None
+    )
 
 
 # -- RPC framing (Effect RPC, JSON serialization) ---------------------------------------------
