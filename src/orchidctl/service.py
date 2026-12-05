@@ -177,22 +177,27 @@ def build_supervisor(
 ) -> Any:
     """The one place a supervisor is constructed for a service-managed project.
 
-    It carries the project's policy-selected ``context_provider``; every other option (``configured_execution``,
-    plans, limits ...) is passed through unchanged. The API never calls this: it only writes intake.
+    The project policy supplies the context provider, budget guard and integration override. Engine options
+    are passed through unchanged. The API writes intake and leaves supervisor construction to the loop.
     """
 
+    from policy import PolicyStore
     from supervisor.supervisor import TruthSliceSupervisor
 
     if "context_provider" in options:
         raise ValueError("context_provider comes from the project's standing policy, not from the caller")
     if "budget_guard" in options:
         raise ValueError("the budget guard comes from the project's standing policy, not from the caller")
+    if "integration_mode" in options:
+        raise ValueError("integration_mode comes from project configuration, not from the caller")
+    policy = PolicyStore(ctx.store).get(project_id)
     return TruthSliceSupervisor(
         ctx.store,
         repo_path,
         artifact_root if artifact_root is not None else ctx.root / "artifacts" / project_id,
         context_provider=context_provider_for(ctx, project_id),
         budget_guard=budget_guard_for(ctx, project_id),
+        integration_mode=None if policy is None else policy.policy.integration_mode,
         project_id=project_id,
         **options,
     )
@@ -557,9 +562,10 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
         target = event["to_state"]
         if target == "DONE":
             contract_type, payload = "done", {"summary": reason or "task completed"}
-            integration = ctx.store.get_integration_result(event["task_id"])
-            if integration and integration.get("integrated_sha") and _GIT_OID_RE.fullmatch(integration["integrated_sha"]):
-                payload["integrated_sha"] = integration["integrated_sha"]
+            if details.get("integration_mode") != "pull_request":
+                integration = ctx.store.get_integration_result(event["task_id"])
+                if integration and integration.get("integrated_sha") and _GIT_OID_RE.fullmatch(integration["integrated_sha"]):
+                    payload["integrated_sha"] = integration["integrated_sha"]
         elif target in {"BLOCKED", "ESCALATED", "PROVIDER_WAIT"}:
             contract_type, payload = "blocked", {"reason": reason or target.lower()}
             if target == "PROVIDER_WAIT":
@@ -581,6 +587,8 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
                  "retry_requested": "retry requested", "retry_refused": "retry refused"}[kind]
         payload = {"from": event["to_state"], "to": event["to_state"],
                    "reason": f"{label}: {reason}" if reason else label}
+    elif kind in {"pr_opened", "pr_updated"}:
+        contract_type, payload = kind, dict(details)
     elif kind == "artifact_recorded":
         # Only artifacts with a content hash and a known size are announced; the rest stay internal.
         artifact_kind = _ARTIFACT_KINDS.get(details.get("artifact_kind"))

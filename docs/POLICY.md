@@ -31,6 +31,7 @@ Every list defaults to empty, which allows nothing.
 | `allowed_engines`, `allowed_providers` | Engine and provider aliases from the control-plane configuration that may be used. |
 | `allowed_commands`, `test_commands` | Argv **prefixes** (`pytest -q` allows `pytest -q tests/x.py`, not `pytest`, not `sh -c ...`). Shell syntax (`; & \| $ \` < >`) is rejected when the policy is written. Required test commands must be in `test_commands`; `allowed_commands` also accepts every test command. |
 | `network` | `none` (default), `allowlist` (hosts listed) or `unrestricted`. |
+| `integration_mode` | Optional per-repository integration choice (`local_ff` or `pull_request`). See [pull request integration](EXECUTION_API.md#pull-request-integration). |
 | `max_runtime_seconds` | Required. A call whose timeout is longer is outside the policy. |
 | `budget` | `max_usd_per_task` and `max_usd_per_day`, default 0. |
 | `human_grant_required` | Actions that always need a human grant. Default `paid_api_spend`, `escalation`, `deploy`, `merge`. Known names: those plus `credential_use`. Removing a name is the owner's explicit choice to pre-authorize it. |

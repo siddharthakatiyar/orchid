@@ -35,7 +35,7 @@ Every command accepts `--json`, `--root` and `--db`.
 | `events <task_id> [--since CURSOR] [--follow]` | The task's event log. | `event_page` (one per line with `--follow`) |
 | `list [--project P] [--state S]` | All tasks, oldest first. | `task_list` (extension: `tasks[]` are `task` documents) |
 | `cancel <task_id> [--reason R]` | The `cancel` action. | `action_result` |
-| `retry <task_id> [--reason R] [--idempotency-key K]` | The `retry` action for a `BLOCKED` or `RETRYABLE` task: intake that the supervisor loop applies (`→ READY`). | `action_result` |
+| `retry <task_id> [--reason R] [--idempotency-key K]` | The `retry` action for a `BLOCKED` or `RETRYABLE` task: intake that the supervisor loop applies (`→ READY`, or `→ INTEGRATION` after a publication failure). | `action_result` |
 | `pause [--reason R]` / `resume [--reason R]` | Set Orchid's global control mode (`PAUSED` / `RUNNING`). | `control_mode` (extension) |
 | `pause --task ID [--reason R] [--idempotency-key K]` / `resume --task ID …` | The per-task `pause` / `resume` actions. | `action_result` |
 | `revise <task_id> (--feedback TEXT \| --feedback-file PATH\|-) [--idempotency-key K]` | The `revise` action: queue a new attempt for a `DONE`, `BLOCKED` or `ESCALATED` task. | `action_result` |
@@ -86,8 +86,8 @@ the JSON Schema (all violations are listed in `details`), then the checks the sc
   document is stored in the task's `contract` under `execution_api`, with `repo.url` reduced to its
   credential-free canonical form. A project is registered per remote, with the mirror as its `repo_path`.
 - **Dispatch is separate.** `submit` leaves the task `READY`. A supervisor driver picks it up (the
-  "API writes an intake table, the supervisor reconciles" axiom). Integration into the base branch of a
-  mirror-backed project (`local_ff`) is not defined; the `pull_request` integration mode is future work.
+  "API writes an intake table, the supervisor reconciles" axiom). See [pull request integration](EXECUTION_API.md#pull-request-integration)
+  for publishing task branches and opening GitHub PRs.
 
 ### events
 
@@ -98,7 +98,8 @@ first read that found nothing.
 | Orchid event | Contract event |
 | --- | --- |
 | `task_created` | `accepted` (`revision`, `resolved_base_sha`) |
-| transition to `DONE` | `done` (with `integrated_sha` when recorded) |
+| transition to `DONE` | `done` (with `integrated_sha` for local integration when recorded) |
+| `pr_opened`, `pr_updated` | `pr_opened`, `pr_updated` (`url`, `number`, `branch`, `head_sha`, `draft`) |
 | transition to `BLOCKED`, `ESCALATED`, `PROVIDER_WAIT` | `blocked` (`reason`) |
 | transition to `RETRYABLE` | `failed` (`retryable: true`) |
 | any other transition or claim | `state_changed` |

@@ -34,6 +34,7 @@ class DeterministicVerifier:
         self.store = store
         self.runner = runner
         self.contained_tests = None
+        self.child_environment: Mapping[str, str] | None = None
 
     def verify_candidate(
         self,
@@ -374,6 +375,8 @@ class DeterministicVerifier:
             tuple(command),
             cwd=worktree,
             timeout_seconds=float(test["timeout_seconds"]),
+            environment=self.child_environment,
+            inherit_ambient_environment=self.child_environment is None,
         )
         while True:
             process_result = self.runner.poll(handle)
