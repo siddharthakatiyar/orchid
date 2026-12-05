@@ -57,6 +57,7 @@ class FakeThread:
                 "providerInstanceId": selection["instanceId"],
                 "modelSelection": selection,
                 "worktreePath": self.launch["workspaceStrategy"].get("worktreePath"),
+                "projectId": self.launch.get("projectId"),
             },
             "runs": list(self.runs.values()),
             **{name: list(items.values()) for name, items in self.projected.items()},
@@ -147,11 +148,18 @@ class FakeT3Server:
         token: str = TOKEN,
         runtime_mode: str = "approval-required",
         server_config: dict[str, Any] | None = None,
+        honor_interrupts: bool = True,
+        config_delay: float = 0.0,
     ) -> None:
+        self.config_delay = config_delay  # seconds server.getConfig takes to answer
         self.script = script
+        self.honor_interrupts = honor_interrupts  # False: an interrupt is recorded but the run keeps going
         self.token = token
         self.runtime_mode = runtime_mode
-        self.server_config = server_config if server_config is not None else {"settings": {"snoozeLimitedThreads": False}}
+        self.server_config = (
+            server_config if server_config is not None
+            else {"settings": {"snoozeLimitedThreads": False}, "environment": {"serverVersion": "0.1.13"}}
+        )
         self.threads: dict[str, FakeThread] = {}
         self.by_command: dict[str, str] = {}
         self.launches: list[dict[str, Any]] = []
@@ -230,6 +238,8 @@ class FakeT3Server:
         request_id, tag, payload = frame["id"], frame["tag"], frame["payload"]
         self.calls.append(tag)
         if tag == "server.getConfig":
+            if self.config_delay:
+                await asyncio.sleep(self.config_delay)
             await self._succeed(connection, request_id, self.server_config)
         elif tag == "orchestration.launchThread":
             await self._launch(connection, request_id, payload)
@@ -274,6 +284,12 @@ class FakeT3Server:
             thread.decision_events.setdefault(payload["requestId"], asyncio.Event()).set()
         elif kind == "run.interrupt":
             thread.interrupts.append(payload)
+            if self.honor_interrupts:
+                if thread.script_task is not None and not thread.script_task.done():
+                    thread.script_task.cancel()
+                for run in list(thread.runs.values()):
+                    if run.get("status") not in ("completed", "failed", "cancelled", "interrupted", "rolled_back"):
+                        await thread.emit("run.updated", {"id": run["id"], "ordinal": run.get("ordinal", 1), "status": "interrupted"})
         await self._succeed(connection, request_id, {"sequence": len(thread.events)})
 
     async def _subscribe(self, connection: Any, request_id: str, payload: dict[str, Any]) -> None:

@@ -144,7 +144,8 @@ class OfflineCandidateExecution:
                 or execution['status']!='succeeded' or execution['input_sha']!=candidate
                 or execution['output_sha']!=candidate or persisted.selection['provider_family']!='local_mock'
                 or execution['provider_org']!=identity.independence_group
-                or execution['provider_org'] in {c.independence_group for c in contributors}):
+                or str(execution['provider_org']).strip().casefold()
+                in {str(c.independence_group).strip().casefold() for c in contributors}):
             raise CandidateError('candidate_route_review_not_independent_or_current')
         artifact=store.get_artifact('execution-result-'+persisted.invocation_id)
         result=supervisor._read_json_hashed(Path(artifact['path']),artifact['sha256'])

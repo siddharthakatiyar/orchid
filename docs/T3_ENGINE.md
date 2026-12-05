@@ -128,24 +128,35 @@ the owner can.
 
 ## What one attempt does
 
+0. **Policy before dispatch** (under `orchidctl serve`): the provider call (engine `t3`, provider `t3-<instance>`, the
+   attempt's runtime, the instance's `billing_mode`) must be inside the project's standing policy, as on the native path.
+   Otherwise nothing is sent to T3 (not even a connection), a `policy_authorization` artifact records the refusal, and the
+   attempt is `MISCONFIGURED` (`t3_policy_blocked`), which blocks the task for a human instead of retrying it.
+   `billing_mode = "api"` on an instance makes that check require a budget (or `paid_api_spend` is refused) exactly as for
+   native API providers; the default is `subscription`.
 1. `server.getConfig`: refuse (`MISCONFIGURED`, `t3_auto_routing_enabled`) if `loadBalancingEnabled`,
    `snoozeLimitedThreads` or `autoResumeLimitedThreads` is on anywhere in the visible config. **Live:** `settings` shows
    `snoozeLimitedThreads` and `autoResumeLimitedThreads` (and `serverVersion` under `environment`), so those two are guarded; but
    `loadBalancingEnabled` is a *client* setting and is absent from the server config, so the guard cannot see it and the owner
    must keep it off. If the config cannot be
    read the attempt is refused unless `require_server_config = false`. A reported `serverVersion` other than the pin is
-   refused (`t3_version_not_pinned`).
+   refused (`t3_version_not_pinned`), and so is a missing or non-string one (`t3_version_unknown`) unless
+   `require_server_config = false` (which `orchidctl serve` refuses).
 2. `orchestration.launchThread` with an explicit `instanceId` and model, `runtimeMode: "approval-required"`,
    `workspaceStrategy: existing_worktree` on the attempt worktree and the attempt id (`execution_id`) as `commandId`: launching again
    with the same `commandId` returns the same thread (`resumed: true`), so no `reuseExistingThread` is sent (at 0.1.13 that flag
    means "reuse the thread named by `threadId`" and fails without one). No environment selection is ever sent, so the thread is never launched with the Auto
    environment. The returned `thread.runtimeMode` must be `approval-required` and the instance must match, or the attempt
-   is aborted before any prompt is sent (`t3_runtime_mode_mismatch`, `t3_instance_mismatch`).
+   is aborted before any prompt is sent (`t3_runtime_mode_mismatch`, `t3_instance_mismatch`). The thread's reported
+   `worktreePath` must be the attempt worktree and its `projectId` the configured T3 project, so a thread resolved by
+   `commandId` from another checkout or project never gets this attempt's prompt and its report is never accepted
+   (`t3_worktree_mismatch`, `t3_project_mismatch`).
 3. `message.dispatch` (`start_immediately`, `createdBy: "user"`, `creationSource: "mcp"`, both required) with the prompt and `outputSchema` = Orchid's `worker_output/v1` schema. At 0.1.13
    `launchThread`'s `initialMessage` has no `outputSchema`, so the engine launches empty and dispatches the message.
 4. `orchestration.subscribeThread` with `afterSequence` from the persisted cursor (`<state_dir>/<execution_id>.json`),
    written after each processed event. A restart resumes from the cursor, does not relaunch (same `commandId`), does not
-   re-send the prompt, and keeps per-turn usage.
+   re-send the prompt, and keeps per-turn usage. A dropped subscription is resumed the same way within the attempt (up to
+   five reconnects, before its deadline).
 5. Each pending runtime request (`runtime-request.updated`, `status: pending`; it carries only its `kind`) goes through the project's standing policy (`policy.gate.authorize`, never a per-call grant):
    - What the request asks about is on turn items, not on the request: `command_execution.input` / `file_change.fileName` of the
      tool item with the request's `nativeRequestRef.nativeId` (just before the request) or the `approval_request` item's `prompt`
@@ -168,9 +179,22 @@ the owner can.
    `output_tokens`, `cost_usd` when every turn reports one). `ProviderUsage` has no cache fields, so cache read and creation
    tokens per turn are kept in `<execution_id>.usage.json`.
 
+**Timeouts, cancellation and lost connections.** Launch, the prompt and every approval answer are sent only after
+checking, immediately before the call, that the attempt is neither cancelled nor past its deadline; after that only an
+interrupt may be sent, so a slow server or a slow policy decision never starts work or answers an approval late. Whenever an
+attempt ends without a final run while its thread exists (timeout, cancellation, a connection that could not be resumed,
+any error), the engine interrupts the thread on a fresh connection and waits up to 10 s for its latest run to become
+terminal. If that is not confirmed the attempt is `UNCERTAIN` (`t3_thread_may_be_running`), never a clean failure, and
+the supervisor blocks the task for a human instead of starting a second worker beside a thread that may still run. The
+gateway applies the same rule when its own timeout fires first: it waits for the engine's stop and reports `UNCERTAIN`
+(`remote_stop_unconfirmed`) unless the run was confirmed stopped.
+
 The token lives in a `Secret` (never printed), goes only in the `Authorization` header of the WebSocket upgrade, is never in
 the URL, a frame, state, an error code or a log line, and the `websockets` library's own DEBUG logging (which prints
-handshake headers) is routed to a logger that emits nothing.
+handshake headers) is routed to a logger that emits nothing. The connection never uses an ambient proxy
+(`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` are ignored), so the upgrade and its `Authorization` header go only to the
+configured T3 URL. Provider families are compared trimmed and case-folded (`Anthropic` = `anthropic`) everywhere
+independence is decided.
 
 ## Security cautions
 

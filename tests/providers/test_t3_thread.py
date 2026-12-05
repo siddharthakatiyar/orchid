@@ -173,7 +173,7 @@ def test_runtime_mode_mismatch_aborts_before_any_work(tmp_path, mode):
         raw = adapter_for(server, tmp_path).invoke_raw(request, CancellationToken())
         thread = server.threads["thread-1"]
         assert thread.dispatched == []  # the prompt was never sent
-        assert len(thread.interrupts) == 1  # and the thread was told to stop
+        assert len(thread.interrupts) >= 1  # and the thread was told to stop (then the stop is confirmed)
     assert raw.adapter_status is AdapterStatus.MISCONFIGURED and raw.safe_error_code == "t3_runtime_mode_mismatch"
 
 
@@ -309,29 +309,63 @@ def test_usage_limit_maps_to_a_limit_signal_and_the_t3_availability_key(tmp_path
 
 
 # -- restart and idempotency --------------------------------------------------------------------
-def test_restart_mid_thread_resumes_from_the_stored_sequence(tmp_path):
-    request = request_for(tmp_path / "wt")
-    asks = [("req-1", "command", {"command": "pytest -q"})]
-
+def _drop_once_script(request):
     async def script(thread, _message):
         await thread.wait_resubscribe()                              # the first attempt subscribes
         await thread.run_started()                                   # seq 1
         await thread.turn_usage("turn-1", inputTokens=100, cachedInputTokens=90, outputTokens=5)  # seq 2
         await asyncio.sleep(0.3)                                     # let the client persist its cursor
-        await thread.drop_connections()                              # the orchestrator "crashes" here
+        await thread.drop_connections()                              # the connection is lost here
         await thread.wait_resubscribe()
-        await thread.ask("req-1", "command", command="pytest -q")    # seq 3, after the restart
+        await thread.ask("req-1", "command", command="pytest -q")    # seq 3, after the reconnect
         await thread.wait_decision("req-1")
         await thread.turn_usage("turn-2", inputTokens=50, outputTokens=5)
         await thread.finish(report(request))
 
+    return script
+
+
+def test_a_dropped_subscription_resumes_the_same_attempt_from_the_cursor(tmp_path):
+    request = request_for(tmp_path / "wt")
     store, project = set_policy(tmp_path)
-    with FakeT3Server(script) as server:
+    with FakeT3Server(_drop_once_script(request)) as server:
+        raw = adapter_for(server, tmp_path, authorizer=gate_factory(store, project)).invoke_raw(request, CancellationToken())
+        thread = server.threads["thread-1"]
+        assert raw.adapter_status is AdapterStatus.COMPLETED
+        assert thread.subscriptions[0] is None and thread.subscriptions[1] >= 2
+        assert len(thread.dispatched) == 1 and thread.interrupts == []
+        assert thread.decisions == {"req-1": "accept"}
+    assert raw.native_usage.input_tokens == 150
+
+
+def test_restart_mid_thread_resumes_from_the_stored_sequence(tmp_path, monkeypatch):
+    """The connection is lost and cannot be re-established: the attempt is UNCERTAIN (the thread may still run), not a
+    clean failure; a later attempt with the same id resumes from the stored cursor without re-sending the prompt."""
+
+    import providers.t3_adapter as t3_adapter_module
+    from providers.t3_client import T3Client, T3Error
+
+    request = request_for(tmp_path / "wt")
+    store, project = set_policy(tmp_path)
+    monkeypatch.setattr(t3_adapter_module, "_MAX_RECONNECTS", 2)
+    monkeypatch.setattr(t3_adapter_module, "STOP_CONFIRM_SECONDS", 2.0)
+    real_enter = T3Client.__aenter__
+    opened = []
+
+    async def first_connection_only(self):
+        if opened:
+            raise T3Error("t3_unreachable")
+        opened.append(1)
+        return await real_enter(self)
+
+    with FakeT3Server(_drop_once_script(request)) as server:
+        monkeypatch.setattr(T3Client, "__aenter__", first_connection_only)
         first = adapter_for(server, tmp_path, authorizer=gate_factory(store, project)).invoke_raw(request, CancellationToken())
-        assert first.adapter_status is AdapterStatus.PROCESS_FAILED and first.safe_error_code == "t3_connection_closed"
+        assert first.adapter_status is AdapterStatus.UNCERTAIN and first.safe_error_code == "t3_thread_may_be_running"
         saved = json.loads((tmp_path / "t3-state" / "exec-1.json").read_text())
         assert saved["thread_id"] == "thread-1" and saved["sequence"] >= 2
 
+        monkeypatch.setattr(T3Client, "__aenter__", real_enter)
         second = adapter_for(server, tmp_path, authorizer=gate_factory(store, project)).invoke_raw(request, CancellationToken())
         thread = server.threads["thread-1"]
         assert second.adapter_status is AdapterStatus.COMPLETED

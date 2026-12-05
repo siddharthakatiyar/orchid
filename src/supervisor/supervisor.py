@@ -60,6 +60,17 @@ from .provider_wait import build_live_availability_view
 from .verification import DeterministicVerifier
 
 
+def _org_key(value: Any) -> str:
+    """Independence groups compare trimmed and case-folded: "Anthropic" and "anthropic" are one organisation."""
+
+    return str(value).strip().casefold()
+
+
+# A legacy-path provider result that needs a human (authentication, misconfiguration, a policy refusal, or an outcome the
+# adapter could not confirm, such as a remote run that may still be going) is blocked, never retried automatically.
+_NEEDS_HUMAN_FAILURE = "provider_unavailable"
+
+
 class SupervisorCrash(RuntimeError):
     """Deterministic test hook that simulates termination after a durable stage."""
 
@@ -699,6 +710,12 @@ class TruthSliceSupervisor:
                     evidence=[self._artifact_evidence(artifact, "execution_result")],
                     reason=f"configured_provider_{normalized['status']}",
                 )
+            if normalized.get("failure_kind") == _NEEDS_HUMAN_FAILURE:
+                return self._block(
+                    task,
+                    evidence=[self._artifact_evidence(artifact, "execution_result")],
+                    reason=f"provider_{normalized['status']}:needs_human",
+                )
             return self._retry_or_block(
                 task,
                 evidence=[self._artifact_evidence(artifact, "execution_result")],
@@ -1042,6 +1059,12 @@ class TruthSliceSupervisor:
                     evidence=[self._artifact_evidence(result_artifact, "execution_result")],
                     reason=f"configured_review_provider_{normalized['status']}",
                 )
+            if normalized.get("failure_kind") == _NEEDS_HUMAN_FAILURE:
+                return self._block(
+                    task,
+                    evidence=[self._artifact_evidence(result_artifact, "execution_result")],
+                    reason=f"review_provider_{normalized['status']}:needs_human",
+                )
             return self._retry_or_block(
                 task,
                 evidence=[self._artifact_evidence(result_artifact, "execution_result")],
@@ -1049,11 +1072,11 @@ class TruthSliceSupervisor:
             )
         findings = self._validate_findings(task, execution_id, str(candidate), worker_output.findings)
         implementation_orgs = {
-            execution["provider_org"]
+            _org_key(execution["provider_org"])
             for execution in self.store.list_executions(task_id)
             if execution["role"] in {"implement", "revise"}
         }
-        if normalized["provider_org"] in implementation_orgs:
+        if _org_key(normalized["provider_org"]) in implementation_orgs:
             return self._block(
                 task,
                 evidence=[self._artifact_evidence(result_artifact, "review")],
@@ -1537,7 +1560,7 @@ class TruthSliceSupervisor:
                         or target.provider_family.value != 'deepseek' or target.adapter_alias != 'opencode_v1'
                         or target.billing_mode.value != 'api' or prepared.invocation_id != execution_id
                         or {c.snapshot_id for c in contributors} != {continuation['details']['contributor_snapshot_id']}
-                        or any(c.independence_group == target.independence_group for c in contributors)):
+                        or any(_org_key(c.independence_group) == _org_key(target.independence_group) for c in contributors)):
                     raise CandidateError('review_continuation_selected_snapshot_invalid')
             worker = self._worker_input(
                 task,

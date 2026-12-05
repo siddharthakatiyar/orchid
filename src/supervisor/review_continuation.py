@@ -116,7 +116,7 @@ def select_reviewer(supervisor, task, execution, contributor):
     target = resolve_execution_target(service.resolved.config, request, service.availability, service.adapter_capabilities)
     if (isinstance(target, RouteExhaustedDecision) or target.provider_alias != 'deepseek_primary'
             or target.independence_group != 'deepseek_primary_organization'
-            or target.independence_group == contributor.independence_group
+            or str(target.independence_group).strip().casefold() == str(contributor.independence_group).strip().casefold()
             or target.native_model_id != 'deepseek-flash' or target.provider_family.value != 'deepseek'
             or target.adapter_alias != 'opencode_v1' or target.billing_mode.value != 'api'
             or target.credential_env_refs):

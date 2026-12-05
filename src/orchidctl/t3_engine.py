@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from contracts import ContractValidationError
+from policy import gate as policy_gate
 from providers.gateway import ProviderGateway
 from providers.registry import ProviderRegistry
 from providers.t3_adapter import T3ThreadAdapter
@@ -48,6 +49,7 @@ class T3RoleTarget:
     independence_group: str
     native_model_id: str
     timeout_seconds: float
+    billing_mode: str = "subscription"
 
 
 class T3Engine:
@@ -78,7 +80,35 @@ class T3Engine:
             independence_group=descriptor.provider_family,
             native_model_id=binding.model,
             timeout_seconds=self.config.provider_timeout_seconds,
+            billing_mode=descriptor.billing_mode,
         )
+
+    def _dispatch_guard(self, ctx: Any, project_id: str, binding: T3RoleBinding):
+        """Before any T3 connection: the provider call must be inside the project's standing policy, as on the native
+        path (engine, provider, runtime, billing). No per-call grants exist in this loop, so anything else is refused,
+        and the refusal is recorded as a ``policy_authorization`` artifact on the task."""
+
+        target = self._target(binding)
+
+        def guard(request: Any) -> str | None:
+            call = policy_gate.provider_call_request(target)
+            result = policy_gate.authorize(ctx.store, project_id, call, per_call_grant=False)
+            if result.source == policy_gate.STANDING_POLICY:
+                return None
+            try:
+                policy_gate.record_authorization(
+                    ctx.store, task_id=str(request.worker.task_id),
+                    artifact_id=f"policy-authorization-{request.invocation_id}", stage=request.worker.role, result=result,
+                    subject={"kind": "provider_call", "role": request.worker.role, "engine": call.engine,
+                             "provider": call.provider, "billing_mode": call.billing_mode,
+                             "invocation_id": request.invocation_id},
+                )
+            except Exception:
+                pass  # the refusal stands whether or not the evidence could be written
+            reasons = result.decision.reasons if result.decision is not None else ()
+            return ",".join(reasons) or result.source
+
+        return guard
 
     def _adapter(self, binding: T3RoleBinding, config: T3EngineConfig, **kwargs: Any) -> T3ThreadAdapter:
         return T3ThreadAdapter(
@@ -117,6 +147,7 @@ class T3Engine:
             registry.register(alias, self._adapter(
                 binding, config, availability=availability,
                 authorizer=policy_authorizer_factory(ctx.store, project_id, engine_alias=ENGINE_ALIAS, provider_alias=alias),
+                dispatch_guard=self._dispatch_guard(ctx, project_id, binding),
             ))
         return {
             "gateway": ProviderGateway(registry),

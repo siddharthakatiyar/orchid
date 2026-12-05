@@ -256,7 +256,10 @@ def _evaluate_candidate(
         for contributor in contributors:
             if contributor.logical_role not in policy.compare_against_roles:
                 continue
-            conflict = provider.independence_group == contributor.independence_group
+            conflict = (
+                str(provider.independence_group).strip().casefold()
+                == str(contributor.independence_group).strip().casefold()
+            )
             conflict = conflict or (
                 policy.require_different_provider_alias
                 and model.provider == contributor.provider_alias

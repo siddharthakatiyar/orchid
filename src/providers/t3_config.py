@@ -121,12 +121,17 @@ class T3InstanceDescriptor:
     approval_support: tuple[str, ...] = (RESTRICTED_RUNTIME_MODE,)
     enabled: bool = True
     options: tuple[Mapping[str, Any], ...] = ()
+    billing_mode: str = "subscription"  # "api" spends money: a standing policy then needs a budget or a grant
 
     def __post_init__(self) -> None:
         if not _NAME.fullmatch(self.instance_id or ""):
             raise ContractValidationError("t3 instance_id is not a valid name")
-        if not _NAME.fullmatch(self.provider_family or ""):
+        # Families decide reviewer independence: "Anthropic" and "anthropic " are the same family.
+        object.__setattr__(self, "provider_family", independence_key(self.provider_family or ""))
+        if not _NAME.fullmatch(self.provider_family):
             raise ContractValidationError("t3 provider_family is not a valid name")
+        if self.billing_mode not in ("subscription", "api"):
+            raise ContractValidationError(f"t3 instance {self.instance_id}: billing_mode must be subscription or api")
         if not self.models or not all(_MODEL.fullmatch(model) for model in self.models):
             raise ContractValidationError(f"t3 instance {self.instance_id} needs at least one valid model")
         unknown = set(self.approval_support) - set(KNOWN_APPROVAL_MODES)
@@ -153,7 +158,14 @@ class T3InstanceDescriptor:
             "models": list(self.models),
             "approval_support": list(self.approval_support),
             "enabled": self.enabled,
+            "billing_mode": self.billing_mode,
         }
+
+
+def independence_key(value: Any) -> str:
+    """The comparable form of a provider family / independence group: trimmed and case-folded."""
+
+    return str(value).strip().casefold()
 
 
 def t3_availability_key(instance_id: str, model: str) -> tuple[str, str]:
@@ -304,6 +316,7 @@ def parse_t3_config(data: Mapping[str, Any]) -> T3EngineConfig:
                 approval_support=tuple(raw.get("approval_support", (RESTRICTED_RUNTIME_MODE,))),
                 enabled=bool(raw.get("enabled", True)),
                 options=tuple(dict(item) for item in raw.get("options", ())),
+                billing_mode=str(raw.get("billing_mode", "subscription")),
             )
         )
     if "token" in table:
@@ -372,7 +385,7 @@ def eligible_instances(
     """Deterministic candidate filter: enabled, supports the restricted runtime mode, runs ``model``
     when given, and is not from an excluded provider family. Sorted by instance id."""
 
-    excluded = set(exclude_families)
+    excluded = {independence_key(family) for family in exclude_families}
     return sorted(
         (
             item
@@ -406,7 +419,7 @@ def check_independence(
     return (
         implementer is not None
         and reviewer is not None
-        and implementer.provider_family != reviewer.provider_family
+        and independence_key(implementer.provider_family) != independence_key(reviewer.provider_family)
     )
 
 
@@ -418,6 +431,7 @@ __all__ = [
     "T3RoleBinding",
     "check_independence",
     "eligible_instances",
+    "independence_key",
     "load_t3_config",
     "parse_t3_config",
     "read_token_file",

@@ -284,3 +284,78 @@ def test_the_auto_resume_guard_still_refuses_through_the_served_engine(tmp_path)
         outcome = supervisor.run(fixture.ticket)
         assert server.launches == []
     assert outcome.state in {"BLOCKED", "RETRYABLE", "ESCALATED"}, outcome
+
+
+# -- review regressions: policy before dispatch, no retry beside a running thread, family case ----------------------
+
+
+def demo_policy(fixture, **overrides):
+    test = fixture.ticket["required_tests"][0]["command"]
+    document = {
+        "allowed_engines": [ENGINE_ALIAS], "allowed_providers": [provider_alias("claudeAgent"), provider_alias("codex")],
+        "test_commands": [" ".join(test[:3])], "max_runtime_seconds": 3600,
+    }
+    document.update(overrides)
+    return document
+
+
+@pytest.mark.parametrize("overrides", [
+    {"allowed_engines": ["mock_local"]},                       # engine t3 not allowed
+    {"allowed_providers": [provider_alias("codex")]},          # the implementer's alias not allowed
+    {"max_runtime_seconds": 60},                               # the attempt may run longer than the policy allows
+    None,                                                      # no standing policy at all
+])
+def test_a_provider_call_outside_the_standing_policy_never_reaches_t3(tmp_path, overrides):
+    fixture = create_demo_fixture(tmp_path / "fixture")
+    store = StateStore(fixture.database)
+    if overrides is not None:
+        PolicyStore(store).set("truth-slice-demo", demo_policy(fixture, **overrides), actor="owner", reason="test")
+    with FakeT3Server(demo_t3_worker(fixture, LocalProcessRunner(tmp_path / "logs"))) as server:
+        engine = T3Engine(parse_t3_config(table(url=server.url, provider_timeout_seconds=120)), Secret(TOKEN))
+        ctx = SimpleNamespace(root=tmp_path / "home", store=store)
+        supervisor = TruthSliceSupervisor(store, fixture.repo, fixture.artifacts, **engine.options_for(ctx, "truth-slice-demo"))
+        outcome = supervisor.run(fixture.ticket)
+        assert server.calls == [] and server.launches == []  # not even a connection's first call
+    assert outcome.state == "BLOCKED", outcome  # a refusal needs a human; it is not retried
+    artifacts = [a for a in store.list_artifacts(fixture.ticket["task_id"]) if a["kind"] == "policy_authorization"]
+    assert artifacts and artifacts[0]["payload"]["subject"]["engine"] == ENGINE_ALIAS
+
+
+def test_a_thread_that_may_still_run_blocks_the_task_instead_of_starting_a_second_worker(tmp_path, monkeypatch):
+    import providers.t3_adapter as t3_adapter_module
+
+    monkeypatch.setattr(t3_adapter_module, "STOP_CONFIRM_SECONDS", 1.0)
+    fixture = create_demo_fixture(tmp_path / "fixture")
+    store = StateStore(fixture.database)
+    PolicyStore(store).set("truth-slice-demo", demo_policy(fixture), actor="owner", reason="test")
+
+    async def stuck(thread, _message):
+        await thread.run_started()
+        await asyncio.sleep(60)
+
+    with FakeT3Server(stuck, honor_interrupts=False) as server:
+        engine = T3Engine(parse_t3_config(table(url=server.url, provider_timeout_seconds=2)), Secret(TOKEN))
+        ctx = SimpleNamespace(root=tmp_path / "home", store=store)
+        supervisor = TruthSliceSupervisor(store, fixture.repo, fixture.artifacts, **engine.options_for(ctx, "truth-slice-demo"))
+        outcome = supervisor.run(fixture.ticket)
+        assert len(server.launches) == 1 and server.threads["thread-1"].interrupts
+    assert outcome.state == "BLOCKED", outcome
+    assert store.get_task(fixture.ticket["task_id"])["retry_count"] == 0
+
+
+def test_reviewer_independence_ignores_the_case_of_the_organisation(tmp_path):
+    fixture = create_demo_fixture(tmp_path / "fixture")
+    store = StateStore(fixture.database)
+    runner = LocalProcessRunner(tmp_path / "logs")
+    from providers import ProviderGateway, ProviderRegistry
+
+    registry = ProviderRegistry()
+    registry.register("worker", DeterministicMockProvider("worker", "Acme-Org", process_runner=runner, plan=fixture.worker_plan))
+    registry.register("reviewer", DeterministicMockProvider("reviewer", " acme-org", process_runner=runner, plan=fixture.review_plan))
+    supervisor = TruthSliceSupervisor(
+        store, fixture.repo, fixture.artifacts, implementation_plan=fixture.worker_plan, review_plan=fixture.review_plan,
+        gateway=ProviderGateway(registry), implementation_provider="worker", review_provider="reviewer",
+        provider_timeout_seconds=20,
+    )
+    outcome = supervisor.run(fixture.ticket)
+    assert outcome.state == "BLOCKED" and outcome.reason == "reviewer_not_independent", outcome

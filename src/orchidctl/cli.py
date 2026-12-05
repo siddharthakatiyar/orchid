@@ -127,7 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--loop", action="store_true",
                        help="also run the supervisor reconcile loop that drives submitted tasks (off by default; docs/SUPERVISOR_LOOP.md)")
     serve.add_argument("--loop-plan", help="JSON file {implementation_plan, review_plan[, provider_timeout_seconds]}: "
-                       "the deterministic mock engine the loop drives tasks with (required with --loop)")
+                       "the deterministic mock engine the loop drives tasks with (--loop needs this or --t3-config)")
     serve.add_argument("--t3-config", help="TOML/JSON file with a [t3] table: the loop drives tasks on T3 Code threads "
                        "instead of --loop-plan (docs/T3_ENGINE.md); the token comes from $ORCHID_T3_TOKEN or a 0600 token_file")
     serve.add_argument("--loop-interval", type=float, default=2.0, help="seconds between idle reconcile passes")
