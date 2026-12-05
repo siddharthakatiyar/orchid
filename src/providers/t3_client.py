@@ -76,6 +76,9 @@ class T3Client:
                 additional_headers={"Authorization": f"Bearer {self._token.reveal()}"},
                 open_timeout=self._open_timeout,
                 max_size=32 * 1024 * 1024,
+                # Never through an ambient HTTP(S)_PROXY / ALL_PROXY: the upgrade carries the bearer token, and a
+                # proxy would receive it (in clear text for ws://). The T3 URL is always dialled directly.
+                proxy=None,
                 logger=_WIRE_LOGGER,
             )
         except Exception as error:  # never chain: the exception text could echo request details
@@ -142,7 +145,11 @@ class T3Client:
         request_id = str(next(self._ids))
         queue: asyncio.Queue[Any] = asyncio.Queue()
         self._queues[request_id] = queue
-        await self._send(request_frame(request_id, tag, payload))
+        try:
+            await self._send(request_frame(request_id, tag, payload))
+        except Exception:  # the socket is closed (or closing): callers take the reconnect path, not an error path
+            self._queues.pop(request_id, None)
+            raise T3Error("t3_connection_closed") from None
         return request_id, queue
 
     async def call(self, tag: str, payload: Mapping[str, Any]) -> Any:

@@ -52,6 +52,7 @@ from state.availability import DEFAULT_ACCOUNT, AvailabilityStore
 from state.store import PULL_REQUEST_FAILURE_PREFIX
 
 from .context import ContextBuildError, ContextBuilder, wrap_operator_feedback
+from .remote_runs import confirm_remote_runs_stopped, unresolved_remote_runs
 from .configured_execution import (
     ConfiguredExecutionService,
     PreparedInvocation,
@@ -61,6 +62,17 @@ from .integration import DeterministicIntegrator
 from .provider_wait import build_live_availability_view
 from .pull_request import PullRequestError, publish, worker_environment
 from .verification import DeterministicVerifier
+
+
+def _org_key(value: Any) -> str:
+    """Independence groups compare trimmed and case-folded: "Anthropic" and "anthropic" are one organisation."""
+
+    return str(value).strip().casefold()
+
+
+# A legacy-path provider result that needs a human (authentication, misconfiguration, a policy refusal, or an outcome the
+# adapter could not confirm, such as a remote run that may still be going) is blocked, never retried automatically.
+_NEEDS_HUMAN_FAILURE = "provider_unavailable"
 
 
 class SupervisorCrash(RuntimeError):
@@ -120,6 +132,7 @@ class TruthSliceSupervisor:
         mirror_refresh: Callable[[], object] | None = None,
         budget_guard=None,
         integration_mode: IntegrationMode | None = None,
+        remote_run_prober=None,
     ) -> None:
         if configured_execution is not None and any(
             value is not None
@@ -187,6 +200,8 @@ class TruthSliceSupervisor:
         self.review_plan = dict(review_plan or {"summary": "No blocking findings.", "findings": []})
         # Opt-in dollar budget (policy.BudgetGuard, built from the standing policy by orchidctl.service.build_supervisor).
         self.budget_guard = budget_guard
+        # Confirms a remote worker (T3 thread) of this task stopped before another worker may start (supervisor.remote_runs).
+        self.remote_run_prober = remote_run_prober
         # Live provider availability. The clock is replaceable (``self.availability.clock``).
         self.availability = AvailabilityStore(store)
         if configured_execution is not None and configured_execution.availability_overlay is None:
@@ -282,6 +297,10 @@ class TruthSliceSupervisor:
             # Level-triggered cancel intake: the API only records a pending cancellation; applying or refusing
             # it (through the transition table) is the supervisor's job. Honoured even while paused.
             self.store.reconcile_cancellations(str(task["task_id"]))
+            if self.store.get_task(str(task["task_id"]))["state"] == TaskState.CANCELLED.value:
+                # Best effort: a cancelled task's remote worker (T3 thread) is interrupted too. Unconfirmed, its
+                # checkout is kept by recovery until it is.
+                confirm_remote_runs_stopped(self.store, str(task["task_id"]), self.remote_run_prober, stage="cancel")
             if not self._checkpoint():
                 return self._outcome(str(task["task_id"]), reason="STOP_ALL")
             durable = self.store.get_task(str(task["task_id"]))
@@ -290,11 +309,26 @@ class TruthSliceSupervisor:
             }:
                 # Per-task pause: stop at the stage boundary; durable state is untouched (docs/EXECUTION_API.md).
                 return self._outcome(str(task["task_id"]), reason="task_paused")
-            retries = self.store.reconcile_retries(str(task["task_id"]), resume_pull_request=pull_request)
+            refuse = None
+            if any(r["status"] == "pending" for r in self.store.list_retries(str(task["task_id"]))) and not (
+                confirm_remote_runs_stopped(self.store, str(task["task_id"]), self.remote_run_prober, stage="retry")
+            ):
+                refuse = "a remote worker of this task (T3 thread) is not confirmed stopped; stop it, then retry"
+            retries = self.store.reconcile_retries(
+                str(task["task_id"]), resume_pull_request=pull_request, refuse_reason=refuse
+            )
             if any(r["status"] == "applied" for r in retries):
                 durable = self.store.get_task(str(task["task_id"]))
                 self._after_transition(TaskState(durable["state"]))
-            if self.store.begin_revision(str(task["task_id"])) is not None:
+            revision_blocked = self.store.get_task(str(task["task_id"]))["state"] in {
+                TaskState.DONE.value, TaskState.BLOCKED.value, TaskState.ESCALATED.value
+            } and any(
+                r["status"] == "pending" for r in self.store.list_revisions(str(task["task_id"]))
+            ) and not confirm_remote_runs_stopped(
+                self.store, str(task["task_id"]), self.remote_run_prober, stage="revise"
+            )
+            # A revision waits (stays pending, its feedback unconsumed) while a remote worker of the task may still run.
+            if not revision_blocked and self.store.begin_revision(str(task["task_id"])) is not None:
                 # Level-triggered intake: a pending `revise` row becomes READY plus a new attempt.
                 self._after_transition(TaskState.READY)
                 durable = self.store.get_task(str(task["task_id"]))
@@ -709,6 +743,12 @@ class TruthSliceSupervisor:
                     evidence=[self._artifact_evidence(artifact, "execution_result")],
                     reason=f"configured_provider_{normalized['status']}",
                 )
+            if normalized.get("failure_kind") == _NEEDS_HUMAN_FAILURE:
+                return self._block(
+                    task,
+                    evidence=[self._artifact_evidence(artifact, "execution_result")],
+                    reason=f"provider_{normalized['status']}:needs_human",
+                )
             return self._retry_or_block(
                 task,
                 evidence=[self._artifact_evidence(artifact, "execution_result")],
@@ -1052,6 +1092,12 @@ class TruthSliceSupervisor:
                     evidence=[self._artifact_evidence(result_artifact, "execution_result")],
                     reason=f"configured_review_provider_{normalized['status']}",
                 )
+            if normalized.get("failure_kind") == _NEEDS_HUMAN_FAILURE:
+                return self._block(
+                    task,
+                    evidence=[self._artifact_evidence(result_artifact, "execution_result")],
+                    reason=f"review_provider_{normalized['status']}:needs_human",
+                )
             return self._retry_or_block(
                 task,
                 evidence=[self._artifact_evidence(result_artifact, "execution_result")],
@@ -1059,11 +1105,11 @@ class TruthSliceSupervisor:
             )
         findings = self._validate_findings(task, execution_id, str(candidate), worker_output.findings)
         implementation_orgs = {
-            execution["provider_org"]
+            _org_key(execution["provider_org"])
             for execution in self.store.list_executions(task_id)
             if execution["role"] in {"implement", "revise"}
         }
-        if normalized["provider_org"] in implementation_orgs:
+        if _org_key(normalized["provider_org"]) in implementation_orgs:
             return self._block(
                 task,
                 evidence=[self._artifact_evidence(result_artifact, "review")],
@@ -1617,7 +1663,7 @@ class TruthSliceSupervisor:
                         or target.provider_family.value != 'deepseek' or target.adapter_alias != 'opencode_v1'
                         or target.billing_mode.value != 'api' or prepared.invocation_id != execution_id
                         or {c.snapshot_id for c in contributors} != {continuation['details']['contributor_snapshot_id']}
-                        or any(c.independence_group == target.independence_group for c in contributors)):
+                        or any(_org_key(c.independence_group) == _org_key(target.independence_group) for c in contributors)):
                     raise CandidateError('review_continuation_selected_snapshot_invalid')
             worker = self._worker_input(
                 task,
@@ -2295,10 +2341,16 @@ class TruthSliceSupervisor:
                     "none",
                 )
             )
+            # A remote worker of this invocation (a T3 thread) may still be running after the restart: it is interrupted and
+            # confirmed stopped before the attempt counts as failed; otherwise the attempt needs a human (BLOCKED).
+            stopped = confirm_remote_runs_stopped(
+                self.store, task_id, self.remote_run_prober, stage=request.worker.role,
+                execution_ids=[request.worker.execution_id],
+            )
             raw = ProviderExecutionResult(
-                NormalizedOutcome.FAILED,
+                NormalizedOutcome.FAILED if stopped else NormalizedOutcome.NEEDS_HUMAN,
                 audit,
-                failure_reason="invocation_outcome_missing_after_restart",
+                failure_reason="invocation_outcome_missing_after_restart" if stopped else "remote_run_unconfirmed",
             )
             output = None
             normalized = self._normalized_payload(task, request, raw, output)
@@ -2327,14 +2379,31 @@ class TruthSliceSupervisor:
                 path=str(invocation_path),
                 payload={"invocation_id": request.invocation_id},
             )
-            token = CancellationToken()
-            self._register_token(request.worker.execution_id, token)
-            try:
-                if token.cancelled:
-                    raise ClaimUnavailableError('provider dispatch stopped')
-                raw = self.gateway.invoke(request, token)
-            finally:
-                self._unregister_token(request.worker.execution_id)
+            others = {
+                str(run["execution_id"]) for run in unresolved_remote_runs(self.store, task_id)
+            } - {request.worker.execution_id}
+            if others and not confirm_remote_runs_stopped(
+                self.store, task_id, self.remote_run_prober, stage=request.worker.role, execution_ids=others
+            ):
+                # Never a second worker beside one that may still run: no dispatch, a result that needs a human.
+                identity = self.gateway.identity(request.provider_name)
+                raw = ProviderExecutionResult(
+                    NormalizedOutcome.NEEDS_HUMAN,
+                    AuditMetadata.for_request(request, identity) if identity is not None else AuditMetadata(
+                        request.invocation_id, request.worker.execution_id, request.provider_name,
+                        "unconfigured", "unconfigured", request.model_class, "none",
+                    ),
+                    failure_reason="remote_run_unconfirmed",
+                )
+            else:
+                token = CancellationToken()
+                self._register_token(request.worker.execution_id, token)
+                try:
+                    if token.cancelled:
+                        raise ClaimUnavailableError('provider dispatch stopped')
+                    raw = self.gateway.invoke(request, token)
+                finally:
+                    self._unregister_token(request.worker.execution_id)
             output = raw.worker_output
             normalized = self._normalized_payload(task, request, raw, output)
 

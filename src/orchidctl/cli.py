@@ -127,7 +127,9 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--loop", action="store_true",
                        help="also run the supervisor reconcile loop that drives submitted tasks (off by default; docs/SUPERVISOR_LOOP.md)")
     serve.add_argument("--loop-plan", help="JSON file {implementation_plan, review_plan[, provider_timeout_seconds]}: "
-                       "the deterministic mock engine the loop drives tasks with (required with --loop)")
+                       "the deterministic mock engine the loop drives tasks with (--loop needs this or --t3-config)")
+    serve.add_argument("--t3-config", help="TOML/JSON file with a [t3] table: the loop drives tasks on T3 Code threads "
+                       "instead of --loop-plan (docs/T3_ENGINE.md); the token comes from $ORCHID_T3_TOKEN or a 0600 token_file")
     serve.add_argument("--loop-interval", type=float, default=2.0, help="seconds between idle reconcile passes")
     serve.add_argument("--loop-grace", type=float, default=30.0,
                        help="seconds to wait for the task in flight on SIGTERM/Ctrl-C before exiting")
@@ -415,9 +417,23 @@ def _cmd_capacity(ctx: Context, args: argparse.Namespace) -> int:
     return service.EXIT_OK
 
 
-def _loop_options(path: str | None) -> Callable[[Context, str], dict[str, Any]]:
+def _loop_options(path: str | None, t3_config: str | None = None) -> Callable[[Context, str], dict[str, Any]]:
+    if t3_config:
+        if path:
+            raise CliError("invalid_server_config", "--loop-plan and --t3-config are alternatives; pass one",
+                           service.EXIT_INVALID)
+        from .t3_engine import T3EngineError, load_engine
+
+        try:
+            engine = load_engine(t3_config)
+        except T3EngineError as error:
+            raise CliError("invalid_server_config", f"cannot use --t3-config {t3_config}: {error}",
+                           service.EXIT_INVALID) from None
+        print(engine.describe(), file=sys.stderr, flush=True)
+        return engine.options_for
     if not path:
-        raise CliError("invalid_server_config", "--loop needs --loop-plan (see docs/SUPERVISOR_LOOP.md)", service.EXIT_INVALID)
+        raise CliError("invalid_server_config", "--loop needs --loop-plan or --t3-config (see docs/SUPERVISOR_LOOP.md)",
+                       service.EXIT_INVALID)
     try:
         plans = json.loads(Path(path).read_text(encoding="utf-8"))
         options = {"implementation_plan": plans["implementation_plan"], "review_plan": plans["review_plan"],
@@ -436,7 +452,16 @@ def _cmd_serve(ctx: Context, args: argparse.Namespace) -> int:
 
     if args.loop_interval <= 0 or args.loop_grace < 0:
         raise CliError("invalid_server_config", "--loop-interval must be positive and --loop-grace non-negative", service.EXIT_INVALID)
-    loop = SupervisorLoop(ctx, _loop_options(args.loop_plan), interval=args.loop_interval) if args.loop else None
+    if args.t3_config and not args.loop:
+        raise CliError("invalid_server_config", "--t3-config selects the loop's engine: it needs --loop", service.EXIT_INVALID)
+    loop = None
+    if args.loop:
+        options_for = _loop_options(args.loop_plan, args.t3_config)
+        engine = getattr(options_for, "__self__", None)  # the T3 engine, when --t3-config chose it
+        loop = SupervisorLoop(
+            ctx, options_for, interval=args.loop_interval,
+            remote_run_prober=getattr(engine, "remote_run_prober", None),
+        )
     try:
         token = server.read_token(args.token_file)
         server.scrub_token_environment()  # never inherited by git or any other subprocess

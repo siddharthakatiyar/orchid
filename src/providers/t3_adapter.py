@@ -62,6 +62,10 @@ from .t3_protocol import (
 
 _OUTPUT_GRACE_SECONDS = 5.0
 _PROMPT_GRACE_SECONDS = 3.0
+# After a timeout, cancellation or failure that may leave the remote run going: how long to wait for an interrupt to be
+# confirmed (the run reaches a terminal status) before the attempt is reported as uncertain instead.
+STOP_CONFIRM_SECONDS = 10.0
+_MAX_RECONNECTS = 5
 _SAFE_TEXT = re.compile(r"[^A-Za-z0-9._:-]")
 
 
@@ -78,6 +82,17 @@ def _now() -> str:
 
 def _printable_id(value: Any) -> str | None:
     return _SAFE_TEXT.sub("_", value)[:200] if isinstance(value, str) and value else None
+
+
+def _same_path(reported: Any, expected: str) -> bool:
+    """The thread's checkout is exactly the attempt worktree (the same string, or the same directory once symlinks in
+    the local view are resolved). A missing path never matches."""
+
+    if not isinstance(reported, str) or not reported:
+        return False
+    if reported.rstrip("/") == expected.rstrip("/"):
+        return True
+    return os.path.realpath(reported) == os.path.realpath(expected)
 
 
 def build_t3_prompt(request: ProviderRequest) -> str:
@@ -128,8 +143,15 @@ class _AttemptState:
     sequence: int | None = None
     message_dispatched: bool = False
     responded: dict[str, str] = field(default_factory=dict)
+    # Each approval's decision, persisted before it is sent and replayed unchanged (same commandId, same decision) after
+    # a lost acknowledgement or a reconnect: policy is never evaluated twice for one approval.
+    decided: dict[str, dict[str, Any]] = field(default_factory=dict)
     turns: dict[str, dict[str, Any]] = field(default_factory=dict)
     final: dict[str, Any] | None = None
+    # What this attempt is: execution id (the file name), checkout, T3 project, instance, model and role. A state
+    # file of the same execution id with another binding is never resumed, and its final report never reused.
+    binding: dict[str, Any] | None = None
+    existed: bool = False
 
     @classmethod
     def load(cls, path: Path, command_id: str) -> "_AttemptState":
@@ -138,7 +160,10 @@ class _AttemptState:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return state
+        state.existed = True
         if isinstance(data, dict) and data.get("command_id") == command_id:
+            state.binding = data.get("binding") if isinstance(data.get("binding"), dict) else None
+            state.decided = dict(data.get("decided") or {})
             state.thread_id = data.get("thread_id")
             state.sequence = data.get("sequence")
             state.message_dispatched = bool(data.get("message_dispatched"))
@@ -155,8 +180,10 @@ class _AttemptState:
             "sequence": self.sequence,
             "message_dispatched": self.message_dispatched,
             "responded": self.responded,
+            "decided": self.decided,
             "turns": self.turns,
             "final": self.final,
+            "binding": self.binding,
         }
         tmp = self.path.with_name(self.path.name + ".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -187,6 +214,9 @@ class T3ThreadAdapter:
         availability: Any | None = None,
         clock: Callable[[], datetime] | None = None,
         token: Secret | None = None,
+        dispatch_guard: Callable[[ProviderRequest], str | None] | None = None,
+        on_remote_run: Callable[[ProviderRequest, Mapping[str, Any]], None] | None = None,
+        on_remote_stopped: Callable[[ProviderRequest, Mapping[str, Any]], None] | None = None,
     ) -> None:
         self.selected_target = selected_target
         self.config = config
@@ -196,6 +226,13 @@ class T3ThreadAdapter:
         self._availability = availability
         self._clock = clock or (lambda: datetime.now(UTC))
         self._token = token
+        # Checked before any connection: ``None`` allows the call, a short code refuses it (the project's standing policy
+        # for this engine and provider, under ``orchidctl serve``). A refusal never reaches T3.
+        self._dispatch_guard = dispatch_guard
+        # Durable bookkeeping of the remote worker (supervisor.remote_runs): told when a thread exists for the attempt
+        # (before its prompt) and when it is known finished or confirmed stopped.
+        self._on_remote_run = on_remote_run
+        self._on_remote_stopped = on_remote_stopped
         self._identity = AdapterIdentity(
             selected_target.provider_alias,
             selected_target.independence_group,
@@ -203,6 +240,10 @@ class T3ThreadAdapter:
             frozenset({"cheap", "strong"}),
             {"cheap": self.model, "strong": self.model},
         )
+
+    # The gateway may give up on an attempt (its timeout) while this adapter is still stopping the remote run. It then
+    # waits this long for the adapter's own outcome and reports ``UNCERTAIN`` unless the run was confirmed stopped.
+    remote_stop_grace_seconds = STOP_CONFIRM_SECONDS + 5.0
 
     # -- ProviderAdapter ----------------------------------------------------------------------
     def identity(self) -> AdapterIdentity:
@@ -227,7 +268,7 @@ class T3ThreadAdapter:
             return PreflightResult("misconfigured", "t3_model_not_declared")
         if not descriptor.supports_restricted_mode:
             return PreflightResult("misconfigured", "t3_restricted_mode_unsupported")
-        if descriptor.provider_family != self.selected_target.independence_group:
+        if descriptor.provider_family != str(self.selected_target.independence_group).strip().casefold():
             return PreflightResult("misconfigured", "t3_family_mismatch")
         if self._secret() is None:
             return PreflightResult("misconfigured", "t3_token_missing")
@@ -261,7 +302,7 @@ class T3ThreadAdapter:
             command_id = safe_id(request.worker.execution_id, label="execution_id")
             state = _AttemptState.load(self._state_path(request), command_id)
             try:
-                outcome = asyncio.run(self._attempt(request, cancellation, token, state))
+                outcome = asyncio.run(self._guarded_attempt(request, cancellation, token, state))
             finally:
                 usage = self._usage(state)
                 self._write_usage_ledger(state)
@@ -294,6 +335,197 @@ class T3ThreadAdapter:
             limit_signal=extra.get("limit_signal"),
         )
 
+    async def _guarded_attempt(
+        self, request: ProviderRequest, cancellation: CancellationToken, token: Secret, state: _AttemptState
+    ) -> tuple[AdapterStatus, str | None, dict[str, Any]]:
+        """Run the attempt; whenever it ends without a final run while a thread exists (timeout, cancellation, lost
+        connection, any error), interrupt the thread and confirm it stopped. An unconfirmed stop is ``UNCERTAIN``: a
+        retry must not start a second worker while the first may still be running."""
+
+        expected = self._binding(request)
+        if state.binding is None and state.existed:
+            # A state file of this execution id that does not say which checkout it belongs to: never trusted.
+            return AdapterStatus.MISCONFIGURED, "t3_attempt_binding_mismatch", {}
+        if state.binding is not None and state.binding != expected:
+            # Another checkout / project / instance / model / role used this execution id: its thread and its report
+            # are not this attempt's. Nothing is sent, nothing is written into this checkout.
+            return AdapterStatus.MISCONFIGURED, "t3_attempt_binding_mismatch", {}
+        state.binding = expected
+        if self._dispatch_guard is not None:
+            try:
+                refusal = self._dispatch_guard(request)
+            except Exception:
+                refusal = "policy_check_failed"
+            if refusal:
+                if state.thread_id and state.final is None and not await self._stop_remote(token, state):
+                    return AdapterStatus.UNCERTAIN, "t3_thread_may_be_running", {"thread_id": _printable_id(state.thread_id)}
+                return AdapterStatus.MISCONFIGURED, "t3_policy_blocked", {}
+        try:
+            outcome = await self._attempt(request, cancellation, token, state)
+        except _Stop as stop:
+            outcome = (stop.status, stop.code, stop.extra)
+        except T3Error as error:
+            status = {
+                "t3_auth_rejected": AdapterStatus.AUTHENTICATION_FAILED,
+                "t3_protocol_incompatible": AdapterStatus.MISCONFIGURED,
+            }.get(error.code, AdapterStatus.PROCESS_FAILED)
+            outcome = (status, error.code, {})
+        except ProtocolError:
+            outcome = (AdapterStatus.INVALID_OUTPUT, "t3_protocol_error", {})
+        except Exception:
+            outcome = (AdapterStatus.UNCERTAIN, "t3_adapter_error", {})
+        status, code, extra = outcome
+        if status is not AdapterStatus.COMPLETED and state.thread_id and state.final is None:
+            if not await self._stop_remote(token, state):
+                return AdapterStatus.UNCERTAIN, "t3_thread_may_be_running", {**extra, "thread_id": _printable_id(state.thread_id)}
+        if state.thread_id:
+            self._notify_stopped(request, state)  # finished, or confirmed stopped
+        return status, code, extra
+
+    def _binding(self, request: ProviderRequest) -> dict[str, Any]:
+        worker = request.worker
+        return {
+            "execution_id": worker.execution_id,
+            "worktree_path": str(worker.worktree_path),
+            "project_id": self.config.project_id,
+            "instance_id": self.instance_id,
+            "model": self.model,
+            "role": worker.role,
+        }
+
+    def remote_run_record(self, request: ProviderRequest, state: _AttemptState) -> dict[str, Any]:
+        """The durable intent, written before ``launchThread``: everything needed to find the thread again on T3 without
+        the local state file (the launch ``commandId`` is deterministic, so the same launch resolves the same thread)."""
+
+        return {
+            "engine": "t3",
+            "adapter": T3_THREAD_ADAPTER_VERSION,
+            "launch_command_id": state.command_id,
+            "state_path": str(state.path),
+            "branch": request.worker.branch,
+            **self._binding(request),
+        }
+
+    def _record_intent(self, request: ProviderRequest, state: _AttemptState) -> None:
+        """Never swallowed: a thread that Orchid has not durably recorded is never launched, so recovery can always find
+        every thread that may run."""
+
+        if self._on_remote_run is None:
+            return
+        try:
+            self._on_remote_run(request, self.remote_run_record(request, state))
+        except Exception:
+            raise _Stop(AdapterStatus.MISCONFIGURED, "t3_remote_run_unrecorded") from None
+
+    def _notify_stopped(self, request: ProviderRequest, state: _AttemptState) -> None:
+        if self._on_remote_stopped is None:
+            return
+        try:
+            self._on_remote_stopped(request, {**self.remote_run_record(request, state), "thread_id": state.thread_id})
+        except Exception:
+            pass  # fails closed: the run then stays unresolved and recovery confirms it again
+
+    def confirm_stopped(self, record: Mapping[str, Any]) -> bool:
+        """For recovery and retry (``supervisor.remote_runs``): True when the recorded thread is known finished, or was
+        interrupted here and confirmed stopped. Never sends anything but an interrupt."""
+
+        token = self._secret()
+        execution_id = record.get("execution_id")
+        if token is None or not isinstance(execution_id, str):
+            return False
+        state_path = record.get("state_path")
+        path = Path(state_path) if isinstance(state_path, str) else Path(self.config.state_dir or ".") / f"{execution_id}.json"
+        state = _AttemptState.load(path, safe_id(execution_id, label="execution_id"))
+        recorded = record.get("thread_id")
+        if isinstance(recorded, str) and recorded:
+            if state.thread_id not in (None, recorded):
+                return False
+            state.thread_id = recorded
+        if state.final is not None and state.thread_id:
+            return True
+        try:
+            return asyncio.run(self._confirm_stopped(token, state, record))
+        except Exception:
+            return False
+
+    async def _confirm_stopped(self, token: Secret, state: _AttemptState, record: Mapping[str, Any]) -> bool:
+        if not state.thread_id:
+            # The intent was recorded, but the thread id never reached local state (a crash around launchThread). Resolve
+            # it with the same idempotent launch (same commandId): the existing thread, or a new idle one with no prompt.
+            thread_id = await self._lookup_thread(token, state, record)
+            if thread_id is None:
+                return False
+            state.thread_id = thread_id
+        return await self._stop_remote(token, state)
+
+    async def _lookup_thread(self, token: Secret, state: _AttemptState, record: Mapping[str, Any]) -> str | None:
+        worktree, project = record.get("worktree_path"), record.get("project_id")
+        if not isinstance(worktree, str) or project != self.config.project_id:
+            return None
+        payload = launch_payload(
+            command_id=str(record.get("launch_command_id") or state.command_id),
+            project_id=self.config.project_id,
+            title=f"orchid {record.get('execution_id')} (recovery lookup)",
+            instance_id=self.instance_id,
+            model=self.model,
+            worktree_path=worktree,
+            branch=record.get("branch") if isinstance(record.get("branch"), str) else None,
+            options=(self.descriptor.options if self.descriptor else ()),
+        )
+        async with T3Client(self.config.url, token) as client:
+            result = await client.call(METHOD_LAUNCH_THREAD, payload)
+        if not isinstance(result, Mapping) or not isinstance(result.get("threadId"), str):
+            return None
+        view = ThreadView()
+        view.ingest_projection(result.get("projection") if isinstance(result.get("projection"), Mapping) else {})
+        if not _same_path(view.worktree_path, worktree) or view.project_id != self.config.project_id:
+            return None
+        return result["threadId"]
+
+    async def _stop_remote(self, token: Secret, state: _AttemptState) -> bool:
+        """Interrupt the attempt's thread on a fresh connection and wait until its latest run is terminal (or it has no
+        run). True only when that is confirmed within ``STOP_CONFIRM_SECONDS``."""
+
+        thread_id = state.thread_id
+        if not thread_id:
+            return True
+
+        async def confirm() -> bool:
+            async with T3Client(self.config.url, token) as client:
+                await client.call(
+                    METHOD_DISPATCH_COMMAND,
+                    interrupt_payload(command_id=f"{state.command_id}-stop-{time.time_ns()}", thread_id=thread_id, run_id=None),
+                )
+                view = ThreadView()
+                stream = client.stream(METHOD_SUBSCRIBE_THREAD, subscribe_payload(thread_id, None))
+                try:
+                    async for item in stream:
+                        if isinstance(item, Mapping):
+                            self._ingest(item, view, state)
+                        run = view.latest_run()
+                        if run is None and isinstance(item, Mapping) and item.get("kind") in ("snapshot", "synchronized"):
+                            return True  # launched, never started: nothing runs
+                        if run is not None and run.get("status") in TERMINAL_RUN_STATUSES:
+                            return True
+                finally:
+                    await stream.aclose()
+            return False
+
+        try:
+            return await asyncio.wait_for(confirm(), STOP_CONFIRM_SECONDS)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _live(cancellation: CancellationToken, deadline: float) -> None:
+        """Checked immediately before every call that changes remote state (launch, prompt, approval answer): once the
+        attempt is cancelled or past its deadline, only an interrupt may be sent."""
+
+        if cancellation.cancelled:
+            raise _Stop(AdapterStatus.CANCELLED, "cancelled")
+        if time.monotonic() > deadline:
+            raise _Stop(AdapterStatus.TIMED_OUT, "timeout")
+
     async def _attempt(
         self, request: ProviderRequest, cancellation: CancellationToken, token: Secret, state: _AttemptState
     ) -> tuple[AdapterStatus, str | None, dict[str, Any]]:
@@ -303,8 +535,11 @@ class T3ThreadAdapter:
             return await self._finish(request, None, state, ThreadView(), cancelled=False, terminal=state.final)
         async with T3Client(self.config.url, token) as client:
             await self._check_server(client)
+            self._live(cancellation, deadline)
+            self._record_intent(request, state)  # durable before the thread can exist
             thread_id, view = await self._launch(client, request, state)
             if state.final is None and not state.message_dispatched and not view.runs:
+                self._live(cancellation, deadline)
                 await client.call(
                     METHOD_DISPATCH_COMMAND,
                     message_dispatch_payload(
@@ -317,7 +552,26 @@ class T3ThreadAdapter:
                 )
             state.message_dispatched = True
             state.save()
-            return await self._follow(client, request, cancellation, state, thread_id, view, deadline)
+            try:
+                return await self._follow(client, request, cancellation, state, thread_id, view, deadline)
+            except T3Error as error:
+                if error.code != "t3_connection_closed":
+                    raise
+                lost = error
+        # The subscription dropped while the run may still be going: resume it from the persisted cursor (the prompt is
+        # never re-sent) instead of reporting a clean failure a retry would run beside.
+        for attempt in range(_MAX_RECONNECTS):
+            self._live(cancellation, deadline)
+            await asyncio.sleep(min(0.25 * 2**attempt, max(0.0, deadline - time.monotonic())))
+            self._live(cancellation, deadline)
+            try:
+                async with T3Client(self.config.url, token) as client:
+                    return await self._follow(client, request, cancellation, state, thread_id, view, deadline)
+            except T3Error as error:
+                if error.code == "t3_auth_rejected":
+                    raise
+                lost = error
+        raise lost
 
     async def _check_server(self, client: T3Client) -> None:
         try:
@@ -330,11 +584,13 @@ class T3ThreadAdapter:
         if flags:
             raise _Stop(AdapterStatus.MISCONFIGURED, "t3_auto_routing_enabled")
         reported = find_key(config, "serverVersion")
-        if isinstance(reported, str):
-            from .t3_protocol import T3_PINNED_VERSION
+        from .t3_protocol import T3_PINNED_VERSION
 
-            if reported.lstrip("v") != T3_PINNED_VERSION:
-                raise _Stop(AdapterStatus.MISCONFIGURED, "t3_version_not_pinned")
+        if not isinstance(reported, str):
+            if self.config.require_server_config:
+                raise _Stop(AdapterStatus.MISCONFIGURED, "t3_version_unknown")
+        elif reported.strip().lstrip("v") != T3_PINNED_VERSION:
+            raise _Stop(AdapterStatus.MISCONFIGURED, "t3_version_not_pinned")
 
     async def _launch(
         self, client: T3Client, request: ProviderRequest, state: _AttemptState
@@ -365,6 +621,14 @@ class T3ThreadAdapter:
         if view.instance_id != self.instance_id:
             await self._abort_thread(client, state, thread_id)
             raise _Stop(AdapterStatus.MISCONFIGURED, "t3_instance_mismatch", thread_id=_printable_id(thread_id))
+        # A thread resolved by ``commandId`` may be an older thread of the same execution id in another checkout (or
+        # project): never send this attempt's prompt to it, and never accept its report.
+        if not _same_path(view.worktree_path, str(worker.worktree_path)):
+            await self._abort_thread(client, state, thread_id)
+            raise _Stop(AdapterStatus.MISCONFIGURED, "t3_worktree_mismatch", thread_id=_printable_id(thread_id))
+        if view.project_id != self.config.project_id:
+            await self._abort_thread(client, state, thread_id)
+            raise _Stop(AdapterStatus.MISCONFIGURED, "t3_project_mismatch", thread_id=_printable_id(thread_id))
         return thread_id, view
 
     async def _abort_thread(self, client: T3Client, state: _AttemptState, thread_id: str, run_id: str | None = None) -> None:
@@ -403,7 +667,9 @@ class T3ThreadAdapter:
                     return AdapterStatus.TIMED_OUT, "timeout", self._extra(thread_id, view)
                 if isinstance(item, Mapping):
                     self._ingest(item, view, state)
-                await self._answer_pending(client, state, thread_id, view, authorizer, first_seen, now)
+                await self._answer_pending(
+                    client, state, thread_id, view, authorizer, first_seen, now, cancellation, deadline
+                )
                 self._persist(state, view)
                 run = view.latest_run()
                 if run is not None and run.get("status") in TERMINAL_RUN_STATUSES:
@@ -457,50 +723,71 @@ class T3ThreadAdapter:
         authorizer: ApprovalAuthorizer,
         first_seen: dict[str, float],
         now: float,
+        cancellation: CancellationToken | None = None,
+        deadline: float | None = None,
     ) -> None:
         for pending in view.pending_requests():
             request_id = str(pending.get("id"))
             if request_id in state.responded:
                 continue
             first_seen.setdefault(request_id, now)
-            if (
-                now - first_seen[request_id] < _PROMPT_GRACE_SECONDS
-                and view.approval_prompt(request_id, pending) is None
-            ):
-                continue  # the command or path arrives on a turn item next to the request: wait for it, briefly
             expired = now - first_seen[request_id] >= self.config.approval_timeout_seconds
-            if expired:
-                verdict = ApprovalVerdict(False, "approval_timeout")
-            else:
-                query = build_query(pending, view.nodes.get(str(pending.get("nodeId"))), view.approval_prompt(request_id, pending))
-                try:
-                    verdict = await asyncio.wait_for(
-                        asyncio.to_thread(authorizer.decide, query),
-                        timeout=max(0.001, self.config.approval_timeout_seconds - (now - first_seen[request_id])),
-                    )
-                except asyncio.TimeoutError:
+            decided = state.decided.get(request_id)
+            if decided is None:
+                if (
+                    now - first_seen[request_id] < _PROMPT_GRACE_SECONDS
+                    and view.approval_prompt(request_id, pending) is None
+                ):
+                    continue  # the command or path arrives on a turn item next to the request: wait for it, briefly
+                if expired:
                     verdict = ApprovalVerdict(False, "approval_timeout")
-                except Exception:
-                    verdict = ApprovalVerdict(False, "authorizer_error")
-            feedback = None if verdict.accept else f"Declined by Orchid policy: {verdict.reason}."
+                else:
+                    query = build_query(pending, view.nodes.get(str(pending.get("nodeId"))), view.approval_prompt(request_id, pending))
+                    try:
+                        budget = self.config.approval_timeout_seconds - (now - first_seen[request_id])
+                        if deadline is not None:
+                            budget = min(budget, deadline - time.monotonic())
+                        verdict = await asyncio.wait_for(
+                            asyncio.to_thread(authorizer.decide, query), timeout=max(0.001, budget),
+                        )
+                    except asyncio.TimeoutError:
+                        verdict = ApprovalVerdict(False, "approval_timeout")
+                    except Exception:
+                        verdict = ApprovalVerdict(False, "authorizer_error")
+                if cancellation is not None and deadline is not None:
+                    self._live(cancellation, deadline)  # a late decision is never recorded or sent after the attempt ended
+                # Decided once, persisted before the first send, audited once: every later send (a lost acknowledgement, a
+                # reconnect, a restart) replays exactly this commandId and decision, without asking the policy again.
+                decided = {
+                    "command_id": f"{state.command_id}-resp-{_digest(request_id)}",
+                    "decision": verdict.decision,
+                    "reason": verdict.reason,
+                    "feedback": None if verdict.accept else f"Declined by Orchid policy: {verdict.reason}.",
+                }
+                state.decided[request_id] = decided
+                state.save()
+                self._audit(state, request_id, str(pending.get("kind")), verdict)
+            if cancellation is not None and deadline is not None:
+                self._live(cancellation, deadline)  # nothing but an interrupt after the attempt ended
             try:
                 await client.call(
                     METHOD_DISPATCH_COMMAND,
                     respond_payload(
-                        command_id=f"{state.command_id}-resp-{_digest(request_id)}",
+                        command_id=decided["command_id"],
                         thread_id=thread_id,
                         request_id=request_id,
-                        decision=verdict.decision,
-                        feedback=feedback,
+                        decision=decided["decision"],
+                        feedback=decided.get("feedback"),
                     ),
                 )
-            except T3Error:
+            except T3Error as error:
+                if error.code == "t3_connection_closed":
+                    raise  # resume on a new connection, where the same decision is replayed
                 if not expired:
-                    continue  # retry on the next tick, until the approval timeout declines it
+                    continue  # retry the same decision on the next tick
                 raise
-            state.responded[request_id] = verdict.decision
+            state.responded[request_id] = decided["decision"]
             state.save()
-            self._audit(state, request_id, str(pending.get("kind")), verdict)
 
     def _audit(self, state: _AttemptState, request_id: str, kind: str, verdict: ApprovalVerdict) -> None:
         line = json.dumps({"request_id": request_id, "kind": kind, "decision": verdict.decision,

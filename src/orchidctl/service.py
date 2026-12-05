@@ -131,14 +131,19 @@ def open_context(root: str | Path | None = None, db: str | Path | None = None) -
 # --- recover --------------------------------------------------------------------------------
 
 
-def recover(ctx: Context, log_roots: list[str] | None = None) -> dict[str, Any]:
-    """``orchidctl recover``: reconcile durable state with what survived a reboot or crash."""
+def recover(ctx: Context, log_roots: list[str] | None = None, *, remote_run_prober: Any = None) -> dict[str, Any]:
+    """``orchidctl recover``: reconcile durable state with what survived a reboot or crash.
+
+    ``remote_run_prober`` (the T3 engine's, under ``serve --t3-config``) confirms remote workers stopped; without it a
+    task with an unconfirmed remote run is blocked with its checkout kept."""
 
     from supervisor.recovery import RecoveryBusyError, recover_after_restart
 
     roots = [Path(item) for item in (log_roots or [])] or [ctx.root / "journals", ctx.root / "logs"]
     try:
-        report = recover_after_restart(ctx.store, log_roots=roots, boot_marker=ctx.root / "state" / "boot.json")
+        report = recover_after_restart(
+            ctx.store, log_roots=roots, boot_marker=ctx.root / "state" / "boot.json", remote_run_prober=remote_run_prober
+        )
     except RecoveryBusyError as error:
         raise CliError("supervisor_running", str(error), EXIT_REFUSED) from None
     return report.to_json()

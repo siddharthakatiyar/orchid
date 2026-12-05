@@ -57,6 +57,32 @@ def _safe_preflight_reason(reason: str | None) -> str:
     )
 
 
+def _timed_out_outcome(adapter: Any, future: Any, started_at: str) -> RawAdapterOutcome:
+    """The outcome of an invocation the gateway gave up on.
+
+    A process adapter's child is stopped by its own cancellation handling, so this is a plain timeout (unchanged). An
+    adapter whose work runs remotely (it declares ``remote_stop_grace_seconds``, e.g. the T3 engine) is given that long
+    after cancellation to interrupt the remote run and confirm it stopped; unless it reports a stopped outcome in time,
+    the result is ``UNCERTAIN``, never a clean timeout a retry would run beside.
+    """
+
+    timed_out = RawAdapterOutcome(
+        AdapterStatus.TIMED_OUT, started_at, _now(), timed_out=True, safe_error_code="timeout"
+    )
+    grace = getattr(adapter, "remote_stop_grace_seconds", None)
+    if not isinstance(grace, (int, float)) or isinstance(grace, bool) or grace <= 0:
+        return timed_out
+    try:
+        late = future.result(timeout=float(grace))
+    except Exception:
+        late = None
+    if isinstance(late, RawAdapterOutcome) and late.adapter_status is not AdapterStatus.UNCERTAIN:
+        return timed_out
+    return RawAdapterOutcome(
+        AdapterStatus.UNCERTAIN, started_at, _now(), safe_error_code="remote_stop_unconfirmed"
+    )
+
+
 class ProviderGateway:
     """Invoke raw adapter behavior and return the frozen normalized result.
 
@@ -311,14 +337,8 @@ class ProviderGateway:
             raw = future.result(timeout=request.worker.timeout_seconds)
         except FutureTimeout:
             token.cancel()
+            raw = _timed_out_outcome(adapter, future, invocation_started_at)
             executor.shutdown(wait=False, cancel_futures=True)
-            raw = RawAdapterOutcome(
-                AdapterStatus.TIMED_OUT,
-                invocation_started_at,
-                _now(),
-                timed_out=True,
-                safe_error_code="timeout",
-            )
         except Exception:
             executor.shutdown(wait=True, cancel_futures=True)
             raw = RawAdapterOutcome(

@@ -15,6 +15,23 @@ code.
 
 ### Added
 
+- `orchidctl serve --loop --t3-config FILE` selects the T3 Code engine ([docs/T3_ENGINE.md](docs/T3_ENGINE.md)): a `[t3]` config
+  binds a declared instance and model to each role (`[t3.roles.implementation]`, `[t3.roles.review]`, different provider
+  families required), takes the scoped session token from `$ORCHID_T3_TOKEN` (or `token_env`) or a 0600 `token_file` (never
+  the config file; the variable is removed from the environment after start-up), accepts a non-loopback URL (plain `ws://`
+  only with `allow_plaintext_network = true`), maps Orchid projects to T3 projects, and refuses `require_server_config =
+  false` so the version pin and the auto-routing/auto-resume refusal always run. Unknown `[t3]` keys are now refused.
+  Without `--t3-config`, `serve` is unchanged.
+  Hardened after review: the provider call must be inside the project's standing policy before any T3 connection; no
+  launch, prompt or approval answer after a timeout or cancellation; an attempt whose thread may still run is `UNCERTAIN`
+  and blocks the task; restart recovery and owner `retry` confirm a T3 worker stopped (interrupting it) before cleaning up
+  or starting another, and keep the task `BLOCKED` with its checkout otherwise; a reused thread or cached report must
+  match the attempt's checkout and T3 project; approval decisions are persisted and replayed unchanged; the WebSocket
+  ignores ambient proxies; a missing `serverVersion` is refused; provider families compare case-insensitively; API-billed
+  T3 instances are refused for now.
+  The remote-run record is written before `launchThread` (nothing is launched if it cannot be), lost thread ids are found
+  again by the deterministic launch `commandId`, recovery keeps any checkout whose T3 worker is not confirmed stopped and
+  also covers `REVIEW`, cancelling interrupts the task's T3 worker, and `revise` waits like `retry`.
 - Per-task dollar budget (roadmap Phase 2; [docs/BUDGET.md](docs/BUDGET.md)): the submission's `budget.usd`, capped by the
   standing policy's `budget.max_usd_per_task`, plus an optional per-project `budget.max_usd_per_day`. Spend is summed from the
   durable provider-reported `cost_recorded` events; before every paid dispatch the supervisor refuses when it is used up

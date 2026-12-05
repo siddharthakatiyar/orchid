@@ -23,7 +23,7 @@ curl -H "Authorization: Bearer $(cat ~/.orchid-api-token)" http://127.0.0.1:8765
 | `--port` | Default 8765; `0` picks a free port (printed on start; one `{"kind":"server","url":…}` line with `--json`). |
 | `--token-file` | The token file. Else `$ORCHID_API_TOKEN_FILE`, else `$ORCHID_API_TOKEN`. |
 | `--slots` | Worker slots reported by `/v1/capacity` (default 1). |
-| `--loop`, `--loop-plan`, `--loop-interval`, `--loop-grace` | Opt-in supervisor reconcile loop (off by default): [SUPERVISOR_LOOP.md](SUPERVISOR_LOOP.md). |
+| `--loop`, `--loop-plan`, `--t3-config`, `--loop-interval`, `--loop-grace` | Opt-in supervisor reconcile loop (off by default): [SUPERVISOR_LOOP.md](SUPERVISOR_LOOP.md); `--t3-config` selects the T3 Code engine ([T3_ENGINE.md](T3_ENGINE.md)). |
 | `--root`, `--db` | As for every `orchidctl` command. |
 
 ### Security

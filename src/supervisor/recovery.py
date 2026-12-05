@@ -38,6 +38,8 @@ from git.worktree import WorktreeError, WorktreeManager
 from host.boot import boot_identity, read_boot_marker, write_boot_marker
 from state import StateStore, StateStoreError, TaskState
 
+from .remote_runs import RemoteRunProber, confirm_remote_runs_stopped, unresolved_remote_runs
+
 ACTOR = "recovery"
 DEAD_REASON = "process_dead_or_identity_mismatch"
 # Task states that own a live checkout: its worktree is not dangling.
@@ -180,13 +182,20 @@ def _evidence(store: StateStore, task_id: str, finding: TaskFinding, base_sha: s
 
 def _reconcile_running_task(
     store: StateStore, task: dict[str, Any], log_roots: Sequence[Path], *, rebooted: bool, policy: str,
+    remote_run_prober: RemoteRunProber | None = None,
 ) -> TaskFinding:
     task_id = task["id"] if "id" in task else task["task_id"]
     ids, invocations = _execution_ids(store, task_id)
     journals = [_classify(path, rebooted=rebooted, policy=policy) for path in _journal_paths(log_roots, ids)]
     kinds = {journal.kind for journal in journals}
     finding = TaskFinding(task_id, "left_live", "RUNNING", "RUNNING", "live_process_verified", journals)
-    if "uncertain" in kinds:
+    # A remote worker (a T3 thread) has no process journal and keeps running when Orchid stops: before the checkout can
+    # be cleaned up or another attempt started, it must be confirmed stopped (interrupted if need be) by the engine.
+    remote_stopped = confirm_remote_runs_stopped(store, task_id, remote_run_prober, stage="recovery")
+    if not remote_stopped:
+        finding.action, finding.to_state = "blocked", "BLOCKED"
+        finding.reason = "recovery:remote_run_unconfirmed"
+    elif "uncertain" in kinds:
         finding.action, finding.to_state = "blocked", "BLOCKED"
         finding.reason = "recovery:process_journal_uncertain"
     elif "live" in kinds:
@@ -213,6 +222,7 @@ def _reconcile_worktrees(
     store: StateStore,
     report: RecoveryReport,
     manager_for: Callable[[dict[str, Any]], WorktreeManager],
+    remote_run_prober: RemoteRunProber | None = None,
 ) -> None:
     for task in store.list_tasks():
         state = task["state"]
@@ -228,6 +238,16 @@ def _reconcile_worktrees(
             continue
         for row in rows:
             path, execution_id = row["path"], row["execution_id"]
+            if unresolved_remote_runs(store, task["id"], [execution_id]) and not confirm_remote_runs_stopped(
+                store, task["id"], remote_run_prober, stage="recovery", execution_ids=[execution_id]
+            ):
+                # Whatever the task's state (CANCELLED, RETRYABLE, DONE ...): a remote worker that may still run in
+                # this checkout keeps it.
+                store.set_worktree_status(execution_id, "retained")
+                report.worktrees.append(WorktreeFinding(
+                    execution_id, task["id"], path, "retained",
+                    "a remote worker (T3 thread) may still use this checkout; kept until it is confirmed stopped"))
+                continue
             if state in _RETAINING_STATES and Path(path).is_dir():
                 store.set_worktree_status(execution_id, "retained")
                 report.worktrees.append(WorktreeFinding(
@@ -250,6 +270,24 @@ def _reconcile_worktrees(
                     "already_gone" if outcome == "absent" else "retired", f"task is {state}"))
 
 
+_REMOTE_IN_FLIGHT_STATES = (TaskState.SELF_TEST, TaskState.REVIEW, TaskState.INTEGRATION)
+
+
+def _reconcile_remote_in_flight(
+    store: StateStore, task: dict[str, Any], task_id: str, state: TaskState, prober: RemoteRunProber | None
+) -> TaskFinding | None:
+    if not unresolved_remote_runs(store, task_id):
+        return None
+    if confirm_remote_runs_stopped(store, task_id, prober, stage="recovery"):
+        return TaskFinding(task_id, "remote_run_stopped", state.value, state.value, "remote_run_confirmed_stopped", [])
+    finding = TaskFinding(task_id, "blocked", state.value, "BLOCKED", "recovery:remote_run_unconfirmed", [])
+    evidence = _evidence(store, task_id, finding, task.get("base_sha"))
+    store.transition_task(
+        task_id, TaskState.BLOCKED, evidence=[evidence], reason=finding.reason, actor=ACTOR, unless_stopped=True,
+    )
+    return finding
+
+
 class RecoveryBusyError(RuntimeError):
     """A live supervisor holds the database's single-writer lease, so recovery must not run now."""
 
@@ -262,6 +300,7 @@ def recover_after_restart(
     current_boot: str | None = None,
     worktree_manager: Callable[[dict[str, Any]], WorktreeManager] | None = None,
     process_policy: str = "inspect",
+    remote_run_prober: RemoteRunProber | None = None,
 ) -> RecoveryReport:
     """Reconcile durable state with what is actually alive. Idempotent; safe to run at every start.
 
@@ -286,6 +325,7 @@ def recover_after_restart(
             current_boot=current_boot,
             worktree_manager=worktree_manager,
             process_policy=process_policy,
+            remote_run_prober=remote_run_prober,
         )
     finally:
         os.close(descriptor)
@@ -299,6 +339,7 @@ def _recover_locked(
     current_boot: str | None,
     worktree_manager: Callable[[dict[str, Any]], WorktreeManager] | None,
     process_policy: str,
+    remote_run_prober: RemoteRunProber | None = None,
 ) -> RecoveryReport:
 
     current = current_boot or boot_identity()
@@ -311,13 +352,30 @@ def _recover_locked(
         normalized = {**task, "id": task.get("id", task.get("task_id"))}
         try:
             report.tasks.append(
-                _reconcile_running_task(store, normalized, roots, rebooted=bool(rebooted), policy=process_policy)
+                _reconcile_running_task(
+                    store, normalized, roots, rebooted=bool(rebooted), policy=process_policy,
+                    remote_run_prober=remote_run_prober,
+                )
             )
         except (StateStoreError, OSError) as error:
             report.errors.append(f"task {normalized['id']}: {error}")
 
+    # Other states a remote worker can be in flight in (a T3 reviewer during REVIEW): never left to resume beside a
+    # thread that may still run. Confirmed stopped: the supervisor resumes the state as usual; otherwise BLOCKED.
+    for state in _REMOTE_IN_FLIGHT_STATES:
+        for task in store.list_tasks(state=state):
+            task_id = task.get("id", task.get("task_id"))
+            try:
+                finding = _reconcile_remote_in_flight(store, task, str(task_id), state, remote_run_prober)
+            except (StateStoreError, OSError) as error:
+                report.errors.append(f"task {task_id}: {error}")
+                continue
+            if finding is not None:
+                report.tasks.append(finding)
+
     _reconcile_worktrees(
-        store, report, worktree_manager or (lambda project: WorktreeManager(project["repo_path"]))
+        store, report, worktree_manager or (lambda project: WorktreeManager(project["repo_path"])),
+        remote_run_prober
     )
     if boot_marker is not None and not report.errors:
         write_boot_marker(boot_marker, current)

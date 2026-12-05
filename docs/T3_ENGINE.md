@@ -20,17 +20,23 @@ Code: `src/providers/t3_adapter.py` (engine), `t3_client.py` (WebSocket client),
 1. Install and pin T3 Code **0.1.13** on the host. Do not auto-update it (`T3CODE_VERSION=0.1.13`); nightlies ship every
    few hours and the orchestration API is unversioned.
 2. Add the repository (or each worktree's repository) as a T3 project and note the project id.
-3. Create a **scoped session** for Orchid (next section). Put its bearer token in the environment, not in a file:
-   `export ORCHID_T3_TOKEN=...` in the service environment that starts Orchid.
-4. Declare the instances Orchid may use (TOML shown; JSON works too):
+3. Issue a **scoped session** for Orchid (next section) and give Orchid its bearer token either in the environment
+   (`ORCHID_T3_TOKEN`, or the variable named by `token_env`) or in a file named by `token_file` (a regular file, not a
+   symlink, owned by the Orchid user, mode `0600`). The token is never read from, or accepted in, the config file, and is
+   never printed or logged.
+4. Write the engine config (TOML shown; JSON with a top-level `"t3"` object works too). Unknown keys are refused, so a typo
+   cannot silently fall back to a default:
 
    ```toml
    [t3]
    url = "ws://127.0.0.1:3773/ws"     # the orchestrationProtocol=2 query parameter is added for you
-   token_env = "ORCHID_T3_TOKEN"      # the token is never read from, or accepted in, this file
+   token_env = "ORCHID_T3_TOKEN"      # default; or: token_file = "/home/orchid/.config/orchid/t3-token" (0600)
    project_id = "<T3 project id>"
-   state_dir = "~/.orchid/t3"         # durable replay cursors, audit and usage ledgers (mode 0700)
+   state_dir = "~/.orchid/t3"         # durable replay cursors, audit and usage ledgers (mode 0700);
+                                      # under `orchidctl serve` the default is <ORCHID_HOME>/t3
    approval_timeout_seconds = 120
+   provider_timeout_seconds = 1800    # per attempt, used by `orchidctl serve`
+   # allow_plaintext_network = true   # only for ws:// to a non-loopback host (see "Orchid in a VM" below)
 
    [[t3.instances]]
    instance_id = "claudeAgent"        # the T3 provider instance id
@@ -42,44 +48,118 @@ Code: `src/providers/t3_adapter.py` (engine), `t3_client.py` (WebSocket client),
    instance_id = "codex"
    provider_family = "openai"
    models = ["gpt-5-codex"]
+
+   # Which instance and model run each Orchid role under `orchidctl serve`.
+   [t3.roles.implementation]
+   instance_id = "claudeAgent"
+   model = "claude-sonnet-5-5"
+
+   [t3.roles.review]
+   instance_id = "codex"
+   model = "gpt-5-codex"
+
+   # Optional: Orchid project id -> T3 project id (others use project_id).
+   [t3.project_ids]
+   "acme-api" = "<T3 project id for acme-api>"
    ```
 
-   An instance without `approval-required` in `approval_support` is never eligible. Routing reads these descriptors:
-   `providers.t3_config.eligible_instances` filters (enabled, restricted mode, model), and `reviewer_candidates` /
-   `check_independence` keep the implementer and the reviewer on different provider families (two instances of the same
-   family do not count as independent).
-5. Build the adapter with `T3ThreadAdapter(selected_target=..., config=load_t3_config(path), instance_id=..., authorizer=
-   policy_authorizer_factory(store, project_id, engine_alias=..., provider_alias=...), availability=tracker)` and register it
-   in the provider registry like any other adapter. Routing and the engine catalog use the adapter alias `t3_thread_v1`.
+   An instance without `approval-required` in `approval_support` is never eligible, and a role bound to one is refused at
+   load. A role must name a declared, enabled instance and one of its declared models, and the review role must be on a
+   different `provider_family` than the implementation role (two instances of the same family do not count as
+   independent). Routing helpers read the same descriptors: `providers.t3_config.eligible_instances` filters (enabled,
+   restricted mode, model), and `reviewer_candidates` / `check_independence` apply the independence rule.
+5. Allow the engine in each project's standing policy. The engine alias is `t3` and each role's provider alias is
+   `t3-<instance_id>`; every T3 approval is judged against this policy (anything outside it is declined):
+
+   ```sh
+   orchidctl policy set acme-api policy.json   # {"allowed_engines": ["t3"],
+                                               #  "allowed_providers": ["t3-claudeAgent", "t3-codex"],
+                                               #  "allowed_commands": [...], "test_commands": ["python -m pytest"], ...}
+   ```
+
+6. Start the loop on the T3 engine instead of a `--loop-plan`:
+
+   ```sh
+   export ORCHID_T3_TOKEN="$(cat /path/to/t3-token)"   # or set token_file in the config
+   orchidctl serve --loop --t3-config /etc/orchid/t3.toml --token-file ~/.config/orchid/api-token
+   ```
+
+   `--t3-config` needs `--loop` and excludes `--loop-plan`. At start-up the config is validated, the token is resolved,
+   each role's adapter preflight must be `ready` (declared, enabled, model, restricted mode, family, token), and the token
+   variable is then removed from the process environment so no worker subprocess (git, tests) inherits it. The selected
+   roles are printed to stderr (never the token). `require_server_config = false` is refused here: the version pin and
+   the auto-routing/auto-resume refusal depend on reading `server.getConfig`. Without `--t3-config`, `serve` behaves
+   exactly as before and nothing T3-related is imported.
+
+   Each supervisor the loop builds gets a provider gateway with one `T3ThreadAdapter` per role, the project's policy as
+   the approval authorizer, and the availability tracker; the deterministic gates, reviewer-independence check and the
+   `PROVIDER_WAIT` path are the supervisor's own. Library use is unchanged: build `T3ThreadAdapter(selected_target=...,
+   config=load_t3_config(path), instance_id=..., authorizer=policy_authorizer_factory(...), availability=tracker)` and
+   register it like any other adapter (`orchidctl.t3_engine.T3Engine.options_for` is the reference wiring).
+
+### Orchid in a VM, T3 on the host
+
+When Orchid runs inside a Linux VM (for example Colima) and T3 runs on the macOS host, point `url` at the host as the VM
+sees it (Colima/Lima: `host.lima.internal`, usually `192.168.5.2`) and make T3 listen on an address the VM can reach;
+loopback is not assumed. A plain `ws://` URL to a non-loopback host is refused unless the config says
+`allow_plaintext_network = true`, because the bearer token then crosses that link unencrypted: use it only for the
+VM-to-host link, or use `wss://` (for example behind a TLS-terminating proxy on the host). All the per-attempt guards
+below still run against the host server.
+
+T3 opens each attempt's worktree by **path** (`workspaceStrategy: existing_worktree`) on the host, and the approval gate
+checks requested paths against the same path. So the Orchid root (`ORCHID_HOME`, where mirrors and worktrees live) must
+be on a directory the VM shares with the host **at the same absolute path** (Colima mounts the macOS home directory at
+the same path by default). Orchid does not translate paths between the VM and the host.
 
 ## Scoped session (required)
 
 Never give Orchid the owner's T3 session. The owner issues a dedicated credential with `t3 auth pairing create` (pairing
 link) or `t3 auth session issue`, limited to `--scope orchestration:operate --scope orchestration:read`, which was enough for `server.getConfig`, launch, subscribe,
 dispatch, approvals and interrupt (verified). Check the scope names with `t3 auth session issue --help`. Revoke it from T3 when you stop
-using the engine. A leaked scoped token can launch threads and answer approvals; a leaked owner session can do everything
+using the engine. For example:
+
+```sh
+t3 auth session issue --scope orchestration:operate --scope orchestration:read
+```
+
+Store the printed token straight into the token file (`umask 077` first) or the service environment, never in the config
+file or shell history you keep. A leaked scoped token can launch threads and answer approvals; a leaked owner session can do everything
 the owner can.
 
 ## What one attempt does
 
+0. **Policy before dispatch** (under `orchidctl serve`): the provider call (engine `t3`, provider `t3-<instance>`, the
+   attempt's runtime, the instance's `billing_mode`) must be inside the project's standing policy, as on the native path.
+   Otherwise nothing is sent to T3 (not even a connection), a `policy_authorization` artifact records the refusal, and the
+   attempt is `MISCONFIGURED` (`t3_policy_blocked`), which blocks the task for a human instead of retrying it.
+   The T3 engine supports **subscription (plan-billed) instances only for now**: `billing_mode` may be omitted or
+   `"subscription"`; `"api"` is refused when the config is loaded, because this check has no per-call cost estimate and
+   an API-billed call could never satisfy a standing policy's budget rule.
 1. `server.getConfig`: refuse (`MISCONFIGURED`, `t3_auto_routing_enabled`) if `loadBalancingEnabled`,
    `snoozeLimitedThreads` or `autoResumeLimitedThreads` is on anywhere in the visible config. **Live:** `settings` shows
    `snoozeLimitedThreads` and `autoResumeLimitedThreads` (and `serverVersion` under `environment`), so those two are guarded; but
    `loadBalancingEnabled` is a *client* setting and is absent from the server config, so the guard cannot see it and the owner
    must keep it off. If the config cannot be
    read the attempt is refused unless `require_server_config = false`. A reported `serverVersion` other than the pin is
-   refused (`t3_version_not_pinned`).
+   refused (`t3_version_not_pinned`), and so is a missing or non-string one (`t3_version_unknown`) unless
+   `require_server_config = false` (which `orchidctl serve` refuses).
 2. `orchestration.launchThread` with an explicit `instanceId` and model, `runtimeMode: "approval-required"`,
    `workspaceStrategy: existing_worktree` on the attempt worktree and the attempt id (`execution_id`) as `commandId`: launching again
    with the same `commandId` returns the same thread (`resumed: true`), so no `reuseExistingThread` is sent (at 0.1.13 that flag
    means "reuse the thread named by `threadId`" and fails without one). No environment selection is ever sent, so the thread is never launched with the Auto
    environment. The returned `thread.runtimeMode` must be `approval-required` and the instance must match, or the attempt
-   is aborted before any prompt is sent (`t3_runtime_mode_mismatch`, `t3_instance_mismatch`).
+   is aborted before any prompt is sent (`t3_runtime_mode_mismatch`, `t3_instance_mismatch`). The thread's reported
+   `worktreePath` must be the attempt worktree and its `projectId` the configured T3 project, so a thread resolved by
+   `commandId` from another checkout or project never gets this attempt's prompt and its report is never accepted
+   (`t3_worktree_mismatch`, `t3_project_mismatch`).
 3. `message.dispatch` (`start_immediately`, `createdBy: "user"`, `creationSource: "mcp"`, both required) with the prompt and `outputSchema` = Orchid's `worker_output/v1` schema. At 0.1.13
    `launchThread`'s `initialMessage` has no `outputSchema`, so the engine launches empty and dispatches the message.
 4. `orchestration.subscribeThread` with `afterSequence` from the persisted cursor (`<state_dir>/<execution_id>.json`),
    written after each processed event. A restart resumes from the cursor, does not relaunch (same `commandId`), does not
-   re-send the prompt, and keeps per-turn usage.
+   re-send the prompt, and keeps per-turn usage. A dropped subscription is resumed the same way within the attempt (up to
+   five reconnects, before its deadline). The state file is bound to its attempt (execution id, worktree path, T3 project,
+   instance, model, role): a state file of the same execution id with any other binding, or with none, is never resumed
+   and its final report is never reused (`t3_attempt_binding_mismatch`, no T3 call, nothing written to the checkout).
 5. Each pending runtime request (`runtime-request.updated`, `status: pending`; it carries only its `kind`) goes through the project's standing policy (`policy.gate.authorize`, never a per-call grant):
    - What the request asks about is on turn items, not on the request: `command_execution.input` / `file_change.fileName` of the
      tool item with the request's `nativeRequestRef.nativeId` (just before the request) or the `approval_request` item's `prompt`
@@ -92,6 +172,10 @@ the owner can.
    - anything else, no policy, an unreadable request, an authorizer error, or no answer within
      `approval_timeout_seconds`: **decline**. Every decision is appended to `<execution_id>.approvals.jsonl` without
      command text.
+   - Each approval is decided **once**: the decision is persisted in the state file before it is sent and audited once.
+     A lost acknowledgement, a reconnect or a restart replays exactly that decision with the same `commandId`; the policy
+     is never asked again for an approval that already has a decision. A send on a closed connection takes the reconnect
+     path, so a healthy run is resumed, not interrupted.
 6. The terminal run's `output.value` is validated with `validate_worker_output` and written to the request's output path for
    the gateway. A missing or invalid report is `INVALID_OUTPUT`.
 7. A failure is an `error` turn item with `failure {class, message, code, retryable, resetAt?}` (a run has no failure field at
@@ -102,9 +186,49 @@ the owner can.
    `output_tokens`, `cost_usd` when every turn reports one). `ProviderUsage` has no cache fields, so cache read and creation
    tokens per turn are kept in `<execution_id>.usage.json`.
 
+**Timeouts, cancellation and lost connections.** Launch, the prompt and every approval answer are sent only after
+checking, immediately before the call, that the attempt is neither cancelled nor past its deadline; after that only an
+interrupt may be sent, so a slow server or a slow policy decision never starts work or answers an approval late. Whenever an
+attempt ends without a final run while its thread exists (timeout, cancellation, a connection that could not be resumed,
+any error), the engine interrupts the thread on a fresh connection and waits up to 10 s for its latest run to become
+terminal. If that is not confirmed the attempt is `UNCERTAIN` (`t3_thread_may_be_running`), never a clean failure, and
+the supervisor blocks the task for a human instead of starting a second worker beside a thread that may still run. The
+gateway applies the same rule when its own timeout fires first: it waits for the engine's stop and reports `UNCERTAIN`
+(`remote_stop_unconfirmed`) unless the run was confirmed stopped.
+
+**Restart and retry.** A T3 worker has no local process journal and keeps running when Orchid stops, so the engine
+records each thread on the task **before `launchThread`** (`remote_run` artifact: the attempt's binding and its
+deterministic launch `commandId`) and records when it is finished or confirmed stopped (`remote_run_stopped`). If that
+record cannot be written, nothing is launched and the attempt fails closed (`t3_remote_run_unrecorded`, the task is
+blocked for a human). A record whose thread id never reached local state (a crash around `launchThread`) is resolved by
+the same idempotent launch on T3 (same `commandId`: the existing thread, or at worst a new idle thread with no prompt),
+then interrupted and confirmed like any other. Then:
+
+- Restart recovery (`serve --loop` start-up, `orchidctl recover`) asks the engine about every unresolved remote run of a
+  `RUNNING` task: interrupt, then confirm the run is terminal. Only then is the attempt treated like any other dead
+  attempt (`RETRYABLE`, checkout cleaned up). If it cannot be confirmed, or no T3 engine is configured (plain
+  `orchidctl recover`, `--loop-plan`), the task becomes `BLOCKED` (`recovery:remote_run_unconfirmed`) and its checkout is
+  kept.
+- An owner `retry` is applied only after every remote run of the task is confirmed stopped; otherwise it is refused
+  (`retry_refused`, with the reason) and the task stays `BLOCKED`. Under `--loop-plan` there is no engine to confirm, so
+  such a retry is always refused: stop the thread in T3, then retry under `--t3-config`.
+- Recovery also checks tasks in `REVIEW` (and `SELF_TEST`/`INTEGRATION`): an unresolved remote run (a T3 reviewer) is
+  confirmed stopped before the state resumes, or the task becomes `BLOCKED`. The supervisor's own restart path (an
+  invocation with no result) does the same instead of counting a failed attempt.
+- **Checkouts:** recovery never retires a worktree, in any task state (`CANCELLED`, `RETRYABLE`, `DONE` ...), while a
+  remote run of that execution is not confirmed stopped; it is kept (`retained`) instead. Cancelling a task also tries to
+  interrupt and confirm its remote runs.
+- A `revise` of a `DONE`/`BLOCKED`/`ESCALATED` task stays pending (its feedback is not consumed) until every remote run of
+  the task is confirmed stopped.
+- As a backstop, no new provider invocation of the task starts while another of its remote runs is unresolved and
+  cannot be confirmed stopped (the attempt needs a human, `remote_run_unconfirmed`).
+
 The token lives in a `Secret` (never printed), goes only in the `Authorization` header of the WebSocket upgrade, is never in
 the URL, a frame, state, an error code or a log line, and the `websockets` library's own DEBUG logging (which prints
-handshake headers) is routed to a logger that emits nothing.
+handshake headers) is routed to a logger that emits nothing. The connection never uses an ambient proxy
+(`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` are ignored), so the upgrade and its `Authorization` header go only to the
+configured T3 URL. Provider families are compared trimmed and case-folded (`Anthropic` = `anthropic`) everywhere
+independence is decided.
 
 ## Security cautions
 
@@ -117,6 +241,8 @@ handshake headers) is routed to a logger that emits nothing.
 - **Host isolation is weaker than Orchid's own sandbox.** A worker runs with T3's permissions on the host, not inside
   Orchid's per-run Bubblewrap/AppArmor/systemd scope. This is acceptable for single-user, low-risk work on the owner's
   own repositories; for shared or credentialed work use the native adapters.
+- **Pull-request mode:** `GH_TOKEN` (or whatever credential `orchidctl` uses to publish pull requests) belongs only in
+  the `orchidctl` service environment. Never export it into the T3 server's environment: every T3 worker would inherit it.
 - **`~/.t3/userdata` holds credentials** (`secrets/`, `apiKey` in `settings.json`): mode 700, never mounted into a sandbox,
   never in a backup that leaves the host.
 - **Auto-routing and auto-resume stay off** (`loadBalancingEnabled`, `snoozeLimitedThreads`, `autoResumeLimitedThreads`);
@@ -162,6 +288,8 @@ Done on 2026-12-04 against the owner's T3 Code 0.1.13 with a scoped session, a s
       was needed. `server.getUsageSummary` and `server.getProviderRuntimeModeLimits` pass the scope check too (payload needed).
 - [ ] Reboot and T3 restart behaviour with a task in `PROVIDER_WAIT`: not tested.
 - [ ] Linux headless (`t3 serve` / systemd user service) and the wrapper launch (`binaryPath`): not tested (macOS only).
+- [ ] `orchidctl serve --loop --t3-config` against a real server (and Orchid in a Colima VM reaching the host): covered by
+      fake-server tests only (`tests/orchidctl/test_t3_engine.py`), not run live yet.
 
 End to end (supervisor path, demo ticket `Punctuate greeting`, real `claudeAgent` worker, mock reviewer): `DONE` in ~17 s; the
 worker's file edits and the test run were accepted by the standing policy, a `cd && git ...` commit was declined as

@@ -414,12 +414,16 @@ class ThreadView:
     items: dict[str, dict[str, Any]] = field(default_factory=dict)
     runtime_mode: str | None = None
     instance_id: str | None = None
+    worktree_path: str | None = None
+    project_id: str | None = None
 
     def ingest_projection(self, projection: Mapping[str, Any]) -> None:
         thread = projection.get("thread")
         if isinstance(thread, Mapping):
             self.runtime_mode = thread.get("runtimeMode", self.runtime_mode)
             self.instance_id = thread.get("providerInstanceId", self.instance_id)
+            self.worktree_path = thread.get("worktreePath", self.worktree_path)
+            self.project_id = thread.get("projectId", self.project_id)
         for key, store in (("runs", self.runs), ("attempts", self.attempts), ("runtimeRequests", self.requests),
                            ("requests", self.requests), ("nodes", self.nodes)):
             for item in _items(projection.get(key)):
