@@ -15,6 +15,11 @@ code.
 
 ### Added
 
+- `orchidctl serve --loop`: an opt-in, level-triggered supervisor reconcile loop (`docs/SUPERVISOR_LOOP.md`). It picks up
+  submitted tasks and pending cancel/revise intake, builds each project's supervisor through `build_supervisor` (policy and
+  `context_provider` apply), recovers at start, backs off failing tasks and stops gracefully on SIGTERM. Single host, one task at a time.
+- Fix: when every reserved attempt of a required test (`flaky_reruns`) was interrupted before it completed, the gate now fails
+  closed with a `test_rerun_verdict` event carrying the reason, instead of raising on every restart and stranding the task.
 - `orchid bench run|report|fetch-prs` and the PR replay benchmark harness (`docs/BENCH.md`, new package `src/bench`,
   console script `orchid`). Merged human PRs listed in a JSON task list (schema `orchid.bench.tasks/v1`) are rebuilt as
   tasks from git history: base is the PR's parent, task text is the PR title and body, the diff is withheld, and the PR's

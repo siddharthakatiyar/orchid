@@ -387,7 +387,14 @@ class TruthSliceSupervisor:
                 max_retries=int(task.get("max_retries", 1)),
             )
             durable = self.store.get_task(str(task["task_id"]))
-        if durable["contract"] != dict(task) or durable["base_sha"] != task["base_sha"]:
+        stored = durable["contract"]
+        if "execution_api" in stored:
+            # Submitted through the Execution API: the stored contract is the wire submission. The ticket must be
+            # exactly its task contract plus server-supplied identity (orchidctl.loop.ticket_for builds it).
+            same = all(task.get(key) == value for key, value in stored["execution_api"]["task"].items())
+        else:
+            same = stored == dict(task)
+        if not same or durable["base_sha"] != task["base_sha"]:
             raise ValueError("existing task contract differs from the supplied ticket")
 
     def _accept(self, task: Mapping[str, Any]) -> None:

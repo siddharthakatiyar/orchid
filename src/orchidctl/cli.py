@@ -120,6 +120,13 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, default=8765, help="port (0 picks a free one)")
     serve.add_argument("--token-file", help="file holding the bearer token, mode 0600 (else $ORCHID_API_TOKEN_FILE or $ORCHID_API_TOKEN)")
     serve.add_argument("--slots", type=int, default=1, help="worker slots reported by /v1/capacity")
+    serve.add_argument("--loop", action="store_true",
+                       help="also run the supervisor reconcile loop that drives submitted tasks (off by default; docs/SUPERVISOR_LOOP.md)")
+    serve.add_argument("--loop-plan", help="JSON file {implementation_plan, review_plan[, provider_timeout_seconds]}: "
+                       "the deterministic mock engine the loop drives tasks with (required with --loop)")
+    serve.add_argument("--loop-interval", type=float, default=2.0, help="seconds between idle reconcile passes")
+    serve.add_argument("--loop-grace", type=float, default=30.0,
+                       help="seconds to wait for the task in flight on SIGTERM/Ctrl-C before exiting")
 
     commands.add_parser("provider-wait-tick", parents=[common], help="run one PROVIDER_WAIT reconcile pass")
     return parser
@@ -393,9 +400,28 @@ def _cmd_capacity(ctx: Context, args: argparse.Namespace) -> int:
     return service.EXIT_OK
 
 
-def _cmd_serve(ctx: Context, args: argparse.Namespace) -> int:
-    from . import server
+def _loop_options(path: str | None) -> Callable[[Context, str], dict[str, Any]]:
+    if not path:
+        raise CliError("invalid_server_config", "--loop needs --loop-plan (see docs/SUPERVISOR_LOOP.md)", service.EXIT_INVALID)
+    try:
+        plans = json.loads(Path(path).read_text(encoding="utf-8"))
+        options = {"implementation_plan": plans["implementation_plan"], "review_plan": plans["review_plan"],
+                   "provider_timeout_seconds": float(plans.get("provider_timeout_seconds", 30))}
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise CliError("invalid_server_config", f"cannot use --loop-plan {path}: {error}", service.EXIT_INVALID) from None
+    return lambda ctx, project_id: dict(options)
 
+
+def _cmd_serve(ctx: Context, args: argparse.Namespace) -> int:
+    import signal
+    import threading
+
+    from . import server
+    from .loop import SupervisorLoop
+
+    if args.loop_interval <= 0 or args.loop_grace < 0:
+        raise CliError("invalid_server_config", "--loop-interval must be positive and --loop-grace non-negative", service.EXIT_INVALID)
+    loop = SupervisorLoop(ctx, _loop_options(args.loop_plan), interval=args.loop_interval) if args.loop else None
     try:
         token = server.read_token(args.token_file)
         server.scrub_token_environment()  # never inherited by git or any other subprocess
@@ -404,6 +430,11 @@ def _cmd_serve(ctx: Context, args: argparse.Namespace) -> int:
         raise CliError("invalid_server_config", str(error), service.EXIT_INVALID) from None
     except OSError as error:
         raise CliError("bind_failed", f"cannot listen on {args.host}:{args.port}: {error.strerror}", service.EXIT_ERROR) from None
+    # SIGTERM stops the listener from a helper thread (shutdown() would deadlock inside the serving thread's handler).
+    # Installed before the URL is announced, so a client that signals right after reading it is never too early.
+    previous = signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=httpd.shutdown, daemon=True).start())
+    if loop is not None:
+        loop.start()
     if args.json:
         _out(_dump({"schema_version": service.schema.SCHEMA_VERSION, "kind": "server", "url": httpd.url}, compact=True))
     else:
@@ -413,7 +444,10 @@ def _cmd_serve(ctx: Context, args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        signal.signal(signal.SIGTERM, previous)
         httpd.server_close()
+        if loop is not None and not loop.stop(args.loop_grace):
+            print("orchid loop: the task in flight is left as is; the next start resumes it", file=sys.stderr)
     return service.EXIT_OK
 
 
