@@ -19,6 +19,7 @@ import fnmatch
 import glob
 import posixpath
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -27,20 +28,25 @@ from contracts.task import path_matches
 
 # Always denied, whatever the owner configures (the owner can add to this list, never remove from it): CI and release
 # pipelines, lockfiles, secrets, infrastructure, database migrations, git internals, agent instruction files (a prompt
-# injection vector), and Orchid's own host-pinned files (docs/HOST_PINNED_PATHS.md). A pattern without ``/`` is matched
-# against the file name at any depth; one with ``/`` is anchored at the repository root.
+# injection vector), and Orchid's own host-pinned files (docs/HOST_PINNED_PATHS.md). Comparison is case-insensitive
+# (macOS and Windows checkouts are) and Unicode-normalised. A pattern without ``/`` is matched against the file name at
+# any depth; one with ``/`` is anchored at the repository root. The protected *directory categories* below are matched
+# at any depth (``docs/infra/x.yaml`` and ``pkg/.claude/settings.json`` are as protected as ``infra/x.yaml``).
+BUILTIN_NEVER_DIRS: tuple[str, ...] = (
+    ".github", ".gitlab", ".circleci", ".buildkite", ".git", ".claude", ".codex", ".cursor",
+    "terraform", "infra", "infrastructure", "deploy", "k8s", "helm", "charts", "ansible",
+    "migrations", "alembic", "db/migrate",
+)
 BUILTIN_NEVER: tuple[str, ...] = (
-    ".github/*", "*/.github/*", ".gitlab-ci.yml", ".gitlab/*", ".circleci/*", ".buildkite/*", "Jenkinsfile",
+    ".gitlab-ci.yml", "Jenkinsfile",
     "azure-pipelines.yml", ".travis.yml", "bitbucket-pipelines.yml",
     "*.lock", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "go.sum", "Pipfile.lock", "poetry.lock",
     "uv.lock", "Cargo.lock", "Gemfile.lock", "composer.lock",
     ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.keystore", "id_rsa*", "id_ed25519*", ".npmrc", ".pypirc",
     "*secret*", "*credential*",
-    "terraform/*", "*/terraform/*", "*.tf", "*.tfvars", "infra/*", "infrastructure/*", "deploy/*", "k8s/*", "helm/*",
-    "charts/*", "ansible/*", "Dockerfile", "Dockerfile.*", "docker-compose*.yml", "docker-compose*.yaml",
-    "migrations/*", "*/migrations/*", "alembic/*", "db/migrate/*", "prisma/migrations/*",
-    ".git/*", ".gitmodules", ".gitattributes", "CODEOWNERS", "*/CODEOWNERS",
-    "AGENTS.md", "CLAUDE.md", ".claude/*", ".codex/*", ".cursorrules", ".cursor/*",
+    "*.tf", "*.tfvars", "Dockerfile", "Dockerfile.*", "docker-compose*.yml", "docker-compose*.yaml",
+    ".gitmodules", ".gitattributes", "CODEOWNERS",
+    "AGENTS.md", "CLAUDE.md", ".cursorrules",
     "docs/HOST_PINNED_PATHS.md",
     "src/execution/process/runner.py", "src/execution/process/managed.py", "src/execution/process/managed_launcher.py",
     "src/providers/codex_launch.py", "src/providers/codex_status_wrapper.py",
@@ -109,6 +115,29 @@ def parse_scope_amendment(value: Any, errors: list[str]) -> ScopeAmendmentPolicy
     )
 
 
+def normalize_path(path: str) -> str:
+    """A repository-relative path in one canonical spelling: NFC, no ``./`` prefix, no ``//``, no trailing ``/``."""
+
+    path = unicodedata.normalize("NFC", path)
+    while path.startswith("./"):
+        path = path[2:]
+    normalized = posixpath.normpath(path) if path else ""
+    return "" if normalized == "." else normalized
+
+
+def normalize_pattern(pattern: str) -> str:
+    """A policy glob in the same spelling as ``normalize_path`` (a trailing ``/`` is kept: it means "everything below")."""
+
+    pattern = unicodedata.normalize("NFC", pattern.strip())
+    trailing = pattern.endswith("/")
+    normalized = normalize_path(pattern)
+    return normalized + "/" if trailing and normalized else normalized
+
+
+def _fold(value: str) -> str:
+    return unicodedata.normalize("NFC", value).casefold()
+
+
 def _patterns(name: str, value: Any, errors: list[str], *, named: bool) -> tuple[str, ...]:
     if value is None:
         return ()
@@ -128,7 +157,13 @@ def _patterns(name: str, value: Any, errors: list[str], *, named: bool) -> tuple
                 errors.append(f"{name}: unknown rule {item!r} (known: {', '.join('@' + r for r in NAMED_RULES)})")
             out.append(item)
             continue
-        if item.startswith("/") or ".." in item.split("/") or "\\" in item or item.startswith("!"):
+        if ".." in item.split("/"):  # checked before normalising, which would collapse ``a/../b`` into ``b``
+            errors.append(f"{name}: {item!r} must be a safe repository-relative path or glob")
+            continue
+        item = normalize_pattern(item)
+        if not item or any(ord(char) < 32 or ord(char) == 127 for char in item):
+            errors.append(f"{name}: an empty or control-character pattern is not a repository path or glob")
+        elif item.startswith("/") or ".." in item.split("/") or "\\" in item or item.startswith("!"):
             errors.append(f"{name}: {item!r} must be a safe repository-relative path or glob")
         elif item in {"*", "**", "*/*", "**/*"}:
             errors.append(f"{name}: {item!r} matches everything; list narrower patterns")
@@ -160,11 +195,14 @@ class AmendmentDecision:
         return {path: decision.to_json() for path, decision in self.paths.items()}
 
 
-def pattern_matches(path: str, pattern: str) -> bool:
+def pattern_matches(path: str, pattern: str, *, fold: bool = False) -> bool:
     """A pattern with ``/`` is anchored at the repository root, one without matches the file name at any depth;
-    a trailing ``/`` means everything below that directory. ``*`` crosses ``/`` (the contract's glob rule)."""
+    a trailing ``/`` means everything below that directory. ``*`` crosses ``/`` (the contract's glob rule). Both sides
+    are normalised first (``./``, ``//``, Unicode); ``fold`` also ignores case (the deny comparisons)."""
 
-    path = posixpath.normpath(path)
+    path, pattern = normalize_path(path), normalize_pattern(pattern)
+    if fold:
+        path, pattern = _fold(path), _fold(pattern)
     if pattern.endswith("/"):
         pattern += "*"
     if "/" not in pattern:
@@ -172,8 +210,20 @@ def pattern_matches(path: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(path, pattern)
 
 
-def _any(path: str, patterns: Sequence[str]) -> str | None:
-    return next((pattern for pattern in patterns if pattern_matches(path, pattern)), None)
+def _any(path: str, patterns: Sequence[str], *, fold: bool = False) -> str | None:
+    return next((pattern for pattern in patterns if pattern_matches(path, pattern, fold=fold)), None)
+
+
+def _protected_dir(path: str) -> str | None:
+    """The built-in protected directory category ``path`` sits in, at any depth (case-insensitive), else ``None``."""
+
+    parts = _fold(normalize_path(path)).split("/")[:-1]  # directories only: a file named ``infra`` is not a directory
+    for category in BUILTIN_NEVER_DIRS:
+        wanted = category.split("/")
+        for start in range(len(parts) - len(wanted) + 1):
+            if parts[start:start + len(wanted)] == wanted:
+                return category
+    return None
 
 
 def _owned_dirs(owned: Sequence[str]) -> list[str]:
@@ -208,15 +258,24 @@ def decide_path(
 ) -> PathDecision:
     """What the policy says about one concrete path of one task."""
 
-    if path_matches(path, list(task.get("prohibited_files", ()))):  # the verifier's own rule
-        return PathDecision("deny", "prohibited_by_contract")
+    raw = path
+    path = normalize_path(path)
+    if not path or path.startswith(("/", "../")) or path == "..":
+        return PathDecision("deny", "unsafe_path")
+    prohibited = [str(pattern) for pattern in task.get("prohibited_files", ())]
+    if path_matches(raw, prohibited) or path_matches(path, prohibited) or _any(path, prohibited, fold=True):
+        return PathDecision("deny", "prohibited_by_contract")  # the verifier's own rule, and its case aliases
+    folded = _fold(path)
     for interface in task.get("frozen_interfaces", ()):
-        if path in interface.get("locations", ()):
+        if any(folded == _fold(normalize_path(str(location))) for location in interface.get("locations", ())):
             return PathDecision("deny", "frozen_interface")
-    configured = _any(path, policy.never)
+    configured = _any(path, policy.never, fold=True)
     if configured is not None:
         return PathDecision("deny", f"never:{configured}")
-    builtin = _any(path, BUILTIN_NEVER)
+    category = _protected_dir(path)
+    if category is not None:
+        return PathDecision("deny", f"never:{category}/")
+    builtin = _any(path, BUILTIN_NEVER, fold=True)
     if builtin is not None:
         return PathDecision("deny", f"never:{builtin}")
     owned = list(task.get("owned_files", ()))

@@ -296,7 +296,7 @@ class TruthSliceSupervisor:
                 durable = self.store.get_task(str(task["task_id"]))
             # Level-triggered intake: an owner's queued answer to a scope amendment becomes approved or denied, and the
             # task's effective owned_files are always the contract's plus what has been approved so far (durable).
-            self.store.reconcile_scope_amendments(str(task["task_id"]))
+            self._reconcile_amendments(contract_task)
             task = self._effective_task(contract_task)
             state = TaskState(durable["state"])
             if state in {TaskState.READY, TaskState.RUNNING, TaskState.SELF_TEST, TaskState.RETRYABLE}:
@@ -550,8 +550,11 @@ class TruthSliceSupervisor:
         if revision is not None:
             extra["operator_feedback"] = wrap_operator_feedback(revision)
         amendments = self.store.list_scope_amendments(task_id)
-        if amendments:
-            extra["scope_amendments"] = scope_amendment_context(amendments)
+        if amendments or self.scope_amendment_policy is not None:
+            # With the feature on, the packet always says so (the worker prompt keys off it); off, nothing changes.
+            extra["scope_amendments"] = scope_amendment_context(
+                amendments, enabled=self.scope_amendment_policy is not None
+            )
         context_target = self._task_artifacts(task_id) / execution_id / "context.json"
         recorded = self.store.get_artifact(f"context-{execution_id}")
         reuse = False
@@ -836,6 +839,28 @@ class TruthSliceSupervisor:
             return task
         return {**task, "owned_files": widen_owned_files(task["owned_files"], paths)}
 
+    def _reconcile_amendments(self, task: Mapping[str, Any]) -> None:
+        """Apply the owner's queued answers to scope amendments, re-checking at the moment of commitment (the answer may
+        be old): the feature must still be on, the task still waiting in SELF_TEST (enforced by the store), and the
+        *current* standing policy must still not deny the paths, caps included. A failed re-check denies the amendment
+        (``decided_by: policy``) instead of widening scope."""
+
+        task_id = str(task["task_id"])
+
+        def veto(row: Mapping[str, Any]) -> str | None:
+            policy = self.scope_amendment_policy
+            if policy is None:
+                return "void:scope_amendment_disabled"
+            earlier = [a for a in self.store.list_scope_amendments(task_id) if a["id"] < row["id"]]
+            approved = [path for a in earlier if a["status"] == "approved" for path in a["paths"]]
+            decision = decide_scope_amendment(
+                policy, {**task, "owned_files": widen_owned_files(task["owned_files"], approved)},
+                list(row["paths"]), amendments_so_far=len(earlier), approved_paths_so_far=len(set(approved)),
+            )
+            return str(decision.rule or decision.reason) if decision.outcome == "denied" else None
+
+        self.store.reconcile_scope_amendments(task_id, veto=veto)
+
     def _scope_amendment_gate(
         self, task: Mapping[str, Any], *, execution_id: str, worktree: Path, worker_output: WorkerOutput
     ) -> str | None:
@@ -845,17 +870,24 @@ class TruthSliceSupervisor:
         effective ``owned_files`` now cover it). A string: stop this run with that reason, the amendment waits for the
         owner (task stays ``SELF_TEST``) or was denied (task ``BLOCKED``). Every step is durable and idempotent, so a
         restart between any two of them resumes from the amendment row.
+
+        The amendment is bound to the candidate: the paths come from the diff of the *reported* ``head_sha`` against the
+        base, and only while the worktree's ``HEAD`` is that same commit. A worktree that drifted after the worker
+        finished records nothing here: verification then fails the report against the observed commit.
         """
 
         task_id = str(task["task_id"])
+        candidate = worker_output.head_sha
         amendment = self.store.get_scope_amendment(task_id, execution_id)
         if amendment is None:
             policy = self.scope_amendment_policy
-            if policy is None:
+            if policy is None or not candidate:
                 return None
+            if self.verifier._git(worktree, "rev-parse", "HEAD").strip() != candidate:
+                return None  # drift: the verifier fails the worker report; nothing is recorded for a different commit
             owned = list(task["owned_files"])
             outside = [
-                path for path in self.verifier.changed_files(worktree, str(task["base_sha"]))
+                path for path in self.verifier.changed_files(worktree, str(task["base_sha"]), candidate)
                 if not path_matches(path, owned)
             ]
             asked = worker_output.scope_amendment
@@ -871,7 +903,7 @@ class TruthSliceSupervisor:
                 approved_paths_so_far=len(self.store.approved_amendment_paths(task_id)),
             )
             amendment, _ = self.store.create_scope_amendment(
-                task_id, execution_id=execution_id, candidate_sha=worker_output.head_sha,
+                task_id, execution_id=execution_id, candidate_sha=candidate,
                 source="explicit" if matched else "implicit", paths=requested, unmatched=unmatched,
                 reason=asked["reason"] if asked else "the candidate edits files outside owned_files",
                 outcome="pending" if decision.outcome == "owner" else decision.outcome,
@@ -880,7 +912,7 @@ class TruthSliceSupervisor:
             )
         if amendment["status"] == "pending":
             # An answer may have been queued after this pass began; apply it now rather than waiting for the next one.
-            self.store.reconcile_scope_amendments(task_id)
+            self._reconcile_amendments(task)
             amendment = self.store.get_scope_amendment(task_id, execution_id) or amendment
         if amendment["status"] == "pending":
             return "scope_amendment_pending"

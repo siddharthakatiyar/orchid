@@ -14,3 +14,9 @@ def denies_sprawl(job):
     """Switched on, but the file is on the policy's never list: denied, so nothing is integrated."""
 
     return run_mock(job, scope_amendment_policy=ScopeAmendmentPolicy(never=(SPRAWL_PATH,)))
+
+
+def approves_literal_bracket_file(job):
+    """The out-of-contract edit is the literal file ``docs/notes[1].md`` (glob metacharacters in the name)."""
+
+    return run_mock(job, scope_amendment_policy=ScopeAmendmentPolicy(auto_approve=("@docs",)))

@@ -4,6 +4,7 @@
   "title": "Orchid Execution API v1",
   "description": "Draft contract for the Orchid Execution API (PLATFORM_ROADMAP.md 3.2 A). One file covers every document shape; `kind` is the discriminator. Implemented by `orchidctl … --json` and by the loopback HTTP server `orchidctl serve` (docs/EXECUTION_API.md). Status: v1.",
   "$comment": "All HTTP surfaces and every error share one schema_version const. Paths are repository-relative and always use forward slashes. Timestamps are UTC ISO-8601 with a trailing Z. All objects are closed (additionalProperties: false) except the trailer map, whose keys are chosen by the operator.",
+  "x-forward-compatibility": "Forward compatibility (docs/SCOPE_AMENDMENTS.md): this schema closes every object, so it describes what Orchid emits today, not what a consumer may reject. Consumers MUST ignore unknown event types and MUST ignore unknown optional fields in any document Orchid sends; only requests (what Orchid accepts) are closed. Orchid adds an output-only event type or optional field to a project only after that project opted into the feature that produces it: the three scope_amendment_* event types, `approval_required` and the `reason_code` values `scope_amendment_required` and `scope_amendment_denied` appear only for projects whose standing policy has a `scope_amendment` section.",
   "oneOf": [
     { "$ref": "#/$defs/task_submission" },
     { "$ref": "#/$defs/task" },
@@ -724,7 +725,7 @@
             "scope_amendment_approved",
             "scope_amendment_denied"
           ],
-          "description": "The event types listed in PLATFORM_ROADMAP.md 3.2 A, plus the three scope-amendment events (docs/SCOPE_AMENDMENTS.md), added to this output-only enum additively."
+          "description": "The event types listed in PLATFORM_ROADMAP.md 3.2 A, plus the three scope-amendment events (docs/SCOPE_AMENDMENTS.md), added to this output-only enum additively and emitted only for projects that opted into `scope_amendment`. Consumers MUST ignore event types they do not know (see `x-forward-compatibility`)."
         },
         "task_id": { "$ref": "#/$defs/task_id" },
         "timestamp": { "$ref": "#/$defs/timestamp" },

@@ -25,7 +25,7 @@ code.
   intake the supervisor applies; approval widens `owned_files` durably (migration `0008`, the stored contract is untouched)
   and the gate continues, denial blocks with a clear reason. Every request and decision is a durable event
   (`scope_amendment_requested` / `_approved` / `_denied`, with who decided) on `/v1/events` and `orchidctl events`, and
-  `orchid bench` reports them apart from unscoped edits. Contract change is additive in v1: three output-only event types,
+  `orchid bench` reports them apart from unscoped edits. Review hardening: one NUL-delimited, rename-safe diff for the gate and the verifier, a case- and nesting-proof `never` floor, amendments bound to the candidate sha, approvals re-checked against the task state and current policy when committed, the T3 prompt only when enabled, exact-path bench comparison. Contract change is additive in v1 (consumers MUST ignore unknown event types and optional fields; emitted only for opted-in projects): three output-only event types,
   an optional `reason_code` on `approval_required`, new examples and `validate_examples.py` coverage. Off unless the policy
   has the section.
 - Per-task dollar budget (roadmap Phase 2; [docs/BUDGET.md](docs/BUDGET.md)): the submission's `budget.usd`, capped by the

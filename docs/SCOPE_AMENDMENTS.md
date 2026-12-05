@@ -34,6 +34,14 @@ against those files; a pattern that matches none is recorded in `unmatched` and 
 fails the scope check. Files under `prohibited_files` and the `frozen_interfaces` locations can be requested but are always
 denied. The amendment is decided **before** the candidate's gates run, so the gates see the widened scope.
 
+**One diff, bound to the candidate.** "Files the candidate edits" is one NUL-delimited, rename-safe tree diff
+(`git diff --name-only -z --no-renames <base> <head>`, `DeterministicVerifier.changed_files`), shared by the amendment gate
+and the verifier's scope, prohibited and frozen-interface checks. A rename is a delete of the source plus an add of the
+destination, so the source can never escape a check, and names are verbatim (no Git quoting of `café.md`). The amendment's
+paths come from the diff of the *reported* `head_sha` and are recorded with that `candidate_sha`; if the worktree's `HEAD`
+is not that commit (drift after the worker finished) nothing is recorded and verification fails the report against the
+observed commit.
+
 ## The decision
 
 The policy section (`orchidctl policy set`, [POLICY.md](POLICY.md)):
@@ -60,11 +68,21 @@ Named rules: `@docs` (under `docs/` or `doc/`, or a top-level `README*`/`CHANGEL
 `@same_directory` (the directory of an owned file or pattern), `@tests_next_to_owned` (a test-named file in an owned
 directory, in a `tests`/`test`/`__tests__`/`spec` directory beneath one, or in the top-level `tests/` or `test/`).
 A glob with a `/` is anchored at the repository root; one without matches the file name at any depth; `*` crosses `/`.
+Paths and patterns are normalised before they are compared (`./` prefixes, `//`, trailing `/`, Unicode NFC); a pattern with
+`..`, a backslash, a control character or nothing left after normalising is a policy error, and the stored policy holds the
+normalised spelling (`./docs/private/*` is saved and enforced as `docs/private/*`).
 
 **Order, per path:** `prohibited_files` (`prohibited_by_contract`) → frozen interface location (`frozen_interface`) →
 `never` (yours, then the built-in floor; `never:<pattern>`) → `auto_approve` (`auto_approve:<rule>`) → owner. The caps are
 checked first. A request is all-or-nothing: **one denied path denies the amendment; every path approved approves it;
 otherwise the owner sees the whole set.**
+
+**The `never` comparisons ignore case and Unicode form** (a case-insensitive checkout makes `docs/host_pinned_paths.md` the
+same file as `docs/HOST_PINNED_PATHS.md`), and the protected **directory categories** are matched **at any depth**:
+`.github`, `.gitlab`, `.circleci`, `.buildkite`, `.git`, `.claude`, `.codex`, `.cursor`, `terraform`, `infra`,
+`infrastructure`, `deploy`, `k8s`, `helm`, `charts`, `ansible`, `migrations`, `alembic`, `db/migrate`
+(`policy.scope_amendment.BUILTIN_NEVER_DIRS`): `docs/infra/settings.yaml` and `pkg/.claude/settings.json` are denied like
+`infra/settings.yaml`. `prohibited_files` and frozen-interface locations are compared the same way.
 
 **Built-in `never` floor** (always on, whatever the owner writes): CI and release pipelines (`.github/`, GitLab, CircleCI,
 Jenkinsfile ...), lockfiles (`*.lock`, `package-lock.json`, `go.sum` ...), secrets (`.env*`, `*.pem`, `*.key`,
@@ -72,7 +90,7 @@ Jenkinsfile ...), lockfiles (`*.lock`, `package-lock.json`, `go.sum` ...), secre
 files ...), database migrations (`migrations/`, `db/migrate/` ...), git internals and `CODEOWNERS`, agent instruction files
 (`AGENTS.md`, `CLAUDE.md`, `.claude/`: a prompt-injection vector), and Orchid's host-pinned files
 ([HOST_PINNED_PATHS.md](HOST_PINNED_PATHS.md): the listed ten, plus `docs/HOST_PINNED_PATHS.md`, `runner.py`, `managed.py`
-and `managed_launcher.py`). The list is `policy.scope_amendment.BUILTIN_NEVER`.
+and `managed_launcher.py`). The file patterns are `policy.scope_amendment.BUILTIN_NEVER`, the directories `BUILTIN_NEVER_DIRS`.
 
 ## Owner decisions
 
@@ -92,6 +110,12 @@ A request the policy neither approves nor denies waits for the owner:
   event, answers `accepted: true, status: "pending"` and changes nothing else. The supervisor reconciles it at the top of its
   next pass (`StateStore.reconcile_scope_amendments`): the row becomes `approved` or `denied` (`decided_by: operator`) with
   the matching event, in one transaction.
+- **The approval is re-checked when the supervisor commits it**, not when it was queued: the feature must still be on, the
+  task still in `SELF_TEST` (a cancelled or stopped task is never widened), and the **current** standing policy must still
+  not deny the paths (`never`, floor, prohibited, frozen, caps). If not, the supervisor records the amendment as `denied`
+  (`decided_by: policy`, rule `void:task_cancelled`, `void:scope_amendment_disabled` or the vetoing `never:...` rule), widens
+  nothing, and the task blocks (when it still waits). A replay of the approving key then answers `accepted: false`,
+  `status: "refused"` with the reason, never `applied`.
 - **Approval** widens the task's effective `owned_files` durably and the gate runs with it: review, integration, `DONE`.
   **Rejection blocks** the task with `scope_amendment_denied: <paths> (owner)`; the owner then decides: `retry` (a new
   attempt, which is told what was denied and approved, and may ask again, narrower) or `revise` with feedback. The other
@@ -127,12 +151,19 @@ types (additive in v1): `scope_amendment_requested`, `scope_amendment_approved`,
 `decision_reason?`. `approval_required` (already in the schema) is now emitted, with the new optional `reason_code`.
 A denial also appears as `blocked` with `reason_code: "scope_amendment_denied"`.
 
+**Compatibility with strict v1 consumers.** The v1 schema closes its objects, so a consumer that validates events strictly
+rejects an unknown event type or field. The rule, stated in `contracts/README.md` and as `x-forward-compatibility` in the
+schema: **consumers MUST ignore unknown event types and unknown optional fields**, and **Orchid only emits these additions
+for projects that opted into `scope_amendment`**. A project without the policy section sees none of them, so enabling the
+feature is the moment a consumer must tolerate them. (F.R.I.D.A.Y.'s `validate_event` only checks the envelope and notes an
+unknown type once, so it already complies.)
+
 ## `orchid bench`
 
 Scoring used to count every file outside the spec's `owned_files` as an unscoped edit (zero tolerance). With amendments the
 result row adds `amended_files` (integrated files outside the original contract that an *approved* amendment covers; not
 counted as unscoped), `amendments_requested`, `amendments_approved` and `amendments_denied`; the report adds a line and an
-`amended` column, and the overall block `tasks_with_amended_files`. A file the policy or owner denied is not integrated, and a
+`amended` column, and the overall block `tasks_with_amended_files`. Approved paths are compared by exact membership, not as globs, so a literal `docs/notes[1].md` counts as amended. A file the policy or owner denied is not integrated, and a
 prohibited file is never amendable, so `unscoped_integrated` still means "an edit nobody decided on was integrated". The mock
 engine takes `run_mock(job, scope_amendment_policy=...)` for this; the shipped `mock` engine runs with no policy, as before.
 

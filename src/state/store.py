@@ -2397,14 +2397,21 @@ class StateStore:
             conn.close()
 
     def _amendment_receipt(self, task_state: str, row: Mapping[str, Any], event_sequence: int) -> dict[str, Any]:
-        applied = row["status"] != "pending"
-        decided = "approved" if row["status"] == "approved" else "denied"
-        return {
-            "accepted": True, "status": "applied" if applied else "pending", "state": task_state,
-            "reason": f"scope amendment {row['id']} {decided} by the owner" if applied else
-            "decision queued; the supervisor will apply it",
-            "event_sequence": event_sequence,
-        }
+        """The receipt of the owner's queued answer. ``applied`` only when the amendment ended as the owner asked: an
+        approval the supervisor could not honour (the task was cancelled or left SELF_TEST, the feature was switched off,
+        or the current policy now denies the path) is ``refused``, never ``applied``: it widened nothing."""
+
+        if row["status"] == "pending":
+            return {"accepted": True, "status": "pending", "state": task_state,
+                    "reason": "decision queued; the supervisor will apply it", "event_sequence": event_sequence}
+        wanted = "approved" if row["owner_decision"] == "approve" else "denied"
+        if row["status"] == wanted:
+            return {"accepted": True, "status": "applied", "state": task_state,
+                    "reason": f"scope amendment {row['id']} {wanted} by the owner", "event_sequence": event_sequence}
+        why = str(row["decision_rule"] or row["decision_reason"] or "no longer applicable")
+        return {"accepted": False, "status": "refused", "state": task_state,
+                "reason": f"scope amendment {row['id']} was not approved: the owner's approval was not applied ({why})"[:2000],
+                "event_sequence": event_sequence}
 
     def request_scope_amendment_decision(
         self, task_id: str, *, gate: str, decision: str, idempotency_key: str, request_sha256: str,
@@ -2426,9 +2433,9 @@ class StateStore:
             state = self._parse_state(task["state"])
             replay = self._ledger_replay(conn, task_id, idempotency_key, request_sha256)
             suffix = gate[len(self.SCOPE_GATE_PREFIX):]
-            row = conn.execute(
+            row = conn.execute(  # ASCII digits only: ``str.isdigit`` accepts ``²``, which ``int`` then rejects
                 "SELECT * FROM scope_amendments WHERE task_id = ? AND id = ?",
-                (task_id, int(suffix) if suffix.isdigit() else -1),
+                (task_id, int(suffix) if re.fullmatch(r"[0-9]{1,15}", suffix) else -1),
             ).fetchone()
             if replay is not None:
                 current = self._amendment_receipt(task["state"], dict(row), replay["event_sequence"]) if row else replay
@@ -2464,10 +2471,26 @@ class StateStore:
 
         return self._write(operation)
 
-    def reconcile_scope_amendments(self, task_id: str, *, actor: str = "supervisor") -> list[dict[str, Any]]:
+    def reconcile_scope_amendments(
+        self, task_id: str, *, veto: Callable[[Mapping[str, Any]], str | None] | None = None,
+        actor: str = "supervisor",
+    ) -> list[dict[str, Any]]:
         """Apply every queued owner decision of ``task_id`` (``pending`` -> ``approved``/``denied``), oldest first, with
         the ``scope_amendment_approved``/``scope_amendment_denied`` event in the same transaction. Idempotent: a row
-        that is no longer pending is skipped, so a restart or a second pass changes nothing."""
+        that is no longer pending is skipped, so a restart or a second pass changes nothing.
+
+        An approval is a *request to widen scope*, so it is re-checked at the moment it would be committed (the owner's
+        answer may have been queued long before this pass): it only widens when the task is still in ``SELF_TEST``
+        (a cancelled, stopped or otherwise moved-on task is never widened) and ``veto(row)`` returns ``None``. ``veto``
+        is the supervisor's: it re-evaluates the *current* standing policy (feature still on, ``never`` list, floor,
+        prohibited and frozen paths). Otherwise the row is **denied** by the supervisor (``decided_by: policy``, rule
+        ``void:...`` or the vetoing rule) and nothing widens. A rejection is always applied."""
+
+        queued = [
+            row for row in self.list_scope_amendments(task_id)
+            if row["status"] == "pending" and row["owner_decision"] is not None
+        ]
+        vetoes = {row["id"]: veto(row) for row in queued} if veto is not None and queued else {}
 
         def operation(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             rows = conn.execute(
@@ -2478,23 +2501,36 @@ class StateStore:
             for row in rows:
                 task = self._task_row(conn, task_id)
                 state = self._parse_state(task["state"])
-                approved = row["owner_decision"] == "approve"
+                asked_approve = row["owner_decision"] == "approve"
+                refusal = None
+                if asked_approve:
+                    if state is not TaskState.SELF_TEST:
+                        refusal = f"void:task_{state.value.lower()}"
+                    elif vetoes.get(row["id"]) is not None:
+                        refusal = str(vetoes[row["id"]])
+                approved = asked_approve and refusal is None
                 now = _utc_now()
-                note = row["owner_reason"] or ("approved by the owner" if approved else "rejected by the owner")
+                if refusal is not None:
+                    note = f"the owner's approval was not applied: {refusal}"
+                    by, rule = "policy", refusal
+                else:
+                    note = row["owner_reason"] or ("approved by the owner" if approved else "rejected by the owner")
+                    by, rule = "operator", "owner"
                 conn.execute(
-                    "UPDATE scope_amendments SET status = ?, decided_by = 'operator', decision_rule = 'owner',"
+                    "UPDATE scope_amendments SET status = ?, decided_by = ?, decision_rule = ?,"
                     " decision_reason = ?, decided_at = ? WHERE id = ?",
-                    ("approved" if approved else "denied", note[:2000], now, row["id"]),
+                    ("approved" if approved else "denied", by, rule, note[:2000], now, row["id"]),
                 )
                 details = {"amendment_id": row["id"], "paths": _json_from_db(row["paths_json"]), "source": row["source"],
-                           "decided_by": "owner", "rule": "owner", "decision_reason": note[:2000]}
+                           "decided_by": "owner" if by == "operator" else "policy", "rule": rule,
+                           "decision_reason": note[:2000]}
                 if row["reason"]:
                     details["reason"] = row["reason"]
                 self._append_event(
                     conn, task_id=task_id,
                     event_type="scope_amendment_approved" if approved else "scope_amendment_denied",
-                    from_state=state, to_state=state, actor="operator", evidence=self._task_evidence(task),
-                    details=details,
+                    from_state=state, to_state=state, actor="operator" if by == "operator" else "supervisor",
+                    evidence=self._task_evidence(task), details=details,
                 )
                 resolved.append({"id": row["id"], "status": "approved" if approved else "denied"})
             return resolved

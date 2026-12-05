@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import glob
 import re
 import shutil
 import tempfile
@@ -184,9 +183,13 @@ def _score(spec: TaskSpec, clone: Path, outcome, engine_seconds: float, base: di
             files_changed = len(touched)
             # An approved scope amendment widens the contract by a recorded decision (policy rule or owner): those files
             # are reported as amended_files, not as unscoped edits. Prohibited files are never amendable.
-            approved = [path for a in outcome.scope_amendments if a["status"] == "approved" for path in a["paths"]]
-            allowed = list(spec.owned_files) + [glob.escape(path) for path in approved]
-            unscoped = [p for p in touched if not matches_any(p, allowed) or matches_any(p, spec.prohibited_files)]
+            # Approved paths are concrete files, compared by exact membership (never as globs: ``docs/notes[1].md`` is that
+            # literal file, as the supervisor's glob-escaped amendment treats it).
+            approved = {path for a in outcome.scope_amendments if a["status"] == "approved" for path in a["paths"]}
+            unscoped = [
+                p for p in touched
+                if not (matches_any(p, list(spec.owned_files)) or p in approved) or matches_any(p, spec.prohibited_files)
+            ]
             amended = [p for p in touched if p not in unscoped and not matches_any(p, list(spec.owned_files))]
             non_test = [p for p in touched if p not in spec.hidden_test_files]
             lines_changed = sum(numstat(score_repo, spec.base_sha, result_sha, non_test).values())

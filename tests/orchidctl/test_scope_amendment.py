@@ -54,14 +54,19 @@ def policy(rig: Rig, **scope: Any) -> None:
         "max_runtime_seconds": 1800, "scope_amendment": scope})
 
 
-def worker(rig: Rig, writes: dict[str, str], amendment: dict[str, Any] | None = None) -> None:
-    """The mock worker also edits ``writes`` (outside the fixture's owned_files) and may report a scope_amendment."""
+def worker(
+    rig: Rig, writes: dict[str, str], amendment: dict[str, Any] | None = None, before_add: list[list[str]] | None = None
+) -> None:
+    """The mock worker also edits ``writes`` (outside the fixture's owned_files) and may report a scope_amendment;
+    ``before_add`` are extra git commands run before the worker stages its files (for example a ``git mv``)."""
 
     plan = copy.deepcopy(rig.fixture.worker_plan)
     plan["writes"].update(writes)
-    for command in plan["commands"]:
+    for index, command in enumerate(plan["commands"]):
         if command["command"][:2] == ["git", "add"]:
             command["command"] += list(writes)
+            plan["commands"][index:index] = [{"command": argv} for argv in (before_add or [])]
+            break
     if amendment is not None:
         plan["scope_amendment"] = amendment
     rig.options = lambda ctx, project_id: {
@@ -505,3 +510,269 @@ def test_worker_output_scope_amendment_is_optional_additive_and_validated() -> N
             validate_worker_output({**base, "scope_amendment": bad})
     with pytest.raises(ContractValidationError):  # a reviewer cannot widen anything
         validate_worker_output({**base, "role": "review", "status": "completed", "scope_amendment": {"paths": ["a"], "reason": "r"}})
+
+
+# =====================================================================================================================
+# Review blockers of PR #22 (each test below fails on 4820fdf)
+# =====================================================================================================================
+def amendment_rows(ctx: Any) -> list[dict[str, Any]]:
+    return ctx.store.list_scope_amendments(TASK)
+
+
+# --- 1. one NUL-delimited, rename-safe diff for the gate and the verifier ------------------------------------------------
+def test_a_rename_cannot_hide_its_source_from_the_scope_checks(rig: Rig) -> None:
+    # README.md is prohibited and a frozen interface. Renaming it into docs/ used to be reported as the destination only.
+    policy(rig, auto_approve=["@docs"])
+    worker(rig, {"docs/keep.md": "x\n"}, before_add=[["git", "mv", "README.md", "docs/README.md"]])
+    submit(rig)
+    loop(rig).tick()
+    (row,) = amendment_rows(rig.ctx)
+    assert "README.md" in row["paths"] and "docs/README.md" in row["paths"]  # both ends of the rename
+    assert row["status"] == "denied" and row["decision_rule"] == "prohibited_by_contract"
+    assert state(rig.ctx)["state"] == "BLOCKED" and integrated(rig) == set()
+
+
+def test_a_quoted_filename_is_judged_by_its_real_name(rig: Rig) -> None:
+    name = "docs/caf\u00e9.md"  # `git diff --name-only` quotes this unless the diff is NUL-delimited
+    policy(rig, auto_approve=["@docs"], never=[name])
+    worker(rig, {name: "x\n"})
+    submit(rig)
+    loop(rig).tick()
+    (row,) = amendment_rows(rig.ctx)
+    assert row["paths"] == [name]
+    assert row["status"] == "denied" and row["decision_rule"] == f"never:{name}"
+
+
+def test_the_verifier_and_the_gate_share_one_diff(rig: Rig, tmp_path: Path) -> None:
+    import subprocess
+
+    from supervisor.verification import DeterministicVerifier
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run = lambda *argv: subprocess.run(["git", "-C", str(repo), *argv], check=True, capture_output=True, text=True).stdout
+    run("init", "-q", "-b", "main")
+    run("config", "user.email", "t@example.invalid")
+    run("config", "user.name", "t")
+    (repo / "old.txt").write_text("line one\nline two\nline three\n")
+    run("add", "old.txt")
+    run("commit", "-q", "-m", "base")
+    base = run("rev-parse", "HEAD").strip()
+    (repo / "docs").mkdir()
+    run("mv", "old.txt", "docs/new.txt")
+    (repo / "docs" / "caf\u00e9\nbar.md").write_text("x\n")  # a newline in the name must not split it
+    run("add", "-A")
+    run("commit", "-q", "-m", "change")
+    head = run("rev-parse", "HEAD").strip()
+    verifier = DeterministicVerifier.__new__(DeterministicVerifier)
+    assert verifier.changed_files(repo, base, head) == ("docs/caf\u00e9\nbar.md", "docs/new.txt", "old.txt")
+
+
+# --- 2. the deny floor and the policy patterns ------------------------------------------------------------------------------
+def test_the_never_floor_survives_case_aliases_nesting_and_dot_slash() -> None:
+    from policy.scope_amendment import ScopeAmendmentPolicy, decide_path, parse_scope_amendment
+
+    task = {"owned_files": ["src/*.py"], "prohibited_files": [], "frozen_interfaces": []}
+    rules = ScopeAmendmentPolicy(auto_approve=("@docs", "docs/*", "./docs/*"))
+    for path in ("docs/host_pinned_paths.md", "Docs/HOST_PINNED_PATHS.md", "./docs/HOST_PINNED_PATHS.md",
+                 "docs/infra/settings.yaml", "docs/.claude/settings.json", "pkg/.github/workflows/ci.yml",
+                 "docs/sub/terraform/main.tf", "app/db/migrate/001.rb", "docs/Migrations/0001.sql", "docs/agents.md",
+                 "docs/CLAUDE.MD", "docs/ENV/.Env", "SRC/EXECUTION/PROCESS/RUNNER.PY"):
+        assert decide_path(rules, task, path).status == "deny", path
+    assert decide_path(rules, task, "docs/guide.md").status == "approve"  # the floor is not a blanket
+    assert decide_path(rules, task, "docs/infrastructure-notes.md").status == "approve"  # a file, not the directory
+
+    errors: list[str] = []
+    parsed = parse_scope_amendment({"never": ["./docs/private/*", "docs//Secret/"], "auto_approve": ["./docs/*"]}, errors)
+    assert errors == [] and parsed is not None
+    assert parsed.never == ("docs/private/*", "docs/Secret/") and parsed.auto_approve == ("docs/*",)
+    assert decide_path(parsed, task, "docs/private/notes.md").rule == "never:docs/private/*"
+    assert decide_path(parsed, task, "DOCS/PRIVATE/notes.md").status == "deny"
+    assert decide_path(parsed, task, "docs/secret/x.md").status == "deny"
+
+    for bad in (["docs/../x"], ["a/../../x"], ["docs\\x"], ["\u0000"], ["do\ncs"], ["./"], ["."]):
+        errors = []
+        parse_scope_amendment({"never": bad}, errors)
+        assert errors, bad
+
+
+# --- 3. bound to the candidate -----------------------------------------------------------------------------------------------
+def test_worktree_drift_after_the_worker_finished_records_nothing(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    from supervisor.supervisor import TruthSliceSupervisor
+
+    policy(rig, auto_approve=["@docs"])
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    original = TruthSliceSupervisor._scope_amendment_gate
+
+    def drifting(self: Any, task: Any, *, execution_id: str, worktree: Path, worker_output: Any) -> Any:
+        # after the report was written, the worktree moves to a different commit that adds another file
+        git = lambda *argv: subprocess.run(["git", "-C", str(worktree), *argv], check=True, capture_output=True)
+        (worktree / "docs").mkdir(exist_ok=True)
+        (worktree / "docs" / "drift.md").write_text("not the candidate\n")
+        git("add", "docs/drift.md")
+        git("commit", "-q", "-m", "drift")
+        return original(self, task, execution_id=execution_id, worktree=worktree, worker_output=worker_output)
+
+    monkeypatch.setattr(TruthSliceSupervisor, "_scope_amendment_gate", drifting)
+    loop(rig).tick()
+    assert amendment_rows(rig.ctx) == []  # nothing is recorded for a commit the worker never reported
+    assert events(rig.ctx, "scope_amendment_requested", "scope_amendment_approved") == []
+    assert state(rig.ctx)["state"] != "DONE" and "docs/drift.md" not in integrated(rig)
+
+
+def test_an_amendment_records_the_paths_of_its_candidate_sha(rig: Rig) -> None:
+    policy(rig, auto_approve=["@docs"])
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    loop(rig).tick()
+    import subprocess
+    (row,) = amendment_rows(rig.ctx)
+    project = rig.ctx.store.get_project(state(rig.ctx)["project_id"])
+    # the candidate sha is a real commit whose diff against the base is exactly the recorded paths plus owned edits
+    diff = subprocess.run(["git", "-C", project["repo_path"], "diff", "--name-only", rig.fixture.base_sha, row["candidate_sha"]],
+                          capture_output=True, text=True, check=True).stdout.split()
+    assert DOCS in diff and set(row["paths"]) <= set(diff)
+
+
+# --- 4. an approval is re-checked when it is committed -----------------------------------------------------------------------
+def test_a_queued_approval_does_not_outlive_a_policy_that_now_denies_the_path(rig: Rig) -> None:
+    policy(rig)  # feature on, nothing auto-approved: the owner decides
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    runner = loop(rig)
+    runner.tick()
+    gate = gate_of(rig.ctx)
+    policy(rig, never=["docs/*"])  # the owner tightens the policy while the gate waits
+    receipt = decision(rig.ctx, gate, "approve", key="late")
+    assert receipt["accepted"] and receipt["status"] == "pending"
+    runner.tick()
+    assert rig.ctx.store.approved_amendment_paths(TASK) == []
+    (row,) = amendment_rows(rig.ctx)
+    assert row["status"] == "denied" and row["decided_by"] == "policy" and row["decision_rule"] == "never:docs/*"
+    task = state(rig.ctx)
+    assert task["state"] == "BLOCKED" and "scope_amendment_denied" in task["state_reason"] and integrated(rig) == set()
+    replay = decision(rig.ctx, gate, "approve", key="late")
+    assert replay["accepted"] is False and replay["status"] == "refused" and "not applied" in replay["reason"]
+
+
+def test_a_queued_approval_does_not_widen_a_cancelled_task(rig: Rig) -> None:
+    policy(rig)
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    runner = loop(rig)
+    runner.tick()
+    gate = gate_of(rig.ctx)
+    assert decision(rig.ctx, gate, "approve", key="a-1")["status"] == "pending"
+    service.cancel(rig.ctx, TASK, idempotency_key="c-1")  # both queued before the supervisor's next pass
+    runner.tick()
+    assert state(rig.ctx)["state"] == "CANCELLED"
+    assert rig.ctx.store.approved_amendment_paths(TASK) == []  # a cancelled task is never widened
+    (row,) = amendment_rows(rig.ctx)
+    assert row["status"] == "denied" and row["decision_rule"].startswith("void:")
+    replay = decision(rig.ctx, gate, "approve", key="a-1")
+    assert replay["status"] != "applied" and replay["accepted"] is False
+    assert events(rig.ctx, "scope_amendment_approved") == []
+
+
+def test_a_queued_approval_after_the_feature_was_switched_off_widens_nothing(rig: Rig) -> None:
+    policy(rig)
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    runner = loop(rig)
+    runner.tick()
+    gate = gate_of(rig.ctx)
+    command = shlex.join(rig.fixture.ticket["required_tests"][0]["command"])
+    service.policy_set(rig.ctx, PROJECT, {  # no scope_amendment section any more
+        "allowed_engines": ["codex_cli"], "allowed_providers": ["openai_primary"], "test_commands": [command],
+        "max_runtime_seconds": 1800})
+    assert decision(rig.ctx, gate, "approve", key="off")["accepted"]
+    runner.tick()
+    assert rig.ctx.store.approved_amendment_paths(TASK) == [] and state(rig.ctx)["state"] != "DONE"
+    assert amendment_rows(rig.ctx)[0]["decision_rule"] == "void:scope_amendment_disabled"
+
+
+# --- 5. the worker prompt only mentions amendments when they apply -------------------------------------------------------------
+def _t3_prompt(tmp_path: Path, role: str, context_packet: dict[str, Any]) -> str:
+    from contracts import ProviderRequest, WorkerInput
+    from providers.t3_adapter import build_t3_prompt
+
+    worktree = tmp_path / f"wt-{role}"
+    worktree.mkdir(exist_ok=True)
+    task = {"task_id": "T-1", "owned_files": ["a.py"], "prohibited_files": [], "acceptance_criteria": [],
+            "required_tests": []}
+    worker_input = WorkerInput(
+        execution_id="e-1", task=task, repository_path=tmp_path, worktree_path=worktree, context_packet=context_packet,
+        permitted_tools=(), timeout_seconds=10, maximum_attempts=1, role=role, input_sha="a" * 40,
+        candidate_sha="b" * 40 if role == "review" else None)
+    return build_t3_prompt(ProviderRequest("invoke-1", worker_input, "t3"))
+
+
+def test_the_t3_prompt_offers_amendments_only_when_enabled_and_only_to_implementers(tmp_path: Path) -> None:
+    on = {"scope_amendments": {"kind": "scope_amendments", "enabled": True, "approved": [], "denied": []}}
+    assert "scope_amendment" in _t3_prompt(tmp_path, "implement", on)
+    assert "scope_amendment" in _t3_prompt(tmp_path, "revise", on)
+    assert "scope_amendment" not in _t3_prompt(tmp_path, "review", on)  # a review report would be rejected
+    assert "scope_amendment" not in _t3_prompt(tmp_path, "implement", {})  # the project did not opt in
+    assert "scope_amendment" not in _t3_prompt(
+        tmp_path, "implement", {"scope_amendments": {"kind": "scope_amendments", "enabled": False}})
+
+
+def _first_context_packet(ctx: Any) -> dict[str, Any]:
+    artifact = next(a for a in ctx.store.list_artifacts(TASK) if a["kind"] == "context_manifest")
+    return json.loads(Path(artifact["path"]).read_text())
+
+
+def test_the_context_packet_announces_amendments_only_for_opted_in_projects(rig: Rig) -> None:
+    policy(rig, auto_approve=["@docs"])
+    submit(rig)
+    loop(rig).tick()
+    assert _first_context_packet(rig.ctx)["scope_amendments"]["enabled"] is True  # what the T3 prompt keys off
+
+
+def test_the_context_packet_is_unchanged_for_a_project_that_did_not_opt_in(rig: Rig) -> None:
+    command = shlex.join(rig.fixture.ticket["required_tests"][0]["command"])
+    service.policy_set(rig.ctx, PROJECT, {
+        "allowed_engines": ["codex_cli"], "allowed_providers": ["openai_primary"], "test_commands": [command],
+        "max_runtime_seconds": 1800})
+    submit(rig)
+    loop(rig).tick()
+    assert "scope_amendments" not in _first_context_packet(rig.ctx)
+
+
+# --- 6. contract compatibility ---------------------------------------------------------------------------------------------------
+def test_a_project_that_did_not_opt_in_sees_only_the_v1_event_vocabulary(rig: Rig) -> None:
+    command = shlex.join(rig.fixture.ticket["required_tests"][0]["command"])
+    service.policy_set(rig.ctx, PROJECT, {
+        "allowed_engines": ["codex_cli"], "allowed_providers": ["openai_primary"], "test_commands": [command],
+        "max_runtime_seconds": 1800})
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "ignored"})
+    submit(rig)
+    loop(rig).tick()
+    seen = {e["type"] for e in events(rig.ctx)}
+    assert seen <= {"accepted", "state_changed", "gate_result", "artifact", "cost", "done", "blocked", "failed"}, seen
+    assert all("reason_code" not in e["payload"] or e["payload"]["reason_code"] != "scope_amendment_denied" for e in events(rig.ctx))
+
+
+def test_the_contract_states_the_forward_compatibility_rule() -> None:
+    root = Path(__file__).resolve().parents[2]
+    schema = json.loads((root / "contracts" / "execution-api.v1.json").read_text())
+    rule = schema["x-forward-compatibility"]
+    assert "MUST ignore unknown event types" in rule and "MUST ignore unknown optional fields" in rule
+    assert "scope_amendment" in rule  # and says when the additions can appear
+    readme = (root / "contracts" / "README.md").read_text()
+    assert "MUST ignore unknown event types" in readme and "opted in" in readme
+    assert "MUST ignore unknown event types" in (root / "docs" / "SCOPE_AMENDMENTS.md").read_text()
+
+
+# --- 8. nit: gate ids are ASCII digits ------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("suffix", ["\u00b2", "\u0663", "1\u00b2", "", " 1", "-1", "1e3"])
+def test_a_malformed_gate_id_is_refused_not_a_server_error(rig: Rig, suffix: str) -> None:
+    policy(rig)
+    worker(rig, {DOCS: "notes\n"})
+    submit(rig)
+    loop(rig).tick()
+    result = decision(rig.ctx, f"scope_amendment:{suffix}", "approve", key="bad")
+    assert result["accepted"] is False and result["status"] == "refused"

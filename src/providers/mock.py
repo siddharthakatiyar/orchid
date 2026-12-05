@@ -276,10 +276,11 @@ class DeterministicMockProvider:
                         root,
                         "diff",
                         "--name-only",
+                        "-z",  # verbatim names: the supervisor's own diff is NUL-delimited, never Git-quoted
                         input_sha,
                         head_sha,
                         environment=child_environment,
-                    ).splitlines()
+                    ).split("\0")
                     if line
                 ]
         except RuntimeError:

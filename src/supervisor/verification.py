@@ -86,11 +86,7 @@ class DeterministicVerifier:
             )
         check("required_commits", commit_ok, commit_details)
 
-        changed_files = tuple(
-            line
-            for line in self._git(worktree, "diff", "--name-only", base_sha, head_sha).splitlines()
-            if line
-        )
+        changed_files = self.changed_files(worktree, base_sha, head_sha)
         scope_violations = [
             path
             for path in changed_files
@@ -131,7 +127,12 @@ class DeterministicVerifier:
             and worker_output.input_sha == base_sha
             and worker_output.head_sha == head_sha
             and tuple(worker_output.commit_shas) == commit_shas
-            and tuple(worker_output.files_changed) == changed_files
+            and (
+                tuple(worker_output.files_changed) == changed_files
+                # a worker that reports the destination only of a rename (``git diff --name-only``'s default) still
+                # matches; the scope checks above always saw both ends
+                or tuple(worker_output.files_changed) == self.changed_files(worktree, base_sha, head_sha, renames=True)
+            )
         )
         check(
             "worker_report",
@@ -472,11 +473,34 @@ class DeterministicVerifier:
             target.write_bytes(content)
         return target, hashlib.sha256(content).hexdigest()
 
-    def changed_files(self, worktree: Path, base_sha: str) -> tuple[str, ...]:
-        """The files ``HEAD`` changes against ``base_sha``: the list ``verify_candidate`` checks the scope of."""
+    def changed_files(
+        self, worktree: Path, base_sha: str, head_sha: str | None = None, *, renames: bool = False
+    ) -> tuple[str, ...]:
+        """The one tree diff behind every scope decision: ``base_sha`` to ``head_sha`` (default ``HEAD``) as a
+        NUL-delimited, rename-safe path list. ``--no-renames`` reports a rename as a delete of the source plus an add of
+        the destination, so the source can never slip past the owned/prohibited/frozen checks, and ``-z`` keeps names
+        verbatim (no Git quoting of ``café.md``, no newline splitting). Used by ``verify_candidate`` and by the scope
+        amendment gate, so both judge the same list. ``renames=True`` is only for comparing a worker's own report."""
 
-        head = self._git(worktree, "rev-parse", "HEAD").strip()
-        return tuple(line for line in self._git(worktree, "diff", "--name-only", base_sha, head).splitlines() if line)
+        head = head_sha or self._git(worktree, "rev-parse", "HEAD").strip()
+        rename_flag = "-M" if renames else "--no-renames"
+        raw = self._git_bytes(
+            worktree, "diff", "--name-only", "-z", rename_flag, "--no-ext-diff", base_sha, head
+        )
+        return tuple(
+            name.decode("utf-8", errors="backslashreplace") for name in raw.split(b"\0") if name
+        )
+
+    @staticmethod
+    def _git_bytes(worktree: Path, *args: str) -> bytes:
+        result = subprocess.run(
+            ["git", "-C", str(worktree), *args], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"git {' '.join(args)} failed ({result.returncode}): {result.stderr.decode(errors='replace').strip()}"
+            )
+        return result.stdout
 
     @staticmethod
     def _git(worktree: Path, *args: str) -> str:
