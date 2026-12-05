@@ -85,8 +85,14 @@ tests drive the provider through a fake `contextos` executable that prints that 
 (content, range, blob, `fileSha256`, `chunkHash`, path, duplicate chunk/range, rank, request, budget, schema, facts), plus
 a missing binary, a timeout, bad output, disabled-means-no-subprocess and a supervisor run that still reaches `DONE`.
 
+## Service wiring
+
+`orchidctl.service.context_provider_for(ctx, project_id)` and `build_supervisor(...)` read the project's standing policy and
+hand the provider to the supervisor (a caller may not pass its own). Orchid has no long-running supervisor loop in
+`orchidctl serve` yet (the API writes intake only), so `build_supervisor` is the seam any supervisor driver must use.
+
 ## Deferred
 
-Wiring the policy into the service that constructs the supervisor (`orchidctl/service.py`, `server.py`), exact token recount
+Exact token recount
 without `cli_verify`, ContextOS facts/links once they are verifiable offline, the review role and per-reviewer scoping,
 and a pack cache.

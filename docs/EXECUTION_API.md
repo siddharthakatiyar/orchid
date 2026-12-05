@@ -183,9 +183,31 @@ sequence and is opaque to clients: pass a page's `next_cursor` back as `since`. 
 applied in SQL, so a poll near the end of a long history reads only its page), and `next_cursor` advances past events that have no
 contract form. Revise and per-task pause/resume are visible as `state_changed` events whose `reason` starts with `revision requested`,
 `task paused` or `task resumed` (`from` equals `to`), and the reconcile appears as `state_changed` `DONE`/`BLOCKED`/`ESCALATED`
-→ `READY` with reason `revision`. Only these event types are produced today: `accepted`, `state_changed`, `gate_result` (review), `done`,
-`blocked`, `failed`. `approval_required`, `question`, `artifact`, `pr_opened`, `pr_updated` and `cost` are defined by
-the schema but not emitted yet.
+→ `READY` with reason `revision`. Event types produced today:
+
+| Type | Source | Notes |
+|---|---|---|
+| `accepted`, `state_changed`, `done`, `blocked`, `failed` | task state transitions | as before |
+| `gate_result` | the review verdict; and the outcome of a test whose failure was **rerun** | gate `test_rerun:<test_id>`, same payload shape as any gate (below) |
+| `artifact` | every artifact recorded after this change, with a content hash and a regular file on disk | `{kind, sha256, bytes}`; `bytes` is the file's real size. Kinds: `test_result` and `flaky_test` → `test_report`, `diff` → `diff`, `execution_result`/`review`/`integration_result` → `other`. Internal artifacts (routing, policy authorisation, snapshots, context) and ones without a hash or file are not announced. No `url`: nothing serves artifacts yet. Artifacts recorded before this change have no event. |
+| `cost` | a provider execution whose **provider reported** a dollar figure | `{usd, provider, model, input_tokens, output_tokens}`; `model` is the configured model **alias**, never the native model id, and `usd` is finite and non-negative. The event commits in the same transaction as the execution result it comes from, and recovery re-announces it from the hashed result (idempotent). Mock providers and subscription CLIs report none, so nothing is emitted: no estimate, no zero. |
+
+Still **not emitted**: `pr_opened` and `pr_updated` (Orchid has no `pull_request` integration mode yet, so no PR exists to
+announce; it integrates by fast-forwarding a local branch), `approval_required` and `question` (no human gates or worker
+questions exist yet). They stay in the schema.
+
+**Flaky tests.** With `flaky_reruns: N` in the project's standing policy ([POLICY.md](POLICY.md)), a required test that fails
+(a plain non-zero exit; timeouts, cancellation and start failures are not retried) is rerun, at most `N` times (`N` ≤ 5;
+default 0 = off). The rerun is the **whole original test command, unchanged** (any command, not only pytest): no case selection (`--lf`, the runner's cache) is used, because a
+runner's cache cannot prove which cases ran. A flaky pass requires one complete rerun to pass; failing test ids found in a failed run's output are recorded
+in its attempt as evidence only. The cost is honest: the whole suite reruns, bounded by `N`. An attempt is **reserved durably** (`test_attempt_reservation`)
+before it launches and completed afterwards (`test_attempt`); after a restart an interrupted reservation stays spent (it is never replenished) and counts as not
+passed. Recovered attempt logs are re-hashed against their recorded hashes before use; a mismatch fails closed. If a rerun passes the verdict is `flaky`: the gate passes and a `flaky_test` artifact records every attempt; if every rerun
+fails the verdict is `failed` and the gate fails as before. The verdict artifact, its event and the test result commit in one transaction.
+The verdict is announced as a `gate_result` with the **existing** payload `{gate: "test_rerun:<test_id>", status: "passed" | "failed",
+report_sha256}` (`passed` = a flaky pass; `report_sha256` is the `test_report` artifact listing the attempts). No field was added to any
+existing payload, so strict v1 clients keep validating; a client that does not know the `test_rerun:` gate name ignores it. Only the
+plain test runner reruns; the sandboxed `contained_tests` path does not yet.
 
 ### Capacity
 

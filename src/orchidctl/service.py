@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import math
 import os
 import re
 import sqlite3
@@ -54,6 +55,12 @@ _TASK_ID_MAX = 128
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _GIT_OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 _GLOB_CHARS = set("*?[")
+_ALIAS_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+# Supervisor artifact kinds that are announced as ``artifact`` events, mapped to the contract's kinds.
+_ARTIFACT_KINDS = {
+    "test_result": "test_report", "flaky_test": "test_report", "diff": "diff",
+    "execution_result": "other", "review": "other", "integration_result": "other",
+}
 _ACTOR_MAP = {"supervisor": "supervisor", "worker": "worker", "operator": "operator", "orchidctl": "operator"}
 
 
@@ -135,6 +142,47 @@ def recover(ctx: Context, log_roots: list[str] | None = None) -> dict[str, Any]:
     except RecoveryBusyError as error:
         raise CliError("supervisor_running", str(error), EXIT_REFUSED) from None
     return report.to_json()
+
+
+# --- supervisor construction ----------------------------------------------------------------
+
+
+def context_provider_for(ctx: Context, project_id: str, *, env: Mapping[str, str] | None = None) -> Any:
+    """The ContextOS provider the project's standing policy opts into, or ``None`` (the default).
+
+    Read from the durable policy at call time (level-triggered), so ``orchidctl policy set`` takes effect on the
+    next supervisor built, with no restart of the API. A project without a policy, or with
+    ``context_provider.enabled: false``, gets ``None`` and the packet is exactly what it was.
+    """
+
+    from policy import PolicyStore
+    from supervisor.contextos_provider import provider_from_policy
+
+    record = PolicyStore(ctx.store).get(project_id)
+    return None if record is None else provider_from_policy(record.policy, env=env)
+
+
+def build_supervisor(
+    ctx: Context, project_id: str, repo_path: str | Path, *, artifact_root: str | Path | None = None, **options: Any
+) -> Any:
+    """The one place a supervisor is constructed for a service-managed project.
+
+    It carries the project's policy-selected ``context_provider``; every other option (``configured_execution``,
+    plans, limits ...) is passed through unchanged. The API never calls this: it only writes intake.
+    """
+
+    from supervisor.supervisor import TruthSliceSupervisor
+
+    if "context_provider" in options:
+        raise ValueError("context_provider comes from the project's standing policy, not from the caller")
+    return TruthSliceSupervisor(
+        ctx.store,
+        repo_path,
+        artifact_root if artifact_root is not None else ctx.root / "artifacts" / project_id,
+        context_provider=context_provider_for(ctx, project_id),
+        project_id=project_id,
+        **options,
+    )
 
 
 # --- policy ---------------------------------------------------------------------------------
@@ -491,6 +539,38 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
                  "cancel_requested": "cancel requested", "cancel_refused": "cancel refused"}[kind]
         payload = {"from": event["to_state"], "to": event["to_state"],
                    "reason": f"{label}: {reason}" if reason else label}
+    elif kind == "artifact_recorded":
+        # Only artifacts with a content hash and a known size are announced; the rest stay internal.
+        artifact_kind = _ARTIFACT_KINDS.get(details.get("artifact_kind"))
+        sha256 = next((e.get("sha256") for e in event["evidence"] if e.get("sha256")), None)
+        size = details.get("bytes")
+        if artifact_kind is None or not sha256 or not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            return None
+        contract_type, payload = "artifact", {"kind": artifact_kind, "sha256": sha256, "bytes": size}
+    elif kind == "cost_recorded":
+        usd = details.get("usd")
+        provider, model = details.get("provider"), details.get("model")
+        if (isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd) or usd < 0
+                or not isinstance(provider, str) or not _ALIAS_RE.fullmatch(provider)
+                or not isinstance(model, str) or not _ALIAS_RE.fullmatch(model)):
+            return None  # an unknown or malformed figure is not reported
+        contract_type = "cost"
+        payload = {"usd": float(usd), "provider": provider, "model": model}
+        for field in ("input_tokens", "output_tokens"):
+            if isinstance(details.get(field), int) and not isinstance(details[field], bool) and details[field] >= 0:
+                payload[field] = details[field]
+    elif kind == "test_rerun_verdict":
+        # Never silent: a rerun's outcome is its own gate, ``test_rerun:<test id>`` (a new gate name inside the
+        # existing payload shape, so strict v1 clients keep validating). ``passed`` means a rerun passed (a flaky
+        # pass); ``failed`` means every rerun failed. ``report_sha256`` is the ``test_report`` artifact listing
+        # every attempt.
+        verdict, test_id = details.get("verdict"), details.get("test_id")
+        if verdict not in {"flaky", "failed"} or not isinstance(test_id, str) or not test_id:
+            return None
+        contract_type = "gate_result"
+        payload = {"gate": f"test_rerun:{test_id}", "status": "passed" if verdict == "flaky" else "failed"}
+        if isinstance(details.get("report_sha256"), str):
+            payload["report_sha256"] = details["report_sha256"]
     elif kind == "review_recorded":
         contract_type = "gate_result"
         payload = {"gate": "review", "status": _REVIEW_STATUS.get(details.get("verdict", ""), "blocked")}

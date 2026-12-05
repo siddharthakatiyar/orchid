@@ -101,3 +101,17 @@ Execution API draft does not define.
 Every `set` and `clear` appends a row to `policy_journal` in the same transaction as the change: sequence, project,
 action, actor (`operator` for the CLI), reason, and the full before and after documents with their SHA-256. The table
 is append-only: triggers abort any `UPDATE` or `DELETE`.
+
+## `flaky_reruns`
+
+An integer 0 to 5, default 0 (off; absent from the stored document, so existing policy hashes do not change). When a
+required test (any command) fails, the **full original command** is rerun, unchanged, up to this many times before the gate fails. No case selection is used, so the whole suite reruns (bounded). Attempts are reserved durably before launch, so the budget holds across restarts and an interrupted attempt is never replenished; a pass on rerun is recorded as a
+visible `flaky` verdict, not hidden (see [EXECUTION_API.md](EXECUTION_API.md#events)). The setting is read from the durable policy
+whenever tests run.
+
+## `context_provider` and the service
+
+`orchidctl.service.build_supervisor(ctx, project_id, repo_path, ...)` is the one place a service-managed supervisor is built.
+It reads the project's standing policy and passes `context_provider` (a `ContextOSProvider`, or none when absent or
+`enabled: false`) to the supervisor, so `orchidctl policy set` takes effect on the next supervisor built. The supervisor is bound to that project and refuses a ticket naming another one. Disabling the provider after a dispatch does not strand a running task: the recorded packet is reused and a `context_provider_disabled` event notes it.
+See [CONTEXTOS_PROVIDER.md](CONTEXTOS_PROVIDER.md).

@@ -31,7 +31,7 @@ NETWORK_MODES = ("none", "allowlist", "unrestricted")
 
 _TOP_LEVEL = {
     "policy_version", "allowed_engines", "allowed_providers", "allowed_commands", "test_commands",
-    "network", "max_runtime_seconds", "budget", "human_grant_required", "context_provider",
+    "network", "max_runtime_seconds", "budget", "human_grant_required", "context_provider", "flaky_reruns",
 }
 
 
@@ -66,6 +66,7 @@ class ProjectPolicy:
     budget: Budget
     human_grant_required: frozenset[str]
     context_provider: ContextProviderSettings | None = None  # opt-in ContextOS retrieval; None = off
+    flaky_reruns: int = 0  # reruns of a failing required test before the gate fails; 0 = off (the default)
 
     def to_document(self) -> dict[str, Any]:
         document = {
@@ -81,7 +82,11 @@ class ProjectPolicy:
         }
         if self.context_provider is not None:  # absent when unset, so existing policy hashes do not change
             document["context_provider"] = self.context_provider.to_document()
+        if self.flaky_reruns:  # absent when off, so existing policy hashes do not change
+            document["flaky_reruns"] = self.flaky_reruns
         return document
+
+MAX_FLAKY_RERUNS = 5  # a hard bound: a failing test is never retried without limit
 
 
 def canonical_bytes(document: Mapping[str, Any]) -> bytes:
@@ -188,11 +193,15 @@ def parse_policy(document: Any) -> ProjectPolicy:
         if action not in GRANT_ACTIONS:
             errors.append(f"human_grant_required: unknown action {action!r} (known: {', '.join(GRANT_ACTIONS)})")
     context_provider = parse_context_provider(document.get("context_provider"), errors)
+    reruns = document.get("flaky_reruns", 0)
+    if isinstance(reruns, bool) or not isinstance(reruns, int) or not 0 <= reruns <= MAX_FLAKY_RERUNS:
+        errors.append(f"flaky_reruns must be an integer in [0, {MAX_FLAKY_RERUNS}]")
+        reruns = 0
     if errors:
         raise PolicyError(errors)
     return ProjectPolicy(
         tuple(engines), tuple(providers), commands, tests,
-        NetworkPolicy(mode, tuple(allowlist)), int(runtime), budget, frozenset(grants), context_provider,
+        NetworkPolicy(mode, tuple(allowlist)), int(runtime), budget, frozenset(grants), context_provider, reruns,
     )
 
 
