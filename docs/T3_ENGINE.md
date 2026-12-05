@@ -197,8 +197,12 @@ gateway applies the same rule when its own timeout fires first: it waits for the
 (`remote_stop_unconfirmed`) unless the run was confirmed stopped.
 
 **Restart and retry.** A T3 worker has no local process journal and keeps running when Orchid stops, so the engine
-records each thread it starts on the task (`remote_run` artifact, before the prompt) and records when it is finished or
-confirmed stopped (`remote_run_stopped`). Then:
+records each thread on the task **before `launchThread`** (`remote_run` artifact: the attempt's binding and its
+deterministic launch `commandId`) and records when it is finished or confirmed stopped (`remote_run_stopped`). If that
+record cannot be written, nothing is launched and the attempt fails closed (`t3_remote_run_unrecorded`, the task is
+blocked for a human). A record whose thread id never reached local state (a crash around `launchThread`) is resolved by
+the same idempotent launch on T3 (same `commandId`: the existing thread, or at worst a new idle thread with no prompt),
+then interrupted and confirmed like any other. Then:
 
 - Restart recovery (`serve --loop` start-up, `orchidctl recover`) asks the engine about every unresolved remote run of a
   `RUNNING` task: interrupt, then confirm the run is terminal. Only then is the attempt treated like any other dead
@@ -208,6 +212,14 @@ confirmed stopped (`remote_run_stopped`). Then:
 - An owner `retry` is applied only after every remote run of the task is confirmed stopped; otherwise it is refused
   (`retry_refused`, with the reason) and the task stays `BLOCKED`. Under `--loop-plan` there is no engine to confirm, so
   such a retry is always refused: stop the thread in T3, then retry under `--t3-config`.
+- Recovery also checks tasks in `REVIEW` (and `SELF_TEST`/`INTEGRATION`): an unresolved remote run (a T3 reviewer) is
+  confirmed stopped before the state resumes, or the task becomes `BLOCKED`. The supervisor's own restart path (an
+  invocation with no result) does the same instead of counting a failed attempt.
+- **Checkouts:** recovery never retires a worktree, in any task state (`CANCELLED`, `RETRYABLE`, `DONE` ...), while a
+  remote run of that execution is not confirmed stopped; it is kept (`retained`) instead. Cancelling a task also tries to
+  interrupt and confirm its remote runs.
+- A `revise` of a `DONE`/`BLOCKED`/`ESCALATED` task stays pending (its feedback is not consumed) until every remote run of
+  the task is confirmed stopped.
 - As a backstop, no new provider invocation of the task starts while another of its remote runs is unresolved and
   cannot be confirmed stopped (the attempt needs a human, `remote_run_unconfirmed`).
 
@@ -229,6 +241,8 @@ independence is decided.
 - **Host isolation is weaker than Orchid's own sandbox.** A worker runs with T3's permissions on the host, not inside
   Orchid's per-run Bubblewrap/AppArmor/systemd scope. This is acceptable for single-user, low-risk work on the owner's
   own repositories; for shared or credentialed work use the native adapters.
+- **Pull-request mode:** `GH_TOKEN` (or whatever credential `orchidctl` uses to publish pull requests) belongs only in
+  the `orchidctl` service environment. Never export it into the T3 server's environment: every T3 worker would inherit it.
 - **`~/.t3/userdata` holds credentials** (`secrets/`, `apiKey` in `settings.json`): mode 700, never mounted into a sandbox,
   never in a backup that leaves the host.
 - **Auto-routing and auto-resume stay off** (`loadBalancingEnabled`, `snoozeLimitedThreads`, `autoResumeLimitedThreads`);

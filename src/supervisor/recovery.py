@@ -38,7 +38,7 @@ from git.worktree import WorktreeError, WorktreeManager
 from host.boot import boot_identity, read_boot_marker, write_boot_marker
 from state import StateStore, StateStoreError, TaskState
 
-from .remote_runs import RemoteRunProber, confirm_remote_runs_stopped
+from .remote_runs import RemoteRunProber, confirm_remote_runs_stopped, unresolved_remote_runs
 
 ACTOR = "recovery"
 DEAD_REASON = "process_dead_or_identity_mismatch"
@@ -222,6 +222,7 @@ def _reconcile_worktrees(
     store: StateStore,
     report: RecoveryReport,
     manager_for: Callable[[dict[str, Any]], WorktreeManager],
+    remote_run_prober: RemoteRunProber | None = None,
 ) -> None:
     for task in store.list_tasks():
         state = task["state"]
@@ -237,6 +238,16 @@ def _reconcile_worktrees(
             continue
         for row in rows:
             path, execution_id = row["path"], row["execution_id"]
+            if unresolved_remote_runs(store, task["id"], [execution_id]) and not confirm_remote_runs_stopped(
+                store, task["id"], remote_run_prober, stage="recovery", execution_ids=[execution_id]
+            ):
+                # Whatever the task's state (CANCELLED, RETRYABLE, DONE ...): a remote worker that may still run in
+                # this checkout keeps it.
+                store.set_worktree_status(execution_id, "retained")
+                report.worktrees.append(WorktreeFinding(
+                    execution_id, task["id"], path, "retained",
+                    "a remote worker (T3 thread) may still use this checkout; kept until it is confirmed stopped"))
+                continue
             if state in _RETAINING_STATES and Path(path).is_dir():
                 store.set_worktree_status(execution_id, "retained")
                 report.worktrees.append(WorktreeFinding(
@@ -257,6 +268,24 @@ def _reconcile_worktrees(
                 report.worktrees.append(WorktreeFinding(
                     execution_id, task["id"], path,
                     "already_gone" if outcome == "absent" else "retired", f"task is {state}"))
+
+
+_REMOTE_IN_FLIGHT_STATES = (TaskState.SELF_TEST, TaskState.REVIEW, TaskState.INTEGRATION)
+
+
+def _reconcile_remote_in_flight(
+    store: StateStore, task: dict[str, Any], task_id: str, state: TaskState, prober: RemoteRunProber | None
+) -> TaskFinding | None:
+    if not unresolved_remote_runs(store, task_id):
+        return None
+    if confirm_remote_runs_stopped(store, task_id, prober, stage="recovery"):
+        return TaskFinding(task_id, "remote_run_stopped", state.value, state.value, "remote_run_confirmed_stopped", [])
+    finding = TaskFinding(task_id, "blocked", state.value, "BLOCKED", "recovery:remote_run_unconfirmed", [])
+    evidence = _evidence(store, task_id, finding, task.get("base_sha"))
+    store.transition_task(
+        task_id, TaskState.BLOCKED, evidence=[evidence], reason=finding.reason, actor=ACTOR, unless_stopped=True,
+    )
+    return finding
 
 
 class RecoveryBusyError(RuntimeError):
@@ -331,8 +360,22 @@ def _recover_locked(
         except (StateStoreError, OSError) as error:
             report.errors.append(f"task {normalized['id']}: {error}")
 
+    # Other states a remote worker can be in flight in (a T3 reviewer during REVIEW): never left to resume beside a
+    # thread that may still run. Confirmed stopped: the supervisor resumes the state as usual; otherwise BLOCKED.
+    for state in _REMOTE_IN_FLIGHT_STATES:
+        for task in store.list_tasks(state=state):
+            task_id = task.get("id", task.get("task_id"))
+            try:
+                finding = _reconcile_remote_in_flight(store, task, str(task_id), state, remote_run_prober)
+            except (StateStoreError, OSError) as error:
+                report.errors.append(f"task {task_id}: {error}")
+                continue
+            if finding is not None:
+                report.tasks.append(finding)
+
     _reconcile_worktrees(
-        store, report, worktree_manager or (lambda project: WorktreeManager(project["repo_path"]))
+        store, report, worktree_manager or (lambda project: WorktreeManager(project["repo_path"])),
+        remote_run_prober
     )
     if boot_marker is not None and not report.errors:
         write_boot_marker(boot_marker, current)

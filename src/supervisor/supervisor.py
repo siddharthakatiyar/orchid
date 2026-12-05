@@ -297,6 +297,10 @@ class TruthSliceSupervisor:
             # Level-triggered cancel intake: the API only records a pending cancellation; applying or refusing
             # it (through the transition table) is the supervisor's job. Honoured even while paused.
             self.store.reconcile_cancellations(str(task["task_id"]))
+            if self.store.get_task(str(task["task_id"]))["state"] == TaskState.CANCELLED.value:
+                # Best effort: a cancelled task's remote worker (T3 thread) is interrupted too. Unconfirmed, its
+                # checkout is kept by recovery until it is.
+                confirm_remote_runs_stopped(self.store, str(task["task_id"]), self.remote_run_prober, stage="cancel")
             if not self._checkpoint():
                 return self._outcome(str(task["task_id"]), reason="STOP_ALL")
             durable = self.store.get_task(str(task["task_id"]))
@@ -316,7 +320,15 @@ class TruthSliceSupervisor:
             if any(r["status"] == "applied" for r in retries):
                 durable = self.store.get_task(str(task["task_id"]))
                 self._after_transition(TaskState(durable["state"]))
-            if self.store.begin_revision(str(task["task_id"])) is not None:
+            revision_blocked = self.store.get_task(str(task["task_id"]))["state"] in {
+                TaskState.DONE.value, TaskState.BLOCKED.value, TaskState.ESCALATED.value
+            } and any(
+                r["status"] == "pending" for r in self.store.list_revisions(str(task["task_id"]))
+            ) and not confirm_remote_runs_stopped(
+                self.store, str(task["task_id"]), self.remote_run_prober, stage="revise"
+            )
+            # A revision waits (stays pending, its feedback unconsumed) while a remote worker of the task may still run.
+            if not revision_blocked and self.store.begin_revision(str(task["task_id"])) is not None:
                 # Level-triggered intake: a pending `revise` row becomes READY plus a new attempt.
                 self._after_transition(TaskState.READY)
                 durable = self.store.get_task(str(task["task_id"]))
@@ -2329,10 +2341,16 @@ class TruthSliceSupervisor:
                     "none",
                 )
             )
+            # A remote worker of this invocation (a T3 thread) may still be running after the restart: it is interrupted and
+            # confirmed stopped before the attempt counts as failed; otherwise the attempt needs a human (BLOCKED).
+            stopped = confirm_remote_runs_stopped(
+                self.store, task_id, self.remote_run_prober, stage=request.worker.role,
+                execution_ids=[request.worker.execution_id],
+            )
             raw = ProviderExecutionResult(
-                NormalizedOutcome.FAILED,
+                NormalizedOutcome.FAILED if stopped else NormalizedOutcome.NEEDS_HUMAN,
                 audit,
-                failure_reason="invocation_outcome_missing_after_restart",
+                failure_reason="invocation_outcome_missing_after_restart" if stopped else "remote_run_unconfirmed",
             )
             output = None
             normalized = self._normalized_payload(task, request, raw, output)

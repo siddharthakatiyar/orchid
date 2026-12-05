@@ -29,6 +29,9 @@ code.
   match the attempt's checkout and T3 project; approval decisions are persisted and replayed unchanged; the WebSocket
   ignores ambient proxies; a missing `serverVersion` is refused; provider families compare case-insensitively; API-billed
   T3 instances are refused for now.
+  The remote-run record is written before `launchThread` (nothing is launched if it cannot be), lost thread ids are found
+  again by the deterministic launch `commandId`, recovery keeps any checkout whose T3 worker is not confirmed stopped and
+  also covers `REVIEW`, cancelling interrupts the task's T3 worker, and `revise` waits like `retry`.
 - Per-task dollar budget (roadmap Phase 2; [docs/BUDGET.md](docs/BUDGET.md)): the submission's `budget.usd`, capped by the
   standing policy's `budget.max_usd_per_task`, plus an optional per-project `budget.max_usd_per_day`. Spend is summed from the
   durable provider-reported `cost_recorded` events; before every paid dispatch the supervisor refuses when it is used up

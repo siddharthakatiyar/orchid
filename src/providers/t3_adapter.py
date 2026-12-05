@@ -379,7 +379,7 @@ class T3ThreadAdapter:
             if not await self._stop_remote(token, state):
                 return AdapterStatus.UNCERTAIN, "t3_thread_may_be_running", {**extra, "thread_id": _printable_id(state.thread_id)}
         if state.thread_id:
-            self._notify(self._on_remote_stopped, request, state)  # finished, or confirmed stopped
+            self._notify_stopped(request, state)  # finished, or confirmed stopped
         return status, code, extra
 
     def _binding(self, request: ProviderRequest) -> dict[str, Any]:
@@ -394,21 +394,36 @@ class T3ThreadAdapter:
         }
 
     def remote_run_record(self, request: ProviderRequest, state: _AttemptState) -> dict[str, Any]:
+        """The durable intent, written before ``launchThread``: everything needed to find the thread again on T3 without
+        the local state file (the launch ``commandId`` is deterministic, so the same launch resolves the same thread)."""
+
         return {
             "engine": "t3",
             "adapter": T3_THREAD_ADAPTER_VERSION,
-            "thread_id": state.thread_id,
+            "launch_command_id": state.command_id,
             "state_path": str(state.path),
+            "branch": request.worker.branch,
             **self._binding(request),
         }
 
-    def _notify(self, callback: Any, request: ProviderRequest, state: _AttemptState) -> None:
-        if callback is None:
+    def _record_intent(self, request: ProviderRequest, state: _AttemptState) -> None:
+        """Never swallowed: a thread that Orchid has not durably recorded is never launched, so recovery can always find
+        every thread that may run."""
+
+        if self._on_remote_run is None:
             return
         try:
-            callback(request, self.remote_run_record(request, state))
+            self._on_remote_run(request, self.remote_run_record(request, state))
         except Exception:
-            pass  # bookkeeping never changes the attempt's outcome; recovery then finds the run unresolved
+            raise _Stop(AdapterStatus.MISCONFIGURED, "t3_remote_run_unrecorded") from None
+
+    def _notify_stopped(self, request: ProviderRequest, state: _AttemptState) -> None:
+        if self._on_remote_stopped is None:
+            return
+        try:
+            self._on_remote_stopped(request, {**self.remote_run_record(request, state), "thread_id": state.thread_id})
+        except Exception:
+            pass  # fails closed: the run then stays unresolved and recovery confirms it again
 
     def confirm_stopped(self, record: Mapping[str, Any]) -> bool:
         """For recovery and retry (``supervisor.remote_runs``): True when the recorded thread is known finished, or was
@@ -416,19 +431,56 @@ class T3ThreadAdapter:
 
         token = self._secret()
         execution_id = record.get("execution_id")
-        thread_id = record.get("thread_id")
-        if token is None or not isinstance(execution_id, str) or not isinstance(thread_id, str):
+        if token is None or not isinstance(execution_id, str):
             return False
         state_path = record.get("state_path")
         path = Path(state_path) if isinstance(state_path, str) else Path(self.config.state_dir or ".") / f"{execution_id}.json"
         state = _AttemptState.load(path, safe_id(execution_id, label="execution_id"))
-        if state.final is not None and state.thread_id == thread_id:
+        recorded = record.get("thread_id")
+        if isinstance(recorded, str) and recorded:
+            if state.thread_id not in (None, recorded):
+                return False
+            state.thread_id = recorded
+        if state.final is not None and state.thread_id:
             return True
-        state.thread_id = thread_id
         try:
-            return asyncio.run(self._stop_remote(token, state))
+            return asyncio.run(self._confirm_stopped(token, state, record))
         except Exception:
             return False
+
+    async def _confirm_stopped(self, token: Secret, state: _AttemptState, record: Mapping[str, Any]) -> bool:
+        if not state.thread_id:
+            # The intent was recorded, but the thread id never reached local state (a crash around launchThread). Resolve
+            # it with the same idempotent launch (same commandId): the existing thread, or a new idle one with no prompt.
+            thread_id = await self._lookup_thread(token, state, record)
+            if thread_id is None:
+                return False
+            state.thread_id = thread_id
+        return await self._stop_remote(token, state)
+
+    async def _lookup_thread(self, token: Secret, state: _AttemptState, record: Mapping[str, Any]) -> str | None:
+        worktree, project = record.get("worktree_path"), record.get("project_id")
+        if not isinstance(worktree, str) or project != self.config.project_id:
+            return None
+        payload = launch_payload(
+            command_id=str(record.get("launch_command_id") or state.command_id),
+            project_id=self.config.project_id,
+            title=f"orchid {record.get('execution_id')} (recovery lookup)",
+            instance_id=self.instance_id,
+            model=self.model,
+            worktree_path=worktree,
+            branch=record.get("branch") if isinstance(record.get("branch"), str) else None,
+            options=(self.descriptor.options if self.descriptor else ()),
+        )
+        async with T3Client(self.config.url, token) as client:
+            result = await client.call(METHOD_LAUNCH_THREAD, payload)
+        if not isinstance(result, Mapping) or not isinstance(result.get("threadId"), str):
+            return None
+        view = ThreadView()
+        view.ingest_projection(result.get("projection") if isinstance(result.get("projection"), Mapping) else {})
+        if not _same_path(view.worktree_path, worktree) or view.project_id != self.config.project_id:
+            return None
+        return result["threadId"]
 
     async def _stop_remote(self, token: Secret, state: _AttemptState) -> bool:
         """Interrupt the attempt's thread on a fresh connection and wait until its latest run is terminal (or it has no
@@ -484,8 +536,8 @@ class T3ThreadAdapter:
         async with T3Client(self.config.url, token) as client:
             await self._check_server(client)
             self._live(cancellation, deadline)
+            self._record_intent(request, state)  # durable before the thread can exist
             thread_id, view = await self._launch(client, request, state)
-            self._notify(self._on_remote_run, request, state)
             if state.final is None and not state.message_dispatched and not view.runs:
                 self._live(cancellation, deadline)
                 await client.call(
