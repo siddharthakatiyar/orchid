@@ -37,7 +37,10 @@ denied. The amendment is decided **before** the candidate's gates run, so the ga
 **One diff, bound to the candidate.** "Files the candidate edits" is one NUL-delimited, rename-safe tree diff
 (`git diff --name-only -z --no-renames <base> <head>`, `DeterministicVerifier.changed_files`), shared by the amendment gate
 and the verifier's scope, prohibited and frozen-interface checks. A rename is a delete of the source plus an add of the
-destination, so the source can never escape a check, and names are verbatim (no Git quoting of `café.md`). The amendment's
+destination, so the source can never escape a check, and names are verbatim (no Git quoting of `café.md`; a non-UTF-8 byte is one distinct lone surrogate, so the raw byte
+`0xff` and a literal `\xff` stay different files). The diff is taken with `--ignore-submodules=none`, which overrides
+`submodule.<name>.ignore` and `diff.ignoreSubmodules`: a changed submodule gitlink is a changed path whatever the
+repository configures, so `never: ["docs/vendor"]` holds. The amendment's
 paths come from the diff of the *reported* `head_sha` and are recorded with that `candidate_sha`; if the worktree's `HEAD`
 is not that commit (drift after the worker finished) nothing is recorded and verification fails the report against the
 observed commit.
@@ -69,7 +72,9 @@ Named rules: `@docs` (under `docs/` or `doc/`, or a top-level `README*`/`CHANGEL
 directory, in a `tests`/`test`/`__tests__`/`spec` directory beneath one, or in the top-level `tests/` or `test/`).
 A glob with a `/` is anchored at the repository root; one without matches the file name at any depth; `*` crosses `/`.
 Paths and patterns are normalised before they are compared (`./` prefixes, `//`, trailing `/`, Unicode NFC); a pattern with
-`..`, a backslash, a control character or nothing left after normalising is a policy error, and the stored policy holds the
+`..`, a backslash, a control character (any `Cc`, such as a newline, tab or U+0085, or a Unicode line or paragraph
+separator, U+2028 / U+2029; checked on the raw text, *before* surrounding space is trimmed) or nothing left after
+normalising is a policy error, and the stored policy holds the
 normalised spelling (`./docs/private/*` is saved and enforced as `docs/private/*`).
 
 **Order, per path:** `prohibited_files` (`prohibited_by_contract`) → frozen interface location (`frozen_interface`) →
@@ -78,7 +83,11 @@ checked first. A request is all-or-nothing: **one denied path denies the amendme
 otherwise the owner sees the whole set.**
 
 **The `never` comparisons ignore case and Unicode form** (a case-insensitive checkout makes `docs/host_pinned_paths.md` the
-same file as `docs/HOST_PINNED_PATHS.md`), and the protected **directory categories** are matched **at any depth**:
+same file as `docs/HOST_PINNED_PATHS.md`) **without changing what a glob means**: the comparison is per character, under
+length-preserving lower, upper and case-fold mappings (never `str.casefold` of the whole string, which turns `ß` into
+`ss`), and a deny matches if the spelling as given or any of those matches, so `never: ["docs/file?.md"]` denies
+`docs/fileß.md`. `prohibited_files` keep the contract's own glob rule (anchored at the root, whole path, `*` crossing `/`;
+a root-only `README.md` does not cover `docs/README.md`), compared in every case spelling. And the protected **directory categories** are matched **at any depth**:
 `.github`, `.gitlab`, `.circleci`, `.buildkite`, `.git`, `.claude`, `.codex`, `.cursor`, `terraform`, `infra`,
 `infrastructure`, `deploy`, `k8s`, `helm`, `charts`, `ansible`, `migrations`, `alembic`, `db/migrate`
 (`policy.scope_amendment.BUILTIN_NEVER_DIRS`): `docs/infra/settings.yaml` and `pkg/.claude/settings.json` are denied like
@@ -116,6 +125,13 @@ A request the policy neither approves nor denies waits for the owner:
   (`decided_by: policy`, rule `void:task_cancelled`, `void:scope_amendment_disabled` or the vetoing `never:...` rule), widens
   nothing, and the task blocks (when it still waits). A replay of the approving key then answers `accepted: false`,
   `status: "refused"` with the reason, never `applied`.
+- **The re-check is inside the write transaction.** It runs against the row being approved and the policy as stored at
+  that moment (the supervisor reads the durable standing policy on every decision, not the copy it was built with), so
+  an answer queued between a read and the write, or a policy tightened after the supervisor started, cannot bypass it; the
+  update itself is a compare-and-set on the row it judged.
+- **The approval is bound to the candidate commit.** If the worktree's `HEAD` is no longer the `candidate_sha` the
+  amendment was recorded for (an empty commit, anything), the amendment is denied (`decided_by: policy`, rule
+  `void:candidate_drift`) instead of widening, answered or not, and the task blocks; it is never left in `SELF_TEST`.
 - **Approval** widens the task's effective `owned_files` durably and the gate runs with it: review, integration, `DONE`.
   **Rejection blocks** the task with `scope_amendment_denied: <paths> (owner)`; the owner then decides: `retry` (a new
   attempt, which is told what was denied and approved, and may ask again, narrower) or `revise` with feedback. The other

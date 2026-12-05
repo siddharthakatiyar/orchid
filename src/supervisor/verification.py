@@ -479,17 +479,21 @@ class DeterministicVerifier:
         """The one tree diff behind every scope decision: ``base_sha`` to ``head_sha`` (default ``HEAD``) as a
         NUL-delimited, rename-safe path list. ``--no-renames`` reports a rename as a delete of the source plus an add of
         the destination, so the source can never slip past the owned/prohibited/frozen checks, and ``-z`` keeps names
-        verbatim (no Git quoting of ``café.md``, no newline splitting). Used by ``verify_candidate`` and by the scope
-        amendment gate, so both judge the same list. ``renames=True`` is only for comparing a worker's own report."""
+        verbatim (no Git quoting of ``café.md``, no newline splitting). ``--ignore-submodules=none`` (and the matching
+        ``-c`` override) makes a changed gitlink show up whatever ``submodule.<name>.ignore`` or ``diff.ignoreSubmodules``
+        say, so a repository's configuration can never hide a protected submodule from the gate. Names are decoded with
+        ``surrogateescape``: a raw non-UTF-8 byte becomes one lone surrogate, which no valid name contains, so the byte
+        ``0xff`` and a literal ``\\xff`` are different paths (``backslashreplace`` mapped both to the same text). Used by
+        ``verify_candidate`` and by the scope amendment gate, so both judge the same list. ``renames=True`` is only for
+        comparing a worker's own report."""
 
         head = head_sha or self._git(worktree, "rev-parse", "HEAD").strip()
         rename_flag = "-M" if renames else "--no-renames"
         raw = self._git_bytes(
-            worktree, "diff", "--name-only", "-z", rename_flag, "--no-ext-diff", base_sha, head
+            worktree, "-c", "diff.ignoreSubmodules=none", "diff", "--name-only", "-z", rename_flag,
+            "--ignore-submodules=none", "--no-ext-diff", base_sha, head,
         )
-        return tuple(
-            name.decode("utf-8", errors="backslashreplace") for name in raw.split(b"\0") if name
-        )
+        return tuple(name.decode("utf-8", errors="surrogateescape") for name in raw.split(b"\0") if name)
 
     @staticmethod
     def _git_bytes(worktree: Path, *args: str) -> bytes:

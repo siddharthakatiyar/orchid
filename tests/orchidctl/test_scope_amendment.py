@@ -776,3 +776,274 @@ def test_a_malformed_gate_id_is_refused_not_a_server_error(rig: Rig, suffix: str
     loop(rig).tick()
     result = decision(rig.ctx, f"scope_amendment:{suffix}", "approve", key="bad")
     assert result["accepted"] is False and result["status"] == "refused"
+
+
+# =====================================================================================================================
+# Review blockers, round 3 of PR #22 (each test below fails on 32fd93c)
+# =====================================================================================================================
+def _worktree_of(ctx: Any) -> Path:
+    (row,) = ctx.store.list_scope_amendments(TASK)
+    return Path(ctx.store.get_worktree(row["execution_id"])["path"])
+
+
+def _assert_vetoed_and_blocked(rig: Rig, gate: str, key: str, rule_prefix: str) -> None:
+    assert rig.ctx.store.approved_amendment_paths(TASK) == []  # nothing widened
+    (row,) = amendment_rows(rig.ctx)
+    assert row["status"] == "denied" and row["decided_by"] == "policy" and row["decision_rule"].startswith(rule_prefix)
+    task = state(rig.ctx)
+    assert task["state"] == "BLOCKED" and "scope_amendment_denied" in task["state_reason"]  # not DONE, not stuck
+    assert integrated(rig) == set() and events(rig.ctx, "scope_amendment_approved") == []
+    replay = decision(rig.ctx, gate, "approve", key=key)  # the owner's receipt must say so too
+    assert replay["accepted"] is False and replay["status"] == "refused" and "not applied" in replay["reason"]
+
+
+# --- R1. the owner's approval is judged inside the write transaction, against the current policy -----------------------
+def test_an_approval_queued_between_the_read_and_the_write_transaction_is_still_vetoed(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from state.store import StateStore
+
+    policy(rig)  # the owner decides
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    real_reconcile, real_write = StateStore.reconcile_scope_amendments, StateStore._write
+    armed = {"inside": False, "fired": False}
+
+    def reconcile(self: Any, *args: Any, **kwargs: Any) -> Any:
+        armed["inside"] = True
+        try:
+            return real_reconcile(self, *args, **kwargs)
+        finally:
+            armed["inside"] = False
+
+    def write(self: Any, operation: Any) -> Any:
+        # The gate has just recorded the pending amendment and its reconciliation has read what it needs; its write
+        # transaction is next. In this gap the owner tightens the policy and the approval arrives.
+        if armed["inside"] and not armed["fired"] and self.list_scope_amendments(TASK):
+            armed["fired"], armed["inside"] = True, False
+            policy(rig, never=["docs/*"])
+            assert decision(rig.ctx, "scope_amendment:1", "approve", key="race")["status"] == "pending"
+            armed["inside"] = True
+        return real_write(self, operation)
+
+    monkeypatch.setattr(StateStore, "reconcile_scope_amendments", reconcile)
+    monkeypatch.setattr(StateStore, "_write", write)
+    loop(rig).tick()
+    monkeypatch.undo()
+    assert armed["fired"]
+    _assert_vetoed_and_blocked(rig, gate_of(rig.ctx), "race", "never:docs/*")
+
+
+def test_a_supervisor_built_before_the_policy_tightened_does_not_approve_with_the_old_policy(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: list[Any] = []
+    real_build = service.build_supervisor
+
+    def one_long_lived_supervisor(*args: Any, **kwargs: Any) -> Any:
+        if not built:
+            built.append(real_build(*args, **kwargs))
+        return built[0]
+
+    monkeypatch.setattr(service, "build_supervisor", one_long_lived_supervisor)
+    policy(rig)
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    runner = loop(rig)
+    runner.tick()
+    gate = gate_of(rig.ctx)
+    policy(rig, never=["docs/*"])  # the process keeps the supervisor it constructed under the previous policy
+    assert decision(rig.ctx, gate, "approve", key="old")["status"] == "pending"
+    runner.tick()
+    assert len(built) == 1
+    _assert_vetoed_and_blocked(rig, gate, "old", "never:docs/*")
+
+
+def test_the_store_judges_the_row_it_approves_inside_its_transaction(rig: Rig) -> None:
+    policy(rig)
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    runner = loop(rig)
+    runner.tick()
+    gate = gate_of(rig.ctx)
+    assert decision(rig.ctx, gate, "approve", key="cas")["status"] == "pending"
+    seen: list[Any] = []
+
+    def veto(row: Any, earlier: Any) -> str | None:
+        seen.append((row["paths"], row["candidate_sha"], list(earlier)))
+        return "never:store-test"
+
+    rig.ctx.store.reconcile_scope_amendments(TASK, veto=veto)
+    (row,) = amendment_rows(rig.ctx)
+    assert seen == [([DOCS], row["candidate_sha"], [])]  # the exact stored row, called while the transaction is open
+    assert row["status"] == "denied" and row["decision_rule"] == "never:store-test"
+    assert rig.ctx.store.approved_amendment_paths(TASK) == []
+
+
+# --- R2. a gitlink change cannot be hidden from the scope diff -------------------------------------------------------------
+def _git(repo: Path, *argv: str, env: dict[str, str] | None = None, stdin: bytes | None = None) -> str:
+    import os
+    import subprocess
+
+    identity = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+    return subprocess.run(["git", "-C", str(repo), *argv], check=True, capture_output=True, input=stdin,
+                          env={**os.environ, **identity, **(env or {})}).stdout.decode("utf-8", "surrogateescape").strip()
+
+
+def test_a_protected_submodule_change_survives_every_ignore_setting(tmp_path: Path) -> None:
+    from policy.scope_amendment import ScopeAmendmentPolicy, decide_path
+    from supervisor.verification import DeterministicVerifier
+
+    inner = tmp_path / "inner"
+    inner.mkdir()
+    _git(inner, "init", "-q", "-b", "main")
+    (inner / "lib.txt").write_text("1\n")
+    _git(inner, "add", "lib.txt")
+    _git(inner, "commit", "-q", "-m", "inner")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "NOTES.md").write_text("notes\n")
+    _git(repo, "add", "docs/NOTES.md")
+    _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(inner), "docs/vendor")
+    for scope in ((), ("-f", ".gitmodules")):  # hidden by .gitmodules and by .git/config, plus the global switch
+        _git(repo, "config", *scope, "submodule.docs/vendor.ignore", "all")
+    _git(repo, "config", "diff.ignoreSubmodules", "all")
+    _git(repo, "commit", "-q", "-am", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(inner, "commit", "-q", "--allow-empty", "-m", "newer")
+    newer = _git(inner, "rev-parse", "HEAD")
+    _git(repo, "update-index", "--cacheinfo", f"160000,{newer},docs/vendor")  # the protected gitlink moves ...
+    (repo / "docs" / "NOTES.md").write_text("changed\n")  # ... next to a harmless doc edit
+    _git(repo, "commit", "-q", "-am", "candidate")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    # the setup really does hide the change from a plain diff (otherwise this test would prove nothing)
+    assert _git(repo, "diff", "--name-only", base, head).splitlines() == ["docs/NOTES.md"]
+    verifier = DeterministicVerifier.__new__(DeterministicVerifier)
+    changed = verifier.changed_files(repo, base, head)
+    assert changed == ("docs/NOTES.md", "docs/vendor")
+    task = {"owned_files": [], "prohibited_files": [], "frozen_interfaces": []}
+    rules = ScopeAmendmentPolicy(auto_approve=("@docs",), never=("docs/vendor",))
+    assert [decide_path(rules, task, path).status for path in changed] == ["approve", "deny"]
+
+
+# --- R3. case-insensitive deny matching keeps the glob's meaning -------------------------------------------------------------
+def test_case_insensitive_deny_matching_does_not_change_what_a_glob_means() -> None:
+    from policy.scope_amendment import ScopeAmendmentPolicy, decide_path, pattern_matches
+
+    task = {"owned_files": ["src/*.py"], "prohibited_files": [], "frozen_interfaces": []}
+    rules = ScopeAmendmentPolicy(auto_approve=("@docs",), never=("docs/file?.md",))
+    for name in ("docs/file\u00df.md", "docs/FILE\u00df.md", "docs/fileA.md", "docs/filea.md", "DOCS/FILE\u00c4.MD"):
+        assert decide_path(rules, task, name).status == "deny", name  # casefold made \u00df into ``ss``: ``?`` stopped matching
+    assert decide_path(rules, task, "docs/fileab.md").status == "approve"  # two characters: the glob never covered them
+    assert pattern_matches("docs/file\u00df.md", "docs/file?.md", fold=True)
+    assert pattern_matches("docs/\u017fecret.md", "docs/secret.md", fold=True)  # a 1:1 mapping alias still denies
+    assert pattern_matches("DOCS/Straße.md", "docs/straße.md", fold=True)
+
+
+def test_a_prohibited_pattern_without_a_slash_is_anchored_at_the_root_like_the_contract() -> None:
+    from policy.scope_amendment import ScopeAmendmentPolicy, decide_path
+
+    task = {"owned_files": ["a.py"], "prohibited_files": ["README.md", "api/*.json"], "frozen_interfaces": []}
+    rules = ScopeAmendmentPolicy(auto_approve=("@docs",))
+    assert decide_path(rules, task, "README.md").rule == "prohibited_by_contract"
+    assert decide_path(rules, task, "readme.MD").rule == "prohibited_by_contract"  # the case alias still denies
+    assert decide_path(rules, task, "API/V1/Schema.JSON").rule == "prohibited_by_contract"  # ``*`` crosses ``/``
+    assert decide_path(rules, task, "docs/README.md") == decide_path(rules, task, "docs/guide.md")  # not the root file
+    assert decide_path(rules, task, "docs/README.md").status == "approve"
+
+
+def test_a_pattern_with_a_control_character_or_line_separator_is_rejected_before_stripping() -> None:
+    from policy.scope_amendment import parse_scope_amendment
+
+    for bad in ("docs/*\n", "docs/*\t", "docs/*\x85", "\x85docs/*", "docs/*\u2028", "docs/\u2029*", "\x1cdocs/*", "do\x00cs",
+                "docs/*\r", "docs/*\x0b", "docs/*\x7f"):
+        for section in ("never", "auto_approve"):
+            errors: list[str] = []
+            parsed = parse_scope_amendment({section: [bad]}, errors)
+            assert errors and parsed is not None and getattr(parsed, section) == (), repr(bad)
+    errors = []
+    parsed = parse_scope_amendment({"never": [" docs/private/* "]}, errors)  # plain surrounding spaces are still trimmed
+    assert errors == [] and parsed is not None and parsed.never == ("docs/private/*",)
+
+
+# --- R4. an approval is bound to the candidate commit -------------------------------------------------------------------------
+def test_a_pending_approval_does_not_survive_the_worktree_moving_to_another_commit(rig: Rig) -> None:
+    policy(rig)
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    runner = loop(rig)
+    runner.tick()
+    gate = gate_of(rig.ctx)
+    worktree = _worktree_of(rig.ctx)
+    _git(worktree, "commit", "-q", "--allow-empty", "-m", "an empty commit while the gate waited")
+    assert decision(rig.ctx, gate, "approve", key="drift")["status"] == "pending"
+    runner.tick()
+    _assert_vetoed_and_blocked(rig, gate, "drift", "void:candidate_drift")
+    assert runner.tick() == 0  # nothing left to drive, and the task is not stranded in SELF_TEST
+
+
+def test_a_waiting_gate_whose_candidate_moved_is_denied_even_before_the_owner_answers(rig: Rig) -> None:
+    policy(rig)
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    runner = loop(rig)
+    runner.tick()
+    gate = gate_of(rig.ctx)
+    assert runner.pending() == []  # waiting for the owner: nothing drives it
+    # any pass that does look (a restart, the gate itself) invalidates the gate once its candidate moved
+    rig.ctx.store.reconcile_scope_amendments(TASK, stale=lambda row: "void:candidate_drift")
+    (row,) = amendment_rows(rig.ctx)
+    assert row["status"] == "denied" and row["decided_by"] == "policy" and row["decision_rule"] == "void:candidate_drift"
+    assert runner.tick() == 1  # no longer waiting: the gate reports the denial and the task blocks, it is not stranded
+    assert state(rig.ctx)["state"] == "BLOCKED" and integrated(rig) == set()
+    assert decision(rig.ctx, gate, "approve", key="late")["accepted"] is False  # already decided
+
+
+def test_a_worktree_that_moved_without_any_amendment_fails_verification_instead_of_stranding_the_task(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from supervisor.supervisor import TruthSliceSupervisor
+
+    policy(rig)  # feature on, but the worker edits only what it owns: no amendment is involved
+    submit(rig)
+    original = TruthSliceSupervisor._scope_amendment_gate
+
+    def drifting(self: Any, task: Any, *, execution_id: str, worktree: Path, worker_output: Any) -> Any:
+        _git(worktree, "commit", "-q", "--allow-empty", "-m", "moved after the report")
+        return original(self, task, execution_id=execution_id, worktree=worktree, worker_output=worker_output)
+
+    monkeypatch.setattr(TruthSliceSupervisor, "_scope_amendment_gate", drifting)
+    errors: list[str] = []
+    runner = SupervisorLoop(rig.ctx, rig.options, interval=0.05, log=errors.append)
+    runner.tick()
+    assert not any("failed" in line and "NotFoundError" in line for line in errors), errors  # the action it finished exists
+    assert state(rig.ctx)["state"] == "RETRYABLE" and amendment_rows(rig.ctx) == []  # judged and failed, not stuck
+
+
+# --- nit: an unreadable file name cannot be confused with a readable one ---------------------------------------------------
+def test_a_raw_byte_and_a_literal_escape_sequence_are_different_changed_files(tmp_path: Path) -> None:
+    from supervisor.verification import DeterministicVerifier
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+
+    def commit(entries: dict[bytes, bytes], parent: str | None) -> str:
+        index = {"GIT_INDEX_FILE": str(repo / ".git" / "scratch-index")}
+        lines = b""
+        for path, content in entries.items():
+            blob = _git(repo, "hash-object", "-w", "--stdin", stdin=content)
+            lines += b"100644 " + blob.encode() + b"\t" + path + b"\0"
+        _git(repo, "update-index", "--add", "-z", "--index-info", env=index, stdin=lines)
+        tree = _git(repo, "write-tree", env=index)
+        return _git(repo, "commit-tree", tree, *(["-p", parent] if parent else []), "-m", "c")
+
+    base = commit({b"keep.txt": b"1\n"}, None)
+    head = commit({b"keep.txt": b"1\n", b"docs/\xff.md": b"raw\n", b"docs/\\xff.md": b"literal\n"}, base)
+    changed = DeterministicVerifier.__new__(DeterministicVerifier).changed_files(repo, base, head)
+    assert len(changed) == len(set(changed)) == 2  # backslashreplace folded both into ``docs/\\xff.md``
+    assert "docs/\\xff.md" in changed and b"docs/\xff.md".decode("utf-8", "surrogateescape") in changed

@@ -66,7 +66,7 @@ def git_bytes(repo: str | Path, *args: str) -> bytes:
 def changed_files(repo: str | Path, base: str, tip: str) -> list[str]:
     """Paths changed between two commits (no rename detection, so a rename is a delete plus an add)."""
 
-    out = git_bytes(repo, "diff", "--name-only", "--no-renames", "-z", base, tip, "--")
+    out = git_bytes(repo, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", base, tip, "--")
     return sorted(p for p in out.decode("utf-8", "surrogateescape").split("\0") if p)
 
 

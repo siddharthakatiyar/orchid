@@ -20,7 +20,7 @@ import glob
 import posixpath
 import re
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,7 +29,9 @@ from contracts.task import path_matches
 # Always denied, whatever the owner configures (the owner can add to this list, never remove from it): CI and release
 # pipelines, lockfiles, secrets, infrastructure, database migrations, git internals, agent instruction files (a prompt
 # injection vector), and Orchid's own host-pinned files (docs/HOST_PINNED_PATHS.md). Comparison is case-insensitive
-# (macOS and Windows checkouts are) and Unicode-normalised. A pattern without ``/`` is matched against the file name at
+# (macOS and Windows checkouts are) and Unicode-normalised; case-insensitive means a *length-preserving*, per-character
+# comparison under several simple mappings (see ``_FORMS``), never ``str.casefold`` on the whole string (that expands
+# ``ß`` to ``ss`` and would let ``file?.md`` stop matching ``fileß.md``), and the deny side matches if any form matches. A pattern without ``/`` is matched against the file name at
 # any depth; one with ``/`` is anchored at the repository root. The protected *directory categories* below are matched
 # at any depth (``docs/infra/x.yaml`` and ``pkg/.claude/settings.json`` are as protected as ``infra/x.yaml``).
 BUILTIN_NEVER_DIRS: tuple[str, ...] = (
@@ -66,6 +68,8 @@ _TEST_NAME = re.compile(
 )
 _TEST_DIRS = frozenset({"tests", "test", "__tests__", "spec"})
 _DOC_NAME = re.compile(r"^(README|CHANGELOG|CHANGES|HISTORY|CONTRIBUTING)(\..+)?$", re.I)
+# Control characters (Cc: NUL, newline, U+0085 ...) and the Unicode line / paragraph separators (Zl, Zp: U+2028, U+2029).
+_FORBIDDEN_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
 _TOP_LEVEL = {"auto_approve", "never", "max_paths_per_task", "max_amendments_per_task", "implicit_requests"}
 
 
@@ -134,8 +138,32 @@ def normalize_pattern(pattern: str) -> str:
     return normalized + "/" if trailing and normalized else normalized
 
 
-def _fold(value: str) -> str:
-    return unicodedata.normalize("NFC", value).casefold()
+def _simple(value: str, mapping: Callable[[str], str]) -> str:
+    """``value`` mapped character by character, keeping any character whose mapping would change the length."""
+
+    return "".join(mapped if len(mapped := mapping(char)) == 1 else char for char in value)
+
+
+def _identity(value: str) -> str:
+    return value
+
+
+def _lower(value: str) -> str:
+    return _simple(value, str.lower)
+
+
+def _upper(value: str) -> str:
+    return _simple(value, str.upper)
+
+
+def _casefold(value: str) -> str:
+    return _simple(value, str.casefold)
+
+
+# The 1:1 case mappings a case-insensitive file system may apply (plus the spelling as given). A deny comparison
+# succeeds when it succeeds under any of them (fail closed); none of them changes the length of a string, so ``?`` and
+# ``[...]`` keep their meaning. The same mapping is always applied to both sides of one comparison.
+_FORMS: tuple[Callable[[str], str], ...] = (_identity, _lower, _upper, _casefold)
 
 
 def _patterns(name: str, value: Any, errors: list[str], *, named: bool) -> tuple[str, ...]:
@@ -149,6 +177,10 @@ def _patterns(name: str, value: Any, errors: list[str], *, named: bool) -> tuple
         return ()
     out: list[str] = []
     for item in value:
+        # Checked on the raw text: stripping first would silently drop a trailing newline or U+0085 and accept the rest.
+        if any(unicodedata.category(char) in _FORBIDDEN_CATEGORIES for char in item):
+            errors.append(f"{name}: an empty or control-character pattern is not a repository path or glob")
+            continue
         item = item.strip()
         if item.startswith("@"):
             if not named:
@@ -195,19 +227,35 @@ class AmendmentDecision:
         return {path: decision.to_json() for path, decision in self.paths.items()}
 
 
-def pattern_matches(path: str, pattern: str, *, fold: bool = False) -> bool:
-    """A pattern with ``/`` is anchored at the repository root, one without matches the file name at any depth;
-    a trailing ``/`` means everything below that directory. ``*`` crosses ``/`` (the contract's glob rule). Both sides
-    are normalised first (``./``, ``//``, Unicode); ``fold`` also ignores case (the deny comparisons)."""
-
-    path, pattern = normalize_path(path), normalize_pattern(pattern)
-    if fold:
-        path, pattern = _fold(path), _fold(pattern)
+def _match(path: str, pattern: str) -> bool:
     if pattern.endswith("/"):
         pattern += "*"
     if "/" not in pattern:
         return fnmatch.fnmatchcase(path, pattern) or fnmatch.fnmatchcase(posixpath.basename(path), pattern)
     return fnmatch.fnmatchcase(path, pattern)
+
+
+def pattern_matches(path: str, pattern: str, *, fold: bool = False) -> bool:
+    """A pattern with ``/`` is anchored at the repository root, one without matches the file name at any depth;
+    a trailing ``/`` means everything below that directory. ``*`` crosses ``/`` (the contract's glob rule). Both sides
+    are normalised first (``./``, ``//``, Unicode); ``fold`` also ignores case (the deny comparisons): it matches when
+    the spelling as given or any length-preserving case mapping of both sides matches, so a deny never depends on one
+    folding rule (``casefold`` alone would turn ``ß`` into ``ss`` and miss ``file?.md``)."""
+
+    path, pattern = normalize_path(path), normalize_pattern(pattern)
+    if not fold:
+        return _match(path, pattern)
+    return any(_match(form(path), form(pattern)) for form in _FORMS)
+
+
+def contract_pattern_matches(path: str, pattern: str) -> bool:
+    """The task contract's own glob rule (``contracts.task.path_matches``: the whole path, anchored at the root, ``*``
+    crossing ``/``; a pattern without ``/`` is *not* matched against the file name) in every case spelling, for the
+    contract's ``prohibited_files``. A root-only ``README.md`` therefore never covers ``docs/README.md``."""
+
+    path = normalize_path(path)
+    patterns = {unicodedata.normalize("NFC", pattern), normalize_pattern(pattern)}
+    return any(fnmatch.fnmatchcase(form(path), form(candidate)) for form in _FORMS for candidate in patterns)
 
 
 def _any(path: str, patterns: Sequence[str], *, fold: bool = False) -> str | None:
@@ -217,11 +265,11 @@ def _any(path: str, patterns: Sequence[str], *, fold: bool = False) -> str | Non
 def _protected_dir(path: str) -> str | None:
     """The built-in protected directory category ``path`` sits in, at any depth (case-insensitive), else ``None``."""
 
-    parts = _fold(normalize_path(path)).split("/")[:-1]  # directories only: a file named ``infra`` is not a directory
+    directories = normalize_path(path).split("/")[:-1]  # directories only: a file named ``infra`` is not a directory
     for category in BUILTIN_NEVER_DIRS:
-        wanted = category.split("/")
-        for start in range(len(parts) - len(wanted) + 1):
-            if parts[start:start + len(wanted)] == wanted:
+        for form in _FORMS:
+            parts, wanted = [form(part) for part in directories], [form(part) for part in category.split("/")]
+            if any(parts[start:start + len(wanted)] == wanted for start in range(len(parts) - len(wanted) + 1)):
                 return category
     return None
 
@@ -263,12 +311,15 @@ def decide_path(
     if not path or path.startswith(("/", "../")) or path == "..":
         return PathDecision("deny", "unsafe_path")
     prohibited = [str(pattern) for pattern in task.get("prohibited_files", ())]
-    if path_matches(raw, prohibited) or path_matches(path, prohibited) or _any(path, prohibited, fold=True):
+    if (
+        path_matches(raw, prohibited) or path_matches(path, prohibited)
+        or any(contract_pattern_matches(path, pattern) for pattern in prohibited)
+    ):
         return PathDecision("deny", "prohibited_by_contract")  # the verifier's own rule, and its case aliases
-    folded = _fold(path)
     for interface in task.get("frozen_interfaces", ()):
-        if any(folded == _fold(normalize_path(str(location))) for location in interface.get("locations", ())):
-            return PathDecision("deny", "frozen_interface")
+        for location in interface.get("locations", ()):
+            if any(form(path) == form(normalize_path(str(location))) for form in _FORMS):
+                return PathDecision("deny", "frozen_interface")
     configured = _any(path, policy.never, fold=True)
     if configured is not None:
         return PathDecision("deny", f"never:{configured}")

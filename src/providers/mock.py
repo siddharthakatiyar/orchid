@@ -276,6 +276,7 @@ class DeterministicMockProvider:
                         root,
                         "diff",
                         "--name-only",
+                        "--ignore-submodules=none",  # the verifier's rule: no configuration hides a gitlink change
                         "-z",  # verbatim names: the supervisor's own diff is NUL-delimited, never Git-quoted
                         input_sha,
                         head_sha,

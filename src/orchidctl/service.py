@@ -182,6 +182,14 @@ def scope_amendment_policy_for(ctx: Context, project_id: str) -> Any:
     return None if record is None else record.policy.scope_amendment
 
 
+def scope_amendment_policy_source_for(ctx: Context, project_id: str) -> Any:
+    """A zero-argument reader of the project's *current* scope-amendment policy, for the supervisor: read on every
+    decision, so an owner's approval is judged against the policy of the moment it is committed (not the one in force
+    when the supervisor was built, which may be hours old)."""
+
+    return lambda: scope_amendment_policy_for(ctx, project_id)
+
+
 def build_supervisor(
     ctx: Context, project_id: str, repo_path: str | Path, *, artifact_root: str | Path | None = None, **options: Any
 ) -> Any:
@@ -197,7 +205,7 @@ def build_supervisor(
         raise ValueError("context_provider comes from the project's standing policy, not from the caller")
     if "budget_guard" in options:
         raise ValueError("the budget guard comes from the project's standing policy, not from the caller")
-    if "scope_amendment_policy" in options:
+    if "scope_amendment_policy" in options or "scope_amendment_policy_source" in options:
         raise ValueError("the scope-amendment policy comes from the project's standing policy, not from the caller")
     return TruthSliceSupervisor(
         ctx.store,
@@ -205,7 +213,7 @@ def build_supervisor(
         artifact_root if artifact_root is not None else ctx.root / "artifacts" / project_id,
         context_provider=context_provider_for(ctx, project_id),
         budget_guard=budget_guard_for(ctx, project_id),
-        scope_amendment_policy=scope_amendment_policy_for(ctx, project_id),
+        scope_amendment_policy_source=scope_amendment_policy_source_for(ctx, project_id),
         project_id=project_id,
         **options,
     )
