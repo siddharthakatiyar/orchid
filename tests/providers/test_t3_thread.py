@@ -173,7 +173,9 @@ def test_runtime_mode_mismatch_aborts_before_any_work(tmp_path, mode):
         raw = adapter_for(server, tmp_path).invoke_raw(request, CancellationToken())
         thread = server.threads["thread-1"]
         assert thread.dispatched == []  # the prompt was never sent
-        assert len(thread.interrupts) >= 1  # and the thread was told to stop (then the stop is confirmed)
+        # Nothing runs on the thread, so there is no run an interrupt could name (``runId`` is required since 0.1.15):
+        # the stop is confirmed from a fresh snapshot instead, and no malformed interrupt is ever sent.
+        assert thread.interrupts_refused == [] and None in thread.subscriptions
     assert raw.adapter_status is AdapterStatus.MISCONFIGURED and raw.safe_error_code == "t3_runtime_mode_mismatch"
 
 

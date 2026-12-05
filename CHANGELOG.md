@@ -15,6 +15,12 @@ code.
 
 ### Added
 
+- `[t3] accepted_server_versions`: the exact T3 Code versions the owner approved (default: the built-in pin `0.1.13`; no
+  wildcards or ranges; an empty list is refused), so an auto-updated T3 Nightly can be approved without a code change.
+  A provider failure now records the adapter's safe code and bounded detail in `execution-result.json` (`failure_reason`,
+  `failure_detail`) and in the BLOCKED reason `orchidctl events` prints, e.g.
+  `provider_provider_failed:needs_human:t3_version_not_pinned server_version=0.1.15-nightly.20261205.5786`. The T3 engine
+  always names the run in `run.interrupt` (`runId` is required by T3 0.1.15).
 - `orchidctl serve --loop --t3-config FILE` selects the T3 Code engine ([docs/T3_ENGINE.md](docs/T3_ENGINE.md)): a `[t3]` config
   binds a declared instance and model to each role (`[t3.roles.implementation]`, `[t3.roles.review]`, different provider
   families required), takes the scoped session token from `$ORCHID_T3_TOKEN` (or `token_env`) or a 0600 `token_file` (never

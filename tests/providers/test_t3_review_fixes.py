@@ -110,7 +110,11 @@ def test_a_confirmed_stop_keeps_the_timeout(tmp_path):
     request = request_for(tmp_path / "wt", timeout=1.5)
     with FakeT3Server(runs_forever()) as server:
         raw = adapter_for(server, tmp_path).invoke_raw(request, CancellationToken())
-        assert server.threads["thread-1"].runs["run-1"]["status"] == "interrupted"
+        thread = server.threads["thread-1"]
+        assert thread.runs["run-1"]["status"] == "interrupted"
+        # Every interrupt names the run: 0.1.15's command schema requires ``runId`` and rejects one without it.
+        assert thread.interrupts and all(item.get("runId") == "run-1" for item in thread.interrupts)
+        assert thread.interrupts_refused == []
     assert raw.adapter_status is AdapterStatus.TIMED_OUT
 
 

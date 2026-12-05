@@ -9,6 +9,7 @@ import json
 import fcntl
 import math
 import os
+import re
 import subprocess
 import threading
 import time
@@ -73,6 +74,24 @@ def _org_key(value: Any) -> str:
 # A legacy-path provider result that needs a human (authentication, misconfiguration, a policy refusal, or an outcome the
 # adapter could not confirm, such as a remote run that may still be going) is blocked, never retried automatically.
 _NEEDS_HUMAN_FAILURE = "provider_unavailable"
+_NOTE_TEXT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{0,127}$")
+
+
+def _failure_note(normalized: Mapping[str, Any]) -> str:
+    """``:<adapter code>`` plus ``key=value`` detail for a BLOCKED reason, so ``orchidctl events`` says why a provider
+    attempt needs a human (``provider_provider_failed:needs_human:t3_version_not_pinned server_version=0.1.15``).
+    Only identifier-like values recorded in the execution result are used; anything else is left out."""
+
+    code = normalized.get("failure_reason")
+    if not isinstance(code, str) or not _NOTE_TEXT.fullmatch(code) or code == normalized.get("failure_kind"):
+        return ""
+    detail = normalized.get("failure_detail")
+    facts = [
+        f"{key}={value}"
+        for key, value in (detail.items() if isinstance(detail, Mapping) else ())
+        if isinstance(key, str) and isinstance(value, str) and _NOTE_TEXT.fullmatch(key) and _NOTE_TEXT.fullmatch(value)
+    ]
+    return ":" + " ".join([code, *facts])
 
 
 class SupervisorCrash(RuntimeError):
@@ -741,13 +760,13 @@ class TruthSliceSupervisor:
                 return self._block(
                     task,
                     evidence=[self._artifact_evidence(artifact, "execution_result")],
-                    reason=f"configured_provider_{normalized['status']}",
+                    reason=f"configured_provider_{normalized['status']}{_failure_note(normalized)}",
                 )
             if normalized.get("failure_kind") == _NEEDS_HUMAN_FAILURE:
                 return self._block(
                     task,
                     evidence=[self._artifact_evidence(artifact, "execution_result")],
-                    reason=f"provider_{normalized['status']}:needs_human",
+                    reason=f"provider_{normalized['status']}:needs_human{_failure_note(normalized)}",
                 )
             return self._retry_or_block(
                 task,
@@ -1090,13 +1109,13 @@ class TruthSliceSupervisor:
                 return self._block(
                     task,
                     evidence=[self._artifact_evidence(result_artifact, "execution_result")],
-                    reason=f"configured_review_provider_{normalized['status']}",
+                    reason=f"configured_review_provider_{normalized['status']}{_failure_note(normalized)}",
                 )
             if normalized.get("failure_kind") == _NEEDS_HUMAN_FAILURE:
                 return self._block(
                     task,
                     evidence=[self._artifact_evidence(result_artifact, "execution_result")],
-                    reason=f"review_provider_{normalized['status']}:needs_human",
+                    reason=f"review_provider_{normalized['status']}:needs_human{_failure_note(normalized)}",
                 )
             return self._retry_or_block(
                 task,
@@ -2499,6 +2518,13 @@ class TruthSliceSupervisor:
                 None,
                 "adapter_status",
             )
+        failure_facts: dict[str, Any] = {}
+        if status != "succeeded" and result is not None and result.failure_reason:
+            # The adapter's safe code (``t3_version_not_pinned``, ``t3_token_missing``...) and its bounded detail: the
+            # owner's answer to "why", which ``failure_kind`` (a routing class) does not carry. Never native text.
+            failure_facts["failure_reason"] = result.failure_reason
+            if result.failure_detail:
+                failure_facts["failure_detail"] = dict(result.failure_detail)
         started_at = audit.started_at if audit else datetime.now(UTC).isoformat().replace("+00:00", "Z")
         finished_at = audit.finished_at if audit and audit.finished_at else datetime.now(UTC).isoformat().replace("+00:00", "Z")
         return {
@@ -2511,6 +2537,7 @@ class TruthSliceSupervisor:
             "attempt": request.worker.attempt,
             "status": status,
             "failure_kind": failure_kind,
+            **failure_facts,
             "provider": provider or audit.provider,
             "provider_org": provider_org or audit.provider_org,
             "model": model or audit.model,

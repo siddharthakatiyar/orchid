@@ -284,6 +284,8 @@ class ProviderExecutionResult:
     stderr_path: Path | None = None
     usage: ProviderUsage = field(default_factory=ProviderUsage)
     limit_signal: LimitSignal | None = None
+    # Bounded ``(key, value)`` facts behind ``failure_reason`` (adapter ``safe_error_detail``), e.g. a reported version.
+    failure_detail: tuple[tuple[str, str], ...] = ()
 
     @property
     def succeeded(self) -> bool:

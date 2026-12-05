@@ -12,6 +12,8 @@ Configuration is a ``[t3]`` table (TOML) or ``"t3"`` object (JSON)::
     token_env = "ORCHID_T3_TOKEN"        # the bearer session, scoped; never the owner's
     project_id = "<T3 project id>"
     state_dir = "~/.orchid/t3"           # optional; durable replay cursors live here
+    # accepted_server_versions = ["0.1.13", "0.1.15-nightly.20261205.5786"]
+    #                                    # optional; exact T3 versions the owner approved (default: the built-in pin)
     # token_file = "/path/to/t3-token"   # alternative to token_env: a 0600 file owned by this user
 
     [[t3.instances]]
@@ -23,6 +25,11 @@ Configuration is a ``[t3]`` table (TOML) or ``"t3"`` object (JSON)::
     [t3.roles.implementation]            # used by ``orchidctl serve --loop --t3-config`` (orchidctl.t3_engine)
     instance_id = "claudeAgent"
     model = "claude-sonnet-5-5"
+
+``accepted_server_versions`` lists the exact ``serverVersion`` strings (a leading ``v`` is ignored) the engine may talk
+to; any other reported version refuses the attempt (``t3_version_not_pinned``). There are no wildcards or ranges: T3's
+orchestration API is unversioned, so the owner approves each version after checking it. Absent, it is the built-in pin
+(``T3_PINNED_VERSION``); an empty list is refused.
 
 A plain ``ws://`` URL is accepted for a loopback host only, unless ``allow_plaintext_network = true`` says the
 operator knows the bearer token crosses a network link unencrypted (a VM talking to its own host, for example).
@@ -46,7 +53,7 @@ from urllib.parse import urlsplit
 from contracts import ContractValidationError
 
 from .t3_client import Secret
-from .t3_protocol import RESTRICTED_RUNTIME_MODE
+from .t3_protocol import RESTRICTED_RUNTIME_MODE, T3_PINNED_VERSION, is_exact_server_version, normalize_server_version
 
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -56,7 +63,7 @@ ROLE_NAMES = ("implementation", "review")
 MAX_TOKEN_FILE_BYTES = 4096
 _TABLE_KEYS = frozenset({
     "url", "project_id", "token_env", "token_file", "state_dir", "approval_timeout_seconds", "require_server_config",
-    "allow_plaintext_network", "provider_timeout_seconds", "instances", "roles", "project_ids",
+    "allow_plaintext_network", "provider_timeout_seconds", "instances", "roles", "project_ids", "accepted_server_versions",
 })
 
 
@@ -209,6 +216,8 @@ class T3EngineConfig:
     roles: tuple[T3RoleBinding, ...] = ()
     # Orchid project id -> T3 project id; projects not listed use ``project_id``.
     project_ids: tuple[tuple[str, str], ...] = ()
+    # Exact T3 ``serverVersion`` strings the owner approved; any other reported version refuses the attempt.
+    accepted_server_versions: tuple[str, ...] = (T3_PINNED_VERSION,)
     # Held only when a caller passes it explicitly (tests, a secret manager); otherwise read from
     # ``token_env`` at use time so the token never sits in a config object or file.
     _token: Secret | None = field(default=None, repr=False, compare=False)
@@ -243,7 +252,20 @@ class T3EngineConfig:
         for orchid_project, t3_project in self.project_ids:
             if not orchid_project or not t3_project:
                 raise ContractValidationError("t3 project_ids entries need an Orchid and a T3 project id")
+        if not isinstance(self.accepted_server_versions, tuple) or not self.accepted_server_versions:
+            raise ContractValidationError("t3 accepted_server_versions must list at least one exact T3 version")
+        for version in self.accepted_server_versions:
+            if not isinstance(version, str) or not is_exact_server_version(version):
+                raise ContractValidationError(
+                    f"t3 accepted_server_versions: {version!r} is not an exact T3 version "
+                    "(no wildcards or ranges; for example \"0.1.13\")"
+                )
         self._validate_roles()
+
+    def accepts_server_version(self, reported: str) -> bool:
+        """Whether a ``serverVersion`` reported by T3 is one the owner approved (exact match, leading ``v`` ignored)."""
+
+        return normalize_server_version(reported) in self.accepted_server_versions
 
     def _validate_roles(self) -> None:
         seen = [binding.role for binding in self.roles]
@@ -345,6 +367,7 @@ def parse_t3_config(data: Mapping[str, Any]) -> T3EngineConfig:
     state_dir = table.get("state_dir")
     token_file = table.get("token_file")
     return T3EngineConfig(
+        accepted_server_versions=_accepted_versions(table),
         url=str(table.get("url", "")),
         project_id=str(table.get("project_id", "")),
         token_env=str(table.get("token_env", DEFAULT_TOKEN_ENV)),
@@ -358,6 +381,17 @@ def parse_t3_config(data: Mapping[str, Any]) -> T3EngineConfig:
         roles=tuple(roles),
         project_ids=tuple((str(key), str(value)) for key, value in raw_projects.items()),
     )
+
+
+def _accepted_versions(table: Mapping[str, Any]) -> tuple[str, ...]:
+    if "accepted_server_versions" not in table:
+        return (T3_PINNED_VERSION,)
+    raw = table["accepted_server_versions"]
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ContractValidationError("t3 accepted_server_versions must be a list of version strings")
+    if not raw:
+        raise ContractValidationError("t3 accepted_server_versions must list at least one exact T3 version")
+    return tuple(dict.fromkeys(normalize_server_version(item) for item in raw))
 
 
 def _strict_bool(table: Mapping[str, Any], key: str, default: bool) -> bool:

@@ -22,6 +22,9 @@ from contracts import (
 ADAPTER_OUTCOME_VERSION = "1"
 MAX_DIAGNOSTIC_ARTIFACT_BYTES = 16 * 1024
 _SAFE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,95}$")
+# Values of ``safe_error_detail``: short identifier-like facts (a version, an id), never native text.
+_SAFE_DETAIL_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{0,127}$")
+MAX_SAFE_ERROR_DETAILS = 4
 
 
 class AdapterStatus(StrEnum):
@@ -59,6 +62,28 @@ class AdapterArtifact:
             raise ValueError("artifact sha256 must be lowercase hexadecimal")
 
 
+def validate_safe_error_detail(detail: object) -> tuple[tuple[str, str], ...]:
+    """``detail`` as a tuple of ``(safe key, safe value)`` pairs, or ``ValueError``."""
+
+    if detail is None:
+        return ()
+    if not isinstance(detail, (tuple, list)) or len(detail) > MAX_SAFE_ERROR_DETAILS:
+        raise ValueError("safe_error_detail must be a short sequence of (key, value) pairs")
+    pairs: list[tuple[str, str]] = []
+    for item in detail:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise ValueError("safe_error_detail entries must be (key, value) pairs")
+        key, value = item
+        if not isinstance(key, str) or _SAFE_CODE.fullmatch(key) is None:
+            raise ValueError("safe_error_detail keys must be bounded identifiers")
+        if not isinstance(value, str) or _SAFE_DETAIL_VALUE.fullmatch(value) is None:
+            raise ValueError("safe_error_detail values must be bounded identifier-like strings")
+        pairs.append((key, value))
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise ValueError("safe_error_detail keys must be unique")
+    return tuple(pairs)
+
+
 @dataclass(frozen=True)
 class RawAdapterOutcome:
     """Facts returned by an adapter before retry or task-state policy is applied.
@@ -84,6 +109,9 @@ class RawAdapterOutcome:
     native_usage: ProviderUsage = field(default_factory=ProviderUsage)
     native_error_category: str | None = None
     safe_error_code: str | None = None
+    # Bounded facts that explain ``safe_error_code`` (for example ``("server_version", "0.1.15")``): safe keys and
+    # identifier-like values only, never native error text, tokens or paths.
+    safe_error_detail: tuple[tuple[str, str], ...] = ()
     # Structured limit facts (kind and reset time only; never native text). See contracts.limits.
     limit_signal: LimitSignal | None = None
 
@@ -123,6 +151,7 @@ class RawAdapterOutcome:
             raise ValueError("native_error_category must be a bounded category identifier")
         if self.safe_error_code is not None and _SAFE_CODE.fullmatch(self.safe_error_code) is None:
             raise ValueError("safe_error_code must be a bounded stable identifier")
+        object.__setattr__(self, "safe_error_detail", validate_safe_error_detail(self.safe_error_detail))
         if self.diagnostic_artifact is not None:
             if not self.diagnostic_artifact.redacted:
                 raise ValueError("diagnostic artifacts must be marked redacted")
@@ -229,6 +258,7 @@ def classify_adapter_outcome(
         ),
     }
     outcome, failure_reason = status_map[raw_outcome.adapter_status]
+    failure_detail: tuple[tuple[str, str], ...] = ()
     if raw_outcome.adapter_status is AdapterStatus.COMPLETED and (
         raw_outcome.exit_code not in {None, 0}
         or raw_outcome.termination_signal is not None
@@ -238,10 +268,12 @@ def classify_adapter_outcome(
     elif raw_outcome.safe_error_code is not None and outcome is not NormalizedOutcome.SUCCESS:
         # Safe adapter detail is an execution fact, never a provider-native exception string.
         failure_reason = raw_outcome.safe_error_code
+        failure_detail = raw_outcome.safe_error_detail
     return ProviderExecutionResult(
         outcome=outcome,
         audit=audit,
         failure_reason=failure_reason,
+        failure_detail=failure_detail,
         exit_code=raw_outcome.exit_code,
         stdout_path=(
             raw_outcome.stdout_artifact.path
@@ -270,4 +302,5 @@ __all__ = [
     "OutcomeClassificationContext",
     "RawAdapterOutcome",
     "classify_adapter_outcome",
+    "validate_safe_error_detail",
 ]

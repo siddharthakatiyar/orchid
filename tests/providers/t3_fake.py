@@ -41,6 +41,7 @@ class FakeThread:
         self.dispatched: list[dict[str, Any]] = []
         self.dispatched_all: list[dict[str, Any]] = []  # every dispatched command, whatever its type
         self.interrupts: list[dict[str, Any]] = []
+        self.interrupts_refused: list[dict[str, Any]] = []
         self.subscriptions: list[int | None] = []  # afterSequence of every subscribe
         self.changed = asyncio.Event()
         self.connections: set[Any] = set()
@@ -299,6 +300,11 @@ class FakeT3Server:
                 await connection.close()
                 return
         elif kind == "run.interrupt":
+            if not payload.get("runId"):  # required by the 0.1.15 command schema (``runId: RunId``)
+                thread.interrupts_refused.append(payload)
+                await self._send(connection, {"_tag": "Exit", "requestId": request_id, "exit": {
+                    "_tag": "Failure", "cause": [{"_tag": "Die", "defect": 'Missing key\n  at ["runId"]'}]}})
+                return
             thread.interrupts.append(payload)
             if self.honor_interrupts:
                 if thread.script_task is not None and not thread.script_task.done():

@@ -53,6 +53,7 @@ from .t3_protocol import (
     interrupt_payload,
     launch_payload,
     message_dispatch_payload,
+    normalize_server_version,
     read_provider_failure,
     respond_payload,
     safe_id,
@@ -82,6 +83,13 @@ def _now() -> str:
 
 def _printable_id(value: Any) -> str | None:
     return _SAFE_TEXT.sub("_", value)[:200] if isinstance(value, str) and value else None
+
+
+def _safe_version(value: str) -> str:
+    """A reported server version as a bounded, identifier-safe string (it is written into results and event reasons)."""
+
+    text = _SAFE_TEXT.sub("_", normalize_server_version(value))[:64]
+    return text or "empty"
 
 
 def _same_path(reported: Any, expected: str) -> bool:
@@ -332,6 +340,11 @@ class T3ThreadAdapter:
             native_turn_id=extra.get("run_id"),
             native_usage=usage,
             safe_error_code=code if status is not AdapterStatus.COMPLETED else None,
+            safe_error_detail=(
+                (("server_version", extra["server_version"]),)
+                if status is not AdapterStatus.COMPLETED and isinstance(extra.get("server_version"), str)
+                else ()
+            ),
             limit_signal=extra.get("limit_signal"),
         )
 
@@ -492,11 +505,8 @@ class T3ThreadAdapter:
 
         async def confirm() -> bool:
             async with T3Client(self.config.url, token) as client:
-                await client.call(
-                    METHOD_DISPATCH_COMMAND,
-                    interrupt_payload(command_id=f"{state.command_id}-stop-{time.time_ns()}", thread_id=thread_id, run_id=None),
-                )
                 view = ThreadView()
+                interrupted: str | None = None
                 stream = client.stream(METHOD_SUBSCRIBE_THREAD, subscribe_payload(thread_id, None))
                 try:
                     async for item in stream:
@@ -507,6 +517,17 @@ class T3ThreadAdapter:
                             return True  # launched, never started: nothing runs
                         if run is not None and run.get("status") in TERMINAL_RUN_STATUSES:
                             return True
+                        run_id = self._run_id(view)
+                        if run_id and run_id != interrupted:
+                            # ``run.interrupt`` names the run (``runId`` is required by 0.1.15's command schema), so the
+                            # snapshot comes first; a later run seen while waiting is interrupted too.
+                            await client.call(
+                                METHOD_DISPATCH_COMMAND,
+                                interrupt_payload(
+                                    command_id=f"{state.command_id}-stop-{time.time_ns()}", thread_id=thread_id, run_id=run_id
+                                ),
+                            )
+                            interrupted = run_id
                 finally:
                     await stream.aclose()
             return False
@@ -584,13 +605,15 @@ class T3ThreadAdapter:
         if flags:
             raise _Stop(AdapterStatus.MISCONFIGURED, "t3_auto_routing_enabled")
         reported = find_key(config, "serverVersion")
-        from .t3_protocol import T3_PINNED_VERSION
-
         if not isinstance(reported, str):
             if self.config.require_server_config:
                 raise _Stop(AdapterStatus.MISCONFIGURED, "t3_version_unknown")
-        elif reported.strip().lstrip("v") != T3_PINNED_VERSION:
-            raise _Stop(AdapterStatus.MISCONFIGURED, "t3_version_not_pinned")
+        elif not self.config.accepts_server_version(reported):
+            # The reported version travels with the refusal (sanitized, bounded) so the owner sees which version to vet
+            # and add to ``accepted_server_versions``.
+            raise _Stop(
+                AdapterStatus.MISCONFIGURED, "t3_version_not_pinned", server_version=_safe_version(reported)
+            )
 
     async def _launch(
         self, client: T3Client, request: ProviderRequest, state: _AttemptState
@@ -616,22 +639,24 @@ class T3ThreadAdapter:
         state.thread_id = thread_id
         state.save()
         if view.runtime_mode != RESTRICTED_RUNTIME_MODE:
-            await self._abort_thread(client, state, thread_id)
+            await self._abort_thread(client, state, thread_id, self._run_id(view))
             raise _Stop(AdapterStatus.MISCONFIGURED, "t3_runtime_mode_mismatch", thread_id=_printable_id(thread_id))
         if view.instance_id != self.instance_id:
-            await self._abort_thread(client, state, thread_id)
+            await self._abort_thread(client, state, thread_id, self._run_id(view))
             raise _Stop(AdapterStatus.MISCONFIGURED, "t3_instance_mismatch", thread_id=_printable_id(thread_id))
         # A thread resolved by ``commandId`` may be an older thread of the same execution id in another checkout (or
         # project): never send this attempt's prompt to it, and never accept its report.
         if not _same_path(view.worktree_path, str(worker.worktree_path)):
-            await self._abort_thread(client, state, thread_id)
+            await self._abort_thread(client, state, thread_id, self._run_id(view))
             raise _Stop(AdapterStatus.MISCONFIGURED, "t3_worktree_mismatch", thread_id=_printable_id(thread_id))
         if view.project_id != self.config.project_id:
-            await self._abort_thread(client, state, thread_id)
+            await self._abort_thread(client, state, thread_id, self._run_id(view))
             raise _Stop(AdapterStatus.MISCONFIGURED, "t3_project_mismatch", thread_id=_printable_id(thread_id))
         return thread_id, view
 
     async def _abort_thread(self, client: T3Client, state: _AttemptState, thread_id: str, run_id: str | None = None) -> None:
+        if not run_id:
+            return  # nothing started on this thread that an interrupt could name (``runId`` is required)
         try:
             await client.call(
                 METHOD_DISPATCH_COMMAND,

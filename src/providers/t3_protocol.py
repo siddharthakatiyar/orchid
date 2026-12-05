@@ -23,6 +23,8 @@ T3_THREAD_ADAPTER_VERSION = "t3_thread_v1/1"
 # The T3 Code release this engine was written and fixture-tested against.
 T3_PINNED_VERSION = "0.1.13"
 T3_PINNED_COMMIT = "bc0f04da94f64b5e487c598761a43b4cf06b2ac9"
+# An owner-approved server version (``[t3] accepted_server_versions``): an exact version string, never a wildcard or range.
+_SERVER_VERSION = re.compile(r"^[0-9][A-Za-z0-9.+-]{0,127}$")
 ORCHESTRATION_PROTOCOL_VERSION = 2
 ORCHESTRATION_PROTOCOL_QUERY_PARAM = "orchestrationProtocol"
 
@@ -66,6 +68,20 @@ def safe_id(value: str, *, label: str = "id") -> str:
     if not isinstance(value, str) or _SAFE_ID.fullmatch(value) is None:
         raise ProtocolError(f"{label} is not a bounded identifier")
     return value
+
+
+def normalize_server_version(value: str) -> str:
+    """A reported or configured T3 version in comparable form: surrounding whitespace and one leading ``v`` removed."""
+
+    text = value.strip()
+    return text[1:] if text[:1] in ("v", "V") else text
+
+
+def is_exact_server_version(value: str) -> bool:
+    """Whether ``value`` (already normalized) is one exact version string: digits first, then letters, digits and
+    ``.+-`` only, so ``*``, ``x`` ranges such as ``>=0.1`` or ``0.1.*`` and spaces are refused."""
+
+    return isinstance(value, str) and _SERVER_VERSION.fullmatch(value) is not None
 
 
 # -- RPC framing (Effect RPC, JSON serialization) ---------------------------------------------

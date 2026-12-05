@@ -37,6 +37,8 @@ Code: `src/providers/t3_adapter.py` (engine), `t3_client.py` (WebSocket client),
    approval_timeout_seconds = 120
    provider_timeout_seconds = 1800    # per attempt, used by `orchidctl serve`
    # allow_plaintext_network = true   # only for ws:// to a non-loopback host (see "Orchid in a VM" below)
+   # accepted_server_versions = ["0.1.13", "0.1.15-nightly.20261205.5786"]
+   #                                  # exact T3 versions you approved (default: the built-in pin); see "Upgrading the T3 pin"
 
    [[t3.instances]]
    instance_id = "claudeAgent"        # the T3 provider instance id
@@ -140,8 +142,10 @@ the owner can.
    `snoozeLimitedThreads` and `autoResumeLimitedThreads` (and `serverVersion` under `environment`), so those two are guarded; but
    `loadBalancingEnabled` is a *client* setting and is absent from the server config, so the guard cannot see it and the owner
    must keep it off. If the config cannot be
-   read the attempt is refused unless `require_server_config = false`. A reported `serverVersion` other than the pin is
-   refused (`t3_version_not_pinned`), and so is a missing or non-string one (`t3_version_unknown`) unless
+   read the attempt is refused unless `require_server_config = false`. A reported `serverVersion` that is not in
+   `accepted_server_versions` (default: the built-in pin) is refused (`t3_version_not_pinned`); the execution result records
+   `failure_reason` and `failure_detail.server_version`, and the BLOCKED reason (`orchidctl events`) reads
+   `provider_provider_failed:needs_human:t3_version_not_pinned server_version=<reported>`. So is a missing or non-string one (`t3_version_unknown`) unless
    `require_server_config = false` (which `orchidctl serve` refuses).
 2. `orchestration.launchThread` with an explicit `instanceId` and model, `runtimeMode: "approval-required"`,
    `workspaceStrategy: existing_worktree` on the attempt worktree and the attempt id (`execution_id`) as `commandId`: launching again
@@ -255,7 +259,18 @@ independence is decided.
 
 ## Upgrading the T3 pin
 
-`tests/fixtures/t3/protocol-0.1.13.json` and `providers.t3_protocol.T3_PINNED_VERSION` move together, and
+**Owner approval of a newer T3 build (no code change).** T3 Code Nightly updates itself, so the server can report a version
+the engine was not recorded against. List each version you have checked in `[t3] accepted_server_versions`, exact strings
+(a leading `v` is ignored; no wildcards or ranges, an empty list is refused). Leaving the setting out accepts only the built-in
+pin. Before adding a version, check that the RPC methods and payloads in `providers/t3_protocol.py` are unchanged in it.
+
+`0.1.15-nightly.20261205.5786` was checked on 2026-12-06 by reading the app bundle's server code, without a live run:
+the four methods, `orchestrationProtocol=2`, the launch, `message.dispatch` and `runtime-request.respond` inputs, the
+`subscribeThread` stream items (snapshot / event / synchronized), the run, request and turn-item fields the engine reads,
+`environment.serverVersion` and the two guarded settings are as at 0.1.13. One difference: `run.interrupt` requires `runId`
+there, so the engine now always names the run it interrupts (and sends no interrupt for a thread with no run).
+
+**Moving the built-in pin.** `tests/fixtures/t3/protocol-0.1.13.json` and `providers.t3_protocol.T3_PINNED_VERSION` move together, and
 `tests/providers/test_t3_contract.py` fails if they do not or if a request builder or reader changes shape. To upgrade:
 record the messages from the new version against a throwaway project, replace the fixture, change the pin and this page,
 run the suite, then run the live checklist.
