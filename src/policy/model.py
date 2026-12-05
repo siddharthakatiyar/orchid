@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import shlex
 from collections.abc import Mapping, Sequence
@@ -130,10 +131,14 @@ def _commands(name: str, value: Any, errors: list[str]) -> tuple[tuple[str, ...]
 def _non_negative(name: str, value: Any, errors: list[str]) -> float:
     if value is None:
         return 0.0
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
-        errors.append(f"{name} must be a number >= 0")
-        return 0.0
-    return float(value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            if math.isfinite(value) and value >= 0:
+                return float(value)
+        except OverflowError:
+            pass  # an integer can exceed the range of the float used for USD
+    errors.append(f"{name} must be a number >= 0 and finite")
+    return 0.0
 
 
 def parse_policy(document: Any) -> ProjectPolicy:

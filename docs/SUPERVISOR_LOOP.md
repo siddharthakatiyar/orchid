@@ -48,8 +48,10 @@ exhausted credits poll at 15 min / 30 min / 1 h. The loop is level-triggered ove
    This is bounded. After `max_provider_resumes` resumes (default 3) that ended in another limit, or once the task has
    been parked longer than `provider_wait_deadline` (default 8 days, longer than a weekly window), the loop moves it
    `PROVIDER_WAIT → ESCALATED` with the reason `provider_wait_exhausted: ...` and releases its waits. A streak ends when an
-   attempt gets past the provider call (SELF_TEST or later), so a later, unrelated limit starts fresh.
-4. Nothing is woken while the global control mode is not `RUNNING`; a per-task pause keeps a task from being driven.
+   attempt gets past the provider call (SELF_TEST or later), through a `revise`, or through an accepted owner `retry`, so a later,
+   unrelated limit starts fresh.
+4. Nothing is woken while the global control mode is not `RUNNING`; a per-task pause keeps a task from being driven, and a
+   paused `PROVIDER_WAIT` task stays parked past its probe time (its wait stays open) until it is resumed.
 
 `RETRYABLE` (an attempt failed and the budget has room) is retried **automatically**: after a backoff from the moment it
 became RETRYABLE (15 s, 30 s, 60 s ... capped at 5 min) the loop moves it `RETRYABLE → READY`. The bound is the task's

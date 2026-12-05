@@ -90,6 +90,7 @@ class _ConfiguredCallOutcome:
     uncertain: bool = False
     # Set when a standing policy covers the project, the call is outside it and no per-call grant exists.
     policy_blocked: str | None = None
+    budget_stop: str | None = None
 
 
 class TruthSliceSupervisor:
@@ -114,6 +115,7 @@ class TruthSliceSupervisor:
         provider_timeout_seconds: float | None = None,
         crash_after_state: str | None = None,
         mirror_refresh: Callable[[], object] | None = None,
+        budget_guard=None,
     ) -> None:
         if configured_execution is not None and any(
             value is not None
@@ -178,6 +180,8 @@ class TruthSliceSupervisor:
         self.implementation_plan = dict(implementation_plan or {})
         self.review_plan = dict(review_plan or {"summary": "No blocking findings.", "findings": []})
         self.configured_execution = configured_execution
+        # Opt-in dollar budget (policy.BudgetGuard, built from the standing policy by orchidctl.service.build_supervisor).
+        self.budget_guard = budget_guard
         # Live provider availability. The clock is replaceable (``self.availability.clock``).
         self.availability = AvailabilityStore(store)
         if configured_execution is not None and configured_execution.availability_overlay is None:
@@ -288,6 +292,15 @@ class TruthSliceSupervisor:
             if state in {TaskState.READY, TaskState.RUNNING, TaskState.SELF_TEST, TaskState.RETRYABLE}:
                 from supervisor.review_continuation import enforce_review_only
                 enforce_review_only(self, task, role='implement')
+            if self.budget_guard is not None and state in {TaskState.READY, TaskState.RUNNING, TaskState.REVIEW}:
+                if state is TaskState.REVIEW:
+                    role = "review"
+                else:
+                    prior_attempts = len(durable["attempts"]) - (1 if state is TaskState.RUNNING else 0)
+                    role = "revise" if prior_attempts > 0 else "implement"
+                reason = self._block_for_budget(task, role, durable)
+                if reason is not None:
+                    return self._outcome(str(task["task_id"]), reason=reason)
             if state is TaskState.DRAFT:
                 self._accept(task)
             elif state is TaskState.READY:
@@ -409,6 +422,20 @@ class TruthSliceSupervisor:
             same = stored == dict(task)
         if not same or durable["base_sha"] != task["base_sha"]:
             raise ValueError("existing task contract differs from the supplied ticket")
+
+    def _block_for_budget(
+        self, task: Mapping[str, Any], role: str, durable: Mapping[str, Any] | None = None
+    ) -> str | None:
+        if self.budget_guard is None:
+            return None
+        if durable is None:
+            durable = self.store.get_task(str(task["task_id"]))
+        verdict = self.budget_guard.check(durable, role)
+        if verdict is None:
+            return None
+        return self._block(
+            task, evidence=[self._commit_evidence("base", str(task["base_sha"]))], reason=verdict.reason
+        )
 
     def _accept(self, task: Mapping[str, Any]) -> None:
         validate_task_repository(task)
@@ -622,6 +649,8 @@ class TruthSliceSupervisor:
                 packet=packet,
                 contributors=(),
             )
+            if configured.budget_stop is not None:
+                return configured.budget_stop
             if configured.policy_blocked is not None:
                 assert configured.artifact is not None
                 return self._block(
@@ -964,6 +993,8 @@ class TruthSliceSupervisor:
                 packet=packet,
                 contributors=contributors,
             )
+            if configured.budget_stop is not None:
+                return configured.budget_stop
             if configured.policy_blocked is not None:
                 assert configured.artifact is not None
                 return self._block(
@@ -1469,6 +1500,11 @@ class TruthSliceSupervisor:
         while True:
             if not self._checkpoint():
                 raise ClaimUnavailableError('provider dispatch stopped')
+            # Failed invocations can report spend. Recheck before routing so a budget refusal
+            # also takes precedence when the previous invocation used up the route's retries.
+            budget_stop = self._block_for_budget(task, role)
+            if budget_stop is not None:
+                return _ConfiguredCallOutcome(None, None, None, budget_stop=budget_stop)
             routing_request = service.routing_request(
                 execution_id=execution_id,
                 project_id=str(task["project_id"]),
@@ -1796,7 +1832,7 @@ class TruthSliceSupervisor:
         """Append the ``cost_recorded`` event for a provider-reported dollar figure, idempotently.
 
         Only a figure the provider itself reported, finite and non-negative: never an estimate, never a zero standing
-        in for "unknown". The model is the configured alias (the API's ``model`` is an alias, not a native id).
+        in for "unknown". Configured invocations record the model alias.
         """
 
         usd = usage.get("cost_usd")
@@ -2120,6 +2156,14 @@ class TruthSliceSupervisor:
         request: ProviderRequest,
     ) -> tuple[dict[str, Any], WorkerOutput | None, dict[str, Any]]:
         task_id = str(task["task_id"])
+
+        def announce_cost(result: Mapping[str, Any], artifact: Mapping[str, Any]) -> None:
+            self._announce_cost(
+                task_id, invocation_id=request.invocation_id, role=request.worker.role,
+                provider=result["provider"], model_alias=result["model"],
+                usage=result.get("usage") or {}, artifact=artifact,
+            )
+
         artifact_id = f"execution-result-{request.worker.execution_id}"
         existing = self.store.get_artifact(artifact_id)
         if existing is not None:
@@ -2147,6 +2191,7 @@ class TruthSliceSupervisor:
                     Path(report_path), payload["worker_report"]["sha256"]
                 )
                 output = validate_worker_output(report_payload, request)
+            announce_cost(payload, existing)
             return payload, output, existing
 
         prior_invocation = self.store.get_artifact(f"invocation-{request.worker.execution_id}")
@@ -2217,16 +2262,22 @@ class TruthSliceSupervisor:
             self._task_artifacts(task_id) / request.worker.execution_id / "execution-result.json",
             normalized,
         )
-        artifact = self.store.record_artifact(
-            artifact_id=artifact_id,
-            task_id=task_id,
-            kind="execution_result",
-            stage=request.worker.role,
-            git_sha=normalized["observed_head_sha"],
-            sha256=result_hash,
-            path=str(result_path),
-            payload={"status": normalized["status"], "failure_kind": normalized["failure_kind"]},
-        )
+
+        def commit_result() -> dict[str, Any]:
+            recorded = self.store.record_artifact(
+                artifact_id=artifact_id,
+                task_id=task_id,
+                kind="execution_result",
+                stage=request.worker.role,
+                git_sha=normalized["observed_head_sha"],
+                sha256=result_hash,
+                path=str(result_path),
+                payload={"status": normalized["status"], "failure_kind": normalized["failure_kind"]},
+            )
+            announce_cost(normalized, recorded)
+            return recorded
+
+        artifact = self.store.atomically(commit_result)
         if self._execution_by_external_id(task_id, request.invocation_id, required=False) is None:
             self.store.record_execution(
                 task_id,
@@ -2426,21 +2477,22 @@ class TruthSliceSupervisor:
         evidence: list[dict[str, Any]],
         reason: str,
     ) -> str:
-        state = self.store.get_task(str(task["task_id"]))["state"]
+        task_id = str(task["task_id"])
+        durable = self.store.get_task(task_id)
+        state = durable["state"]
         if state in {TaskState.CANCELLED.value, TaskState.DONE.value}:
             return "STOP_ALL"
         action = self._plan_action(
-            str(task["task_id"]),
+            task_id,
             kind="BLOCK_TASK",
             from_state=state,
             to_state="BLOCKED",
-            input_key=(reason + ':' + self.store.review_continuation(str(task['task_id']))['id']
-                       if self.store.review_continuation(str(task['task_id'])) else reason),
+            input_key=f"{state}:{durable['version']}:{reason}",
             reason_code=reason,
             evidence=evidence,
         )
         transitioned = self.store.transition_task(
-            str(task["task_id"]),
+            task_id,
             TaskState.BLOCKED,
             evidence=evidence,
             reason=reason,

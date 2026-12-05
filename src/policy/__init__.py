@@ -10,10 +10,13 @@ from .model import (
     parse_policy,
     policy_sha256,
 )
+from .budget import BudgetGuard, BudgetVerdict
 from .store import PolicyRecord, PolicyStore
 
 __all__ = [
     "ActionRequest",
+    "BudgetGuard",
+    "BudgetVerdict",
     "Decision",
     "PolicyError",
     "PolicyRecord",

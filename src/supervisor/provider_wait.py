@@ -227,6 +227,10 @@ class ProviderWaitReconciler:
                 # Cancelled, blocked or already resumed by someone else: nothing to wake.
                 self.availability.release_wait(task_id, provider, account, "task_not_waiting")
                 continue
+            if self.store.is_task_paused(task_id):
+                # A paused task stays parked until it is resumed (its wait stays open); the next tick after the resume wakes it.
+                report.still_waiting.append(task_id)
+                continue
             if self.availability.task_open_waits(task_id) != [(provider, account)]:
                 self.availability.release_wait(task_id, provider, account, "provider_ready")
                 continue  # still waiting on another key
