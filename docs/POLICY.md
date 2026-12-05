@@ -101,3 +101,17 @@ Execution API draft does not define.
 Every `set` and `clear` appends a row to `policy_journal` in the same transaction as the change: sequence, project,
 action, actor (`operator` for the CLI), reason, and the full before and after documents with their SHA-256. The table
 is append-only: triggers abort any `UPDATE` or `DELETE`.
+
+## `flaky_reruns`
+
+An integer 0 to 5, default 0 (off; absent from the stored document, so existing policy hashes do not change). When a
+required test fails, only that test is rerun up to this many times before the gate fails; a pass on rerun is recorded as a
+visible `flaky` verdict, not hidden (see [EXECUTION_API.md](EXECUTION_API.md#events)). The setting is read from the durable policy
+whenever tests run.
+
+## `context_provider` and the service
+
+`orchidctl.service.build_supervisor(ctx, project_id, repo_path, ...)` is the one place a service-managed supervisor is built.
+It reads the project's standing policy and passes `context_provider` (a `ContextOSProvider`, or none when absent or
+`enabled: false`) to the supervisor, so `orchidctl policy set` takes effect on the next supervisor built.
+See [CONTEXTOS_PROVIDER.md](CONTEXTOS_PROVIDER.md).

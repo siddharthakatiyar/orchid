@@ -59,6 +59,7 @@ _EVIDENCE_KINDS = frozenset(
         "diff",
         "integration_result",
         "commit",
+        "artifact",
     }
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -82,6 +83,18 @@ _ACTION_KINDS = frozenset(
     }
 )
 _CONTROL_MODES = frozenset({"RUNNING", "PAUSED", "STOPPED"})
+
+
+def _file_size(path: str | None) -> int | None:
+    """Size in bytes of an artifact's file, or ``None`` when there is no readable regular file."""
+
+    if not path:
+        return None
+    try:
+        candidate = Path(path)
+        return candidate.stat().st_size if candidate.is_file() else None
+    except OSError:
+        return None
 
 
 def _utc_now() -> str:
@@ -1261,7 +1274,59 @@ class StateStore:
                 "SELECT * FROM supervisor_artifacts WHERE id = ?", (artifact_id,)
             ).fetchone()
             assert row is not None
+            # Only a new row is announced (the call is idempotent), in the same transaction as the insert.
+            # ``bytes`` is the on-disk size when the artifact has a file; ``None`` means unknown, never a guess.
+            self._append_event(
+                conn,
+                task_id=task_id,
+                event_type="artifact_recorded",
+                from_state=None,
+                to_state=None,
+                actor="supervisor",
+                evidence=[{"kind": "artifact", "id": artifact_id, "sha256": sha256, "git_sha": git_sha, "path": path}],
+                details={"artifact_id": artifact_id, "artifact_kind": kind, "stage": stage, "bytes": _file_size(path)},
+            )
             return self._artifact_from_row(row)
+
+        return self._write(operation)
+
+    def append_event_once(
+        self,
+        *,
+        task_id: str,
+        event_type: str,
+        dedup_key: str,
+        details: Mapping[str, Any],
+        evidence: Iterable[Mapping[str, Any]],
+        actor: str = "supervisor",
+    ) -> bool:
+        """Append one durable event unless this task already has one of that type with the same ``dedup_key``.
+
+        Returns whether it was appended. Used for facts the supervisor observes (cost, flaky tests) so that a
+        replay after a crash never repeats them.
+        """
+
+        self._require_non_empty("dedup_key", dedup_key)
+
+        def operation(conn: sqlite3.Connection) -> bool:
+            self._task_row(conn, task_id)
+            for existing in conn.execute(
+                "SELECT details_json FROM events WHERE task_id = ? AND event_type = ?", (task_id, event_type)
+            ):
+                recorded = _json_from_db(existing["details_json"])
+                if isinstance(recorded, dict) and recorded.get("dedup_key") == dedup_key:
+                    return False
+            self._append_event(
+                conn,
+                task_id=task_id,
+                event_type=event_type,
+                from_state=None,
+                to_state=None,
+                actor=actor,
+                evidence=evidence,
+                details={**details, "dedup_key": dedup_key},
+            )
+            return True
 
         return self._write(operation)
 

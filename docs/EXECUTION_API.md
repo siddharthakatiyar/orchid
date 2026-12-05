@@ -183,9 +183,26 @@ sequence and is opaque to clients: pass a page's `next_cursor` back as `since`. 
 applied in SQL, so a poll near the end of a long history reads only its page), and `next_cursor` advances past events that have no
 contract form. Revise and per-task pause/resume are visible as `state_changed` events whose `reason` starts with `revision requested`,
 `task paused` or `task resumed` (`from` equals `to`), and the reconcile appears as `state_changed` `DONE`/`BLOCKED`/`ESCALATED`
-→ `READY` with reason `revision`. Only these event types are produced today: `accepted`, `state_changed`, `gate_result` (review), `done`,
-`blocked`, `failed`. `approval_required`, `question`, `artifact`, `pr_opened`, `pr_updated` and `cost` are defined by
-the schema but not emitted yet.
+→ `READY` with reason `revision`. Event types produced today:
+
+| Type | Source | Notes |
+|---|---|---|
+| `accepted`, `state_changed`, `done`, `blocked`, `failed` | task state transitions | as before |
+| `gate_result` | the review verdict; and a test whose failure was **rerun** | a rerun verdict carries `flaky` and `attempts` (below) |
+| `artifact` | every artifact recorded after this change, with a content hash and a regular file on disk | `{kind, sha256, bytes}`; `bytes` is the file's real size. Kinds: `test_result` and `flaky_test` → `test_report`, `diff` → `diff`, `execution_result`/`review`/`integration_result` → `other`. Internal artifacts (routing, policy authorisation, snapshots, context) and ones without a hash or file are not announced. No `url`: nothing serves artifacts yet. Artifacts recorded before this change have no event. |
+| `cost` | a provider execution whose **provider reported** a dollar figure | `{usd, provider, model, input_tokens, output_tokens}`. Mock providers and subscription CLIs report none, so nothing is emitted: no estimate, no zero. |
+
+Still **not emitted**: `pr_opened` and `pr_updated` (Orchid has no `pull_request` integration mode yet, so no PR exists to
+announce; it integrates by fast-forwarding a local branch), `approval_required` and `question` (no human gates or worker
+questions exist yet). They stay in the schema.
+
+**Flaky tests.** With `flaky_reruns: N` in the project's standing policy ([POLICY.md](POLICY.md)), a required test that fails
+(a plain non-zero exit; timeouts, cancellation and start failures are not retried) is rerun alone, at most `N` times (`N` ≤ 5;
+default 0 = off). If a rerun passes the verdict is `flaky`: the gate passes, a `flaky_test` artifact records every attempt, and a
+`gate_result` event `{gate: "test:<id>", status: "passed", flaky: true, attempts, report_sha256}` is written, never silently.
+If every rerun fails the verdict is `failed` (`status: "failed"`, `flaky: false`) and the gate fails as before. `flaky` and `attempts`
+are optional additive fields of the `gate_result` payload. Only the plain test runner reruns; the sandboxed
+`contained_tests` path does not yet.
 
 ### Capacity
 

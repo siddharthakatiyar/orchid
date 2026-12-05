@@ -1700,6 +1700,24 @@ class TruthSliceSupervisor:
                 ),
             },
         )
+        # A cost event only when the provider itself reported a dollar figure: never an estimate, never a zero
+        # standing in for "unknown". Mock and subscription providers report none, so they emit nothing.
+        usage = result.usage
+        if usage.provider_reported and usage.cost_usd is not None and usage.cost_usd >= 0:
+            self.store.append_event_once(
+                task_id=task_id,
+                event_type="cost_recorded",
+                dedup_key=request.invocation_id,
+                details={
+                    "usd": float(usage.cost_usd),
+                    "input_tokens": int(usage.input_tokens),
+                    "output_tokens": int(usage.output_tokens),
+                    "provider": target.provider_alias,
+                    "model": target.native_model_id,
+                    "role": request.worker.role,
+                },
+                evidence=[self._artifact_evidence(artifact, "execution_result")],
+            )
         execution = self._execution_by_external_id(
             task_id, request.invocation_id, required=False
         )

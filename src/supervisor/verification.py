@@ -207,19 +207,21 @@ class DeterministicVerifier:
                 continue
             if cancellation.cancelled:
                 break
-            handle = self.runner.start(
-                tuple(test["command"]),
-                cwd=worktree,
-                timeout_seconds=float(test["timeout_seconds"]),
-            )
-            while True:
-                process_result = self.runner.poll(handle)
-                if process_result is not None:
-                    break
-                if cancellation.cancelled:
-                    process_result = self.runner.cancel(handle)
-                    break
-                time.sleep(0.01)
+            reruns = self._flaky_reruns(task)
+            attempts = [self._run_test_once(test, worktree, cancellation)]
+            # Rerun only this failing test (never the other tests, never the whole set), at most ``reruns`` times.
+            # A timeout, cancellation or start failure is not a flake and is not retried.
+            while (
+                len(attempts) <= reruns
+                and attempts[-1].state is ProcessState.FAILED
+                and not cancellation.cancelled
+            ):
+                attempts.append(self._run_test_once(test, worktree, cancellation))
+            process_result = attempts[-1]
+            if len(attempts) > 1:
+                self._record_rerun_verdict(
+                    task, stage=stage, candidate_sha=candidate_sha, test_id=test_id, attempts=attempts, reruns=reruns
+                )
             result = {
                 "id": f"test-{task['task_id']}-{stage}-{candidate_sha}-{test_id}",
                 "task_id": task["task_id"],
@@ -239,6 +241,89 @@ class DeterministicVerifier:
             if process_result.state is not ProcessState.SUCCEEDED:
                 break
         return results
+
+    def _run_test_once(self, test: Mapping[str, Any], worktree: Path, cancellation: CancellationToken):
+        handle = self.runner.start(
+            tuple(test["command"]),
+            cwd=worktree,
+            timeout_seconds=float(test["timeout_seconds"]),
+        )
+        while True:
+            process_result = self.runner.poll(handle)
+            if process_result is not None:
+                return process_result
+            if cancellation.cancelled:
+                return self.runner.cancel(handle)
+            time.sleep(0.01)
+
+    def _flaky_reruns(self, task: Mapping[str, Any]) -> int:
+        """The project's standing-policy ``flaky_reruns`` (0 = off, also when there is no policy)."""
+
+        from policy import PolicyStore
+
+        record = PolicyStore(self.store).get(str(task["project_id"]))
+        return 0 if record is None else record.policy.flaky_reruns
+
+    def _record_rerun_verdict(
+        self,
+        task: Mapping[str, Any],
+        *,
+        stage: str,
+        candidate_sha: str,
+        test_id: str,
+        attempts: list[Any],
+        reruns: int,
+    ) -> dict[str, Any]:
+        """Persist the verdict of a rerun as evidence and announce it: ``flaky`` (a rerun passed) or ``failed``.
+
+        A flaky pass still passes the gate, but never silently: the evidence artifact and a ``gate_result``
+        event carrying ``flaky: true`` are written before the test result that lets the gate proceed.
+        """
+
+        verdict = "flaky" if attempts[-1].state is ProcessState.SUCCEEDED else "failed"
+        document = {
+            "test_id": test_id,
+            "stage": stage,
+            "candidate_sha": candidate_sha,
+            "verdict": verdict,
+            "reruns_allowed": reruns,
+            "attempts": [
+                {
+                    "attempt": number,
+                    "status": item.state.value,
+                    "exit_code": item.exit_code,
+                    "duration_seconds": item.duration_seconds,
+                    "stdout_sha256": self.file_sha256(item.stdout_path),
+                    "stderr_sha256": self.file_sha256(item.stderr_path),
+                }
+                for number, item in enumerate(attempts, start=1)
+            ],
+        }
+        content = json.dumps(document, indent=2, sort_keys=True).encode("utf-8") + b"\n"
+        digest = hashlib.sha256(content).hexdigest()
+        target = Path(attempts[-1].stdout_path).resolve().parent / f"{test_id}-{digest[:12]}-flaky-verdict.json"
+        target.write_bytes(content)
+        task_id = str(task["task_id"])
+        artifact = self.store.record_artifact(
+            artifact_id=f"flaky-{task_id}-{stage}-{candidate_sha}-{test_id}-{digest[:12]}",
+            task_id=task_id,
+            kind="flaky_test",
+            stage=stage,
+            git_sha=candidate_sha,
+            sha256=digest,
+            path=str(target),
+            payload={"test_id": test_id, "verdict": verdict, "attempts": len(attempts)},
+        )
+        self.store.append_event_once(
+            task_id=task_id,
+            event_type="test_rerun_verdict",
+            dedup_key=f"{stage}:{candidate_sha}:{test_id}",
+            details={"test_id": test_id, "stage": stage, "verdict": verdict, "attempts": len(attempts),
+                     "report_sha256": digest},
+            evidence=[{"kind": "test_result", "id": artifact["id"], "sha256": digest, "git_sha": candidate_sha,
+                       "path": str(target)}],
+        )
+        return artifact
 
     @staticmethod
     def file_sha256(path: str | Path) -> str:
