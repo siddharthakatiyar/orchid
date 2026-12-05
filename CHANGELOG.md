@@ -15,6 +15,16 @@ code.
 
 ### Added
 
+- `orchid bench run|report|fetch-prs` and the PR replay benchmark harness (`docs/BENCH.md`, new package `src/bench`,
+  console script `orchid`). Merged human PRs listed in a JSON task list (schema `orchid.bench.tasks/v1`) are rebuilt as
+  tasks from git history: base is the PR's parent, task text is the PR title and body, the diff is withheld, and the PR's
+  own test files are the hidden check. Each task runs through the supervisor in `local_ff` mode on a private clone with a
+  chosen engine, provider and ContextOS on/off flag, and is scored against a clean checkout: gates passed, hidden tests,
+  files edited outside the contract (zero tolerance; `run` exits 3 if one was integrated), diff size and file overlap
+  against the human change, regression rate against the base suite, time and cost. `results.json`
+  (`orchid.bench.results/v1`) feeds `report.json` and `report.md` per task type, language and size, with a comparison for
+  ablations and provider runs. Validated offline with the mock engine on a three-PR fixture repo; no real provider run and
+  no spend. Deferred: a built-in real-provider engine, reviewer verdicts and fit score, `orchidctl serve` as the runner.
 - Optional `ContextOSProvider` behind the `ContextBuilder` (`docs/CONTEXTOS_PROVIDER.md`), off by default and enabled by a
   `context_provider` section of the per-project standing policy. For a task pinned to `base_sha` it runs `contextos pack`
   (ContextOS deterministic context packs, `contextos.pack/v1`) through a configurable binary, then verifies the whole packet

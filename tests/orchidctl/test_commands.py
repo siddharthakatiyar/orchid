@@ -359,4 +359,4 @@ def test_console_script_is_declared() -> None:
     import tomllib
 
     scripts = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["scripts"]
-    assert scripts == {"orchidctl": "orchidctl.cli:main"}
+    assert scripts == {"orchidctl": "orchidctl.cli:main", "orchid": "bench.cli:main"}
