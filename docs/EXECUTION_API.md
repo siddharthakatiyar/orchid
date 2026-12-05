@@ -211,12 +211,12 @@ the prior publication. Closing or merging the PR ends its life as a revision tar
 
 Run the supervisor with `gh` on its path and `GH_TOKEN` or `GITHUB_TOKEN` in its environment. The token
 needs repository access to open PRs and, for HTTPS, push branches. SSH origins use non-interactive SSH
-authentication for the push. Publication supports `github.com` origins. The offline candidate route
-requires local integration.
+authentication for the push. Publication supports `github.com` origins. GitHub Enterprise Server hosts
+are unsupported. The offline candidate route requires local integration.
 
-A successful publication records `DONE` internally so it can accept revisions. The public completion
-event is `pr_opened` or `pr_updated` with `{url, number, branch, head_sha, draft}`. The state transition
-and event commit together. Publication failures park the task in `BLOCKED` with a stage-specific
+A successful publication emits `pr_opened` or `pr_updated` with `{url, number, branch, head_sha, draft}`,
+followed by `done`. Both events commit together with the `DONE` transition. Publication failures park
+the task in `BLOCKED` with a stage-specific
 `pull_request_failed` reason. After resolving the problem, use `orchidctl retry <task-id>` to resume
 publication of the same approved commit. Orchid also recovers a push or PR creation that succeeded
 before its response was lost.

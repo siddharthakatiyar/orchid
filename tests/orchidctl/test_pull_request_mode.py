@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from orchidctl import service
+from supervisor.supervisor import TruthSliceSupervisor
 from tests.orchidctl.conftest import assert_valid
 from tests.orchidctl.test_loop import REMOTE_URL, TASK, Rig, _loop
 
@@ -34,7 +35,7 @@ import sys
 from pathlib import Path
 
 assert sys.argv[1:5] == ["api", "--hostname", "github.com", "--method"]
-assert sys.argv[6] == "repos/acme/demo/pulls"
+assert sys.argv[6] in {"repos/acme/demo/pulls", "repos/acme/demo/pulls/42"}
 assert os.environ["GH_PROMPT_DISABLED"] == "1"
 root = Path(__file__).resolve().parent.parent
 created = root / "created"
@@ -55,12 +56,26 @@ sha = subprocess.check_output(
     ["git", "-C", str(root / "remote.git"), "rev-parse", "refs/heads/orchid/DEMO-1-r1"],
     text=True,
 ).strip()
+seen = root / "seen-sha"
+lag = root / "lag-head-once"
+previous = seen.read_text() if seen.exists() else sha
+seen.write_text(sha)
+if method == "GET" and lag.exists() and sha != previous:
+    sha = previous
+    lag.unlink()
+
+closed = root / "closed"
 data = {
-    "number": 42, "html_url": "https://github.com/acme/demo/pull/42", "draft": False, "state": "open",
+    "number": 42, "html_url": "https://github.com/acme/demo/pull/42", "draft": False,
+    "state": "closed" if closed.exists() else "open",
     "head": {"sha": sha, "ref": "orchid/DEMO-1-r1", "repo": {"full_name": "acme/demo"}},
     "base": {"ref": "main"},
 }
-print(json.dumps(data if method == "POST" else [data]))
+if sys.argv[6].endswith("/42"):
+    data["merged"] = closed.read_text() == "merged"
+    print(json.dumps(data))
+else:
+    print(json.dumps(data if method == "POST" else [data]))
 """)
     gh.chmod(0o700)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
@@ -79,15 +94,20 @@ print(json.dumps(data if method == "POST" else [data]))
 def _pr_events(rig: Rig) -> list[dict]:
     page = service.global_event_page(rig.ctx)
     assert_valid(page, "event_page")
-    assert all(event["type"] != "done" for event in page["events"])
-    return [event for event in page["events"] if event["type"] in {"pr_opened", "pr_updated"}]
+    completion = [e for e in page["events"] if e["type"] in {"pr_opened", "pr_updated", "done"}]
+    assert len(completion) % 2 == 0
+    for pr, done in zip(completion[::2], completion[1::2]):
+        assert pr["type"] in {"pr_opened", "pr_updated"} and done["type"] == "done"
+        assert done["sequence"] == pr["sequence"] + 1
+        assert "integrated_sha" not in done["payload"]
+    return completion[::2]
 
 
 def _git(path: Path | str, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
 
 
-def test_open_revision_and_replay_keep_one_pr_and_leave_main_alone(pr_rig: Rig, tmp_path: Path) -> None:
+def test_open_revision_and_replay_keep_one_pr_despite_a_delayed_head_update(pr_rig: Rig, tmp_path: Path) -> None:
     rig = pr_rig
     store = rig.ctx.store
     assert _loop(rig).tick() == 1
@@ -100,8 +120,11 @@ def test_open_revision_and_replay_keep_one_pr_and_leave_main_alone(pr_rig: Rig, 
     assert _git(tmp_path / "remote.git", "rev-parse", f"refs/heads/orchid/{TASK}") == head
     assert any(test["status"] == "succeeded" for test in store.list_test_results(TASK, stage="integration", candidate_sha=head))
 
+    lag_marker = tmp_path / "lag-head-once"
+    lag_marker.touch()
     service.revise(rig.ctx, TASK, feedback="Use the same greeting with the reviewed revision.")
     assert _loop(rig).tick() == 1
+    assert not lag_marker.exists()
     assert store.get_task(TASK)["state"] == "DONE"
     first, amended = _pr_events(rig)
     assert first == opened and amended["type"] == "pr_updated"
@@ -168,3 +191,36 @@ def test_revision_does_not_overwrite_an_external_branch_update(pr_rig: Rig, tmp_
     assert _git(bare, "rev-parse", ref) == pr_rig.fixture.base_sha
     opened, = _pr_events(pr_rig)
     assert opened["type"] == "pr_opened"
+
+
+@pytest.mark.parametrize("status", ["closed", "merged"])
+def test_revision_reports_a_closed_or_merged_pr(pr_rig: Rig, tmp_path: Path, status: str) -> None:
+    assert _loop(pr_rig).tick() == 1
+    (tmp_path / "closed").write_text(status)
+    service.revise(pr_rig.ctx, TASK, feedback="Produce a new revision.")
+    assert _loop(pr_rig).tick() == 1
+    task = pr_rig.ctx.store.get_task(TASK)
+    assert task["state"] == "BLOCKED"
+    assert task["state_reason"] == f"pull_request_failed: pull request #42 is {status}"
+    opened, = _pr_events(pr_rig)
+    assert _git(tmp_path / "remote.git", "rev-parse", f"refs/heads/orchid/{TASK}") == opened["payload"]["head_sha"]
+
+
+def test_unreviewed_commit_is_never_pushed(
+    pr_rig: Rig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = TruthSliceSupervisor._latest_execution
+
+    def changed_candidate(self, task_id, *, roles):
+        candidate = original(self, task_id, roles=roles)
+        if self.store.get_task(task_id)["state"] == "INTEGRATION":
+            return {**candidate, "output_sha": pr_rig.fixture.base_sha}
+        return candidate
+
+    monkeypatch.setattr(TruthSliceSupervisor, "_latest_execution", changed_candidate)
+    assert _loop(pr_rig).tick() == 1
+    task = pr_rig.ctx.store.get_task(TASK)
+    assert task["state"] == "BLOCKED" and task["state_reason"] == "pull_request_candidate_not_reviewed"
+    assert not _pr_events(pr_rig)
+    assert not (tmp_path / "created").exists()
+    assert _git(tmp_path / "remote.git", "branch", "--list", f"orchid/{TASK}") == ""

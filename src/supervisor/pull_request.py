@@ -7,6 +7,7 @@ import os
 import re
 import signal
 import subprocess
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,8 @@ from typing import Any
 from git.mirror import normalize_repo_url
 
 _GITHUB_CREDENTIALS = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+_HEAD_UPDATE_TIMEOUT = 10.0
+_HEAD_POLL_INTERVAL = 1.0
 _GIT_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
@@ -45,7 +48,10 @@ def publish(
     env.update(GH_PROMPT_DISABLED="1", GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="true", SSH_ASKPASS="true")
     git = ("git", "-C", str(repo_path))
 
-    def run(operation: str, *argv: str) -> str:
+    def run(operation: str, *argv: str, deadline: float | None = None) -> str:
+        command_timeout = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+        if command_timeout <= 0:
+            raise PullRequestError(f"{operation} timed out")
         try:
             process = subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -55,7 +61,7 @@ def publish(
             raise PullRequestError(f"{operation} could not start") from None
         with process:
             try:
-                output, _ = process.communicate(timeout=timeout)
+                output, _ = process.communicate(timeout=command_timeout)
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
@@ -84,21 +90,22 @@ def publish(
         raise PullRequestError("publication branch matches the target branch")
     endpoint = f"repos/{remote.path}/pulls"
 
-    def api(operation: str, method: str, *args: str) -> Any:
-        output = run(operation, "gh", "api", "--hostname", "github.com", "--method", method, endpoint, *args)
+    def api(operation: str, method: str, resource: str, *args: str, deadline: float | None = None) -> Any:
+        output = run(operation, "gh", "api", "--hostname", "github.com", "--method", method, resource, *args,
+                     deadline=deadline)
         try:
             return json.loads(output)
         except ValueError:
             raise PullRequestError(f"{operation} returned invalid JSON") from None
 
-    def lookup() -> dict[str, Any] | None:
-        rows = api("looking up the pull request", "GET", "-f", f"head={owner}:{branch}",
-                   "-f", f"base={base}", "-f", "state=all", "-F", "per_page=2")
+    def lookup(*, deadline: float | None = None) -> dict[str, Any] | None:
+        rows = api("looking up the pull request", "GET", endpoint, "-f", f"head={owner}:{branch}",
+                   "-f", f"base={base}", "-f", "state=all", "-F", "per_page=2", deadline=deadline)
         if not isinstance(rows, list) or len(rows) > 1:
             raise PullRequestError("pull request lookup did not identify a unique result")
-        return metadata(rows[0]) if rows else None
+        return metadata(rows[0], deadline=deadline) if rows else None
 
-    def metadata(row: Any) -> dict[str, Any]:
+    def metadata(row: Any, *, deadline: float | None = None) -> dict[str, Any]:
         try:
             number = row["number"]
             sha = row["head"]["sha"]
@@ -108,10 +115,15 @@ def publish(
                     or type(draft) is not bool or row["html_url"].lower() != expected_url.lower()
                     or row["head"]["ref"] != branch or row["base"]["ref"] != base
                     or row["head"]["repo"]["full_name"].lower() != remote.path.lower()
-                    or row["state"] != "open"):
+                    or row["state"] not in {"open", "closed"}):
                 raise ValueError
         except (KeyError, TypeError, ValueError, AttributeError):
-            raise PullRequestError("GitHub did not return a matching open pull request") from None
+            raise PullRequestError("GitHub did not return a matching pull request") from None
+        if row["state"] == "closed":
+            # List results omit merge metadata. Query the matching PR by number.
+            detail = api("reading the closed pull request", "GET", f"{endpoint}/{number}", deadline=deadline)
+            merged = isinstance(detail, dict) and (detail.get("merged") is True or bool(detail.get("merged_at")))
+            raise PullRequestError(f"pull request #{number} is {'merged' if merged else 'closed'}")
         return {"url": expected_url, "number": number, "branch": branch, "head_sha": sha, "draft": draft}
 
     if not active():
@@ -136,14 +148,25 @@ def publish(
     if not active():
         return None
     if existing is None:
-        pr = metadata(api("opening the pull request", "POST", "-f", f"head={branch}", "-f", f"base={base}",
+        pr = metadata(api("opening the pull request", "POST", endpoint, "-f", f"head={branch}", "-f", f"base={base}",
                           "-f", f"title=Orchid task {task['task_id']}",
                           "-f", f"body=Published by Orchid after validation for task `{task['task_id']}`."))
+        if pr["head_sha"] == candidate:
+            return pr
+        number = pr["number"]
     else:
-        updated = lookup()
-        if updated is None or updated["number"] != existing["number"]:
-            raise PullRequestError("the pull request changed during publication")
-        pr = updated
-    if pr["head_sha"] != candidate:
-        raise PullRequestError("the pull request does not yet point at the approved commit")
-    return pr
+        number = existing["number"]
+
+    # GitHub may reflect a successful push in the pull request head asynchronously.
+    deadline = time.monotonic() + _HEAD_UPDATE_TIMEOUT
+    while active():
+        if time.monotonic() >= deadline:
+            raise PullRequestError("the pull request does not yet point at the approved commit")
+        updated = lookup(deadline=deadline)
+        if updated is not None:
+            if updated["number"] != number:
+                raise PullRequestError("the pull request changed during publication")
+            if updated["head_sha"] == candidate:
+                return updated
+        time.sleep(min(_HEAD_POLL_INTERVAL, max(0, deadline - time.monotonic())))
+    return None

@@ -560,13 +560,12 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
         contract_type = "accepted"
     elif kind in {"task_transitioned", "task_claimed"} and event["from_state"] and event["to_state"]:
         target = event["to_state"]
-        if target == "DONE" and details.get("integration_mode") == "pull_request":
-            return None  # The PR event from the same transaction is the public completion signal.
         if target == "DONE":
             contract_type, payload = "done", {"summary": reason or "task completed"}
-            integration = ctx.store.get_integration_result(event["task_id"])
-            if integration and integration.get("integrated_sha") and _GIT_OID_RE.fullmatch(integration["integrated_sha"]):
-                payload["integrated_sha"] = integration["integrated_sha"]
+            if details.get("integration_mode") != "pull_request":
+                integration = ctx.store.get_integration_result(event["task_id"])
+                if integration and integration.get("integrated_sha") and _GIT_OID_RE.fullmatch(integration["integrated_sha"]):
+                    payload["integrated_sha"] = integration["integrated_sha"]
         elif target in {"BLOCKED", "ESCALATED", "PROVIDER_WAIT"}:
             contract_type, payload = "blocked", {"reason": reason or target.lower()}
             if target == "PROVIDER_WAIT":

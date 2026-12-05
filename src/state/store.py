@@ -564,6 +564,13 @@ class StateStore:
                 conn.execute("UPDATE supervisor_actions SET status = 'applied', applied_at = ? WHERE id = ?",
                              (now, continuation['id']))
             self._close_active_claim_if_needed(conn, task_id, source, target, now)
+            if pull_request is not None:
+                previous = self._latest_pull_request(conn, task_id)
+                self._append_event(
+                    conn, task_id=task_id, event_type="pr_updated" if previous else "pr_opened",
+                    from_state=None, to_state=None, actor=actor, evidence=validated_evidence,
+                    details=dict(pull_request),
+                )
             self._append_event(
                 conn,
                 task_id=task_id,
@@ -576,13 +583,6 @@ class StateStore:
                          **({"review_continuation": continuation["id"]} if continuation is not None else {}),
                          **({"integration_mode": "pull_request"} if pull_request is not None else {})},
             )
-            if pull_request is not None:
-                previous = self._latest_pull_request(conn, task_id)
-                self._append_event(
-                    conn, task_id=task_id, event_type="pr_updated" if previous else "pr_opened",
-                    from_state=None, to_state=None, actor=actor, evidence=validated_evidence,
-                    details=dict(pull_request),
-                )
             return self._task_from_row(self._task_row(conn, task_id))
 
         return self._write(operation)

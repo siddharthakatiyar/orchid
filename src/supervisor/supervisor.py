@@ -1181,6 +1181,9 @@ class TruthSliceSupervisor:
         evidence = [self._commit_evidence("candidate", candidate)]
         if self.offline_candidate is not None:
             return self._block(task, evidence=evidence, reason="pull_request_requires_online_execution")
+        reviews = self.store.list_reviews(task_id)
+        if not reviews or reviews[-1]["candidate_sha"] != candidate:
+            return self._block(task, evidence=evidence, reason="pull_request_candidate_not_reviewed")
 
         execution_id = f"integrate-{task_id}-{candidate[:12]}"
         token = CancellationToken()
@@ -1222,6 +1225,7 @@ class TruthSliceSupervisor:
                 return interrupted()
             result = self.store.transition_task(
                 task_id, TaskState.DONE, evidence=evidence, unless_stopped=True, pull_request=pr,
+                reason="pull request published",
             )
             if result["state"] != TaskState.DONE.value:
                 return "STOP_ALL"

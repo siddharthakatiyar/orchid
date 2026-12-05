@@ -98,7 +98,7 @@ first read that found nothing.
 | Orchid event | Contract event |
 | --- | --- |
 | `task_created` | `accepted` (`revision`, `resolved_base_sha`) |
-| local integration transition to `DONE` | `done` (with `integrated_sha` when recorded) |
+| transition to `DONE` | `done` (with `integrated_sha` for local integration when recorded) |
 | `pr_opened`, `pr_updated` | `pr_opened`, `pr_updated` (`url`, `number`, `branch`, `head_sha`, `draft`) |
 | transition to `BLOCKED`, `ESCALATED`, `PROVIDER_WAIT` | `blocked` (`reason`) |
 | transition to `RETRYABLE` | `failed` (`retryable: true`) |
