@@ -454,10 +454,14 @@ def _cmd_serve(ctx: Context, args: argparse.Namespace) -> int:
         raise CliError("invalid_server_config", "--loop-interval must be positive and --loop-grace non-negative", service.EXIT_INVALID)
     if args.t3_config and not args.loop:
         raise CliError("invalid_server_config", "--t3-config selects the loop's engine: it needs --loop", service.EXIT_INVALID)
-    loop = (
-        SupervisorLoop(ctx, _loop_options(args.loop_plan, args.t3_config), interval=args.loop_interval)
-        if args.loop else None
-    )
+    loop = None
+    if args.loop:
+        options_for = _loop_options(args.loop_plan, args.t3_config)
+        engine = getattr(options_for, "__self__", None)  # the T3 engine, when --t3-config chose it
+        loop = SupervisorLoop(
+            ctx, options_for, interval=args.loop_interval,
+            remote_run_prober=getattr(engine, "remote_run_prober", None),
+        )
     try:
         token = server.read_token(args.token_file)
         server.scrub_token_environment()  # never inherited by git or any other subprocess

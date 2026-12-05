@@ -2244,14 +2244,17 @@ class StateStore:
         return self._write(operation)
 
     def reconcile_retries(
-        self, task_id: str, *, actor: str = "supervisor", resume_pull_request: bool = False
+        self, task_id: str, *, actor: str = "supervisor", resume_pull_request: bool = False,
+        refuse_reason: str | None = None,
     ) -> list[dict[str, Any]]:
         """Apply or refuse every pending retry of ``task_id``, oldest first.
 
         Applying is the legal ``BLOCKED|RETRYABLE -> READY`` transition (a ``task_transitioned`` event by ``actor``);
         a task that is no longer in one of those states, or one the table or a review continuation forbids, is refused
         (``retry_refused`` event). With PR mode enabled, an owner retry of a publication failure resumes INTEGRATION.
-        A paused task keeps its retry pending: the caller must not reconcile while paused.
+        A paused task keeps its retry pending: the caller must not reconcile while paused. With ``refuse_reason`` every
+        pending retry is refused with that reason (the caller found a precondition unmet, e.g. a remote worker of the
+        task that is not confirmed stopped).
         """
 
         def operation(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -2263,7 +2266,9 @@ class StateStore:
                 task = self._task_row(conn, task_id)
                 state = self._parse_state(task["state"])
                 now = _utc_now()
-                if state not in self.RETRYABLE_BY_OWNER:
+                if refuse_reason is not None:
+                    status, note = "refused", refuse_reason
+                elif state not in self.RETRYABLE_BY_OWNER:
                     status, note = "refused", f"task is {state.value}, not BLOCKED or RETRYABLE"
                 else:
                     try:

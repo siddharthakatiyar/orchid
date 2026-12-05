@@ -19,6 +19,7 @@ from typing import Any
 
 from contracts import ContractValidationError
 from policy import gate as policy_gate
+from supervisor import remote_runs
 from providers.gateway import ProviderGateway
 from providers.registry import ProviderRegistry
 from providers.t3_adapter import T3ThreadAdapter
@@ -148,6 +149,8 @@ class T3Engine:
                 binding, config, availability=availability,
                 authorizer=policy_authorizer_factory(ctx.store, project_id, engine_alias=ENGINE_ALIAS, provider_alias=alias),
                 dispatch_guard=self._dispatch_guard(ctx, project_id, binding),
+                on_remote_run=self._recorder(ctx, stopped=False),
+                on_remote_stopped=self._recorder(ctx, stopped=True),
             ))
         return {
             "gateway": ProviderGateway(registry),
@@ -157,7 +160,40 @@ class T3Engine:
             "implementation_plan": {},
             "review_plan": {},
             "provider_timeout_seconds": config.provider_timeout_seconds,
+            "remote_run_prober": self.remote_run_prober,
         }
+
+    @staticmethod
+    def _recorder(ctx: Any, *, stopped: bool):
+        """Durable remote-run facts on the task (supervisor.remote_runs): the thread exists / is finished or stopped."""
+
+        def record(request: Any, payload: Any) -> None:
+            task_id, role = str(request.worker.task_id), request.worker.role
+            if stopped:
+                remote_runs.record_remote_run_stopped(ctx.store, task_id=task_id, stage=role, payload=payload)
+            else:
+                remote_runs.record_remote_run(ctx.store, task_id=task_id, stage=role, payload=payload)
+
+        return record
+
+    def remote_run_prober(self, record: Any) -> bool:
+        """For recovery and retry: is the recorded T3 thread finished, or interrupted here and confirmed stopped? Only
+        threads this engine could have started are probed (its server, a declared instance and model)."""
+
+        if not isinstance(record, dict) and not hasattr(record, "get"):
+            return False
+        instance_id, model = record.get("instance_id"), record.get("model")
+        descriptor = self.config.descriptor(str(instance_id))
+        project = record.get("project_id")
+        if record.get("engine") != "t3" or descriptor is None or model not in descriptor.models or not project:
+            return False
+        state_path = record.get("state_path")
+        config = replace(
+            self.config, project_id=str(project),
+            state_dir=Path(state_path).parent if isinstance(state_path, str) else self.config.state_dir,
+        )
+        binding = T3RoleBinding("implementation", str(instance_id), str(model))
+        return self._adapter(binding, config).confirm_stopped(record)
 
 
 def load_engine(path: str | Path, environ: dict[str, str] | None = None) -> T3Engine:

@@ -121,7 +121,9 @@ class T3InstanceDescriptor:
     approval_support: tuple[str, ...] = (RESTRICTED_RUNTIME_MODE,)
     enabled: bool = True
     options: tuple[Mapping[str, Any], ...] = ()
-    billing_mode: str = "subscription"  # "api" spends money: a standing policy then needs a budget or a grant
+    # Only plan-billed (subscription) instances for now: the dispatch policy check has no per-call cost estimate, so an
+    # API-billed instance could never pass a standing policy's budget rule (budget_not_established).
+    billing_mode: str = "subscription"
 
     def __post_init__(self) -> None:
         if not _NAME.fullmatch(self.instance_id or ""):
@@ -130,8 +132,11 @@ class T3InstanceDescriptor:
         object.__setattr__(self, "provider_family", independence_key(self.provider_family or ""))
         if not _NAME.fullmatch(self.provider_family):
             raise ContractValidationError("t3 provider_family is not a valid name")
-        if self.billing_mode not in ("subscription", "api"):
-            raise ContractValidationError(f"t3 instance {self.instance_id}: billing_mode must be subscription or api")
+        if self.billing_mode != "subscription":
+            raise ContractValidationError(
+                f"t3 instance {self.instance_id}: billing_mode {self.billing_mode!r} is not supported; "
+                "the T3 engine supports subscription billing only for now"
+            )
         if not self.models or not all(_MODEL.fullmatch(model) for model in self.models):
             raise ContractValidationError(f"t3 instance {self.instance_id} needs at least one valid model")
         unknown = set(self.approval_support) - set(KNOWN_APPROVAL_MODES)

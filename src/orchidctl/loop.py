@@ -74,6 +74,8 @@ class SupervisorLoop:
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     max_provider_resumes: int = MAX_PROVIDER_RESUMES
     provider_wait_deadline: timedelta = PROVIDER_WAIT_DEADLINE
+    # Confirms remote workers (T3 threads) stopped during start-up recovery; ``None`` blocks tasks with one.
+    remote_run_prober: Callable[[Mapping[str, Any]], bool] | None = None
     _reconciler: ProviderWaitReconciler | None = field(default=None, init=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
     _thread: threading.Thread | None = field(default=None, init=False)
@@ -227,7 +229,7 @@ class SupervisorLoop:
 
         if self._thread is not None:
             raise RuntimeError("loop already started")
-        service.recover(self.ctx)
+        service.recover(self.ctx, remote_run_prober=self.remote_run_prober)
         self._provider_reconciler().recover()  # abandon a probe a crash left half-finished
         self._thread = threading.Thread(target=self._run, name="orchid-supervisor-loop", daemon=True)
         self._thread.start()

@@ -52,6 +52,7 @@ from state.availability import DEFAULT_ACCOUNT, AvailabilityStore
 from state.store import PULL_REQUEST_FAILURE_PREFIX
 
 from .context import ContextBuildError, ContextBuilder, wrap_operator_feedback
+from .remote_runs import confirm_remote_runs_stopped, unresolved_remote_runs
 from .configured_execution import (
     ConfiguredExecutionService,
     PreparedInvocation,
@@ -131,6 +132,7 @@ class TruthSliceSupervisor:
         mirror_refresh: Callable[[], object] | None = None,
         budget_guard=None,
         integration_mode: IntegrationMode | None = None,
+        remote_run_prober=None,
     ) -> None:
         if configured_execution is not None and any(
             value is not None
@@ -198,6 +200,8 @@ class TruthSliceSupervisor:
         self.review_plan = dict(review_plan or {"summary": "No blocking findings.", "findings": []})
         # Opt-in dollar budget (policy.BudgetGuard, built from the standing policy by orchidctl.service.build_supervisor).
         self.budget_guard = budget_guard
+        # Confirms a remote worker (T3 thread) of this task stopped before another worker may start (supervisor.remote_runs).
+        self.remote_run_prober = remote_run_prober
         # Live provider availability. The clock is replaceable (``self.availability.clock``).
         self.availability = AvailabilityStore(store)
         if configured_execution is not None and configured_execution.availability_overlay is None:
@@ -301,7 +305,14 @@ class TruthSliceSupervisor:
             }:
                 # Per-task pause: stop at the stage boundary; durable state is untouched (docs/EXECUTION_API.md).
                 return self._outcome(str(task["task_id"]), reason="task_paused")
-            retries = self.store.reconcile_retries(str(task["task_id"]), resume_pull_request=pull_request)
+            refuse = None
+            if any(r["status"] == "pending" for r in self.store.list_retries(str(task["task_id"]))) and not (
+                confirm_remote_runs_stopped(self.store, str(task["task_id"]), self.remote_run_prober, stage="retry")
+            ):
+                refuse = "a remote worker of this task (T3 thread) is not confirmed stopped; stop it, then retry"
+            retries = self.store.reconcile_retries(
+                str(task["task_id"]), resume_pull_request=pull_request, refuse_reason=refuse
+            )
             if any(r["status"] == "applied" for r in retries):
                 durable = self.store.get_task(str(task["task_id"]))
                 self._after_transition(TaskState(durable["state"]))
@@ -2350,14 +2361,31 @@ class TruthSliceSupervisor:
                 path=str(invocation_path),
                 payload={"invocation_id": request.invocation_id},
             )
-            token = CancellationToken()
-            self._register_token(request.worker.execution_id, token)
-            try:
-                if token.cancelled:
-                    raise ClaimUnavailableError('provider dispatch stopped')
-                raw = self.gateway.invoke(request, token)
-            finally:
-                self._unregister_token(request.worker.execution_id)
+            others = {
+                str(run["execution_id"]) for run in unresolved_remote_runs(self.store, task_id)
+            } - {request.worker.execution_id}
+            if others and not confirm_remote_runs_stopped(
+                self.store, task_id, self.remote_run_prober, stage=request.worker.role, execution_ids=others
+            ):
+                # Never a second worker beside one that may still run: no dispatch, a result that needs a human.
+                identity = self.gateway.identity(request.provider_name)
+                raw = ProviderExecutionResult(
+                    NormalizedOutcome.NEEDS_HUMAN,
+                    AuditMetadata.for_request(request, identity) if identity is not None else AuditMetadata(
+                        request.invocation_id, request.worker.execution_id, request.provider_name,
+                        "unconfigured", "unconfigured", request.model_class, "none",
+                    ),
+                    failure_reason="remote_run_unconfirmed",
+                )
+            else:
+                token = CancellationToken()
+                self._register_token(request.worker.execution_id, token)
+                try:
+                    if token.cancelled:
+                        raise ClaimUnavailableError('provider dispatch stopped')
+                    raw = self.gateway.invoke(request, token)
+                finally:
+                    self._unregister_token(request.worker.execution_id)
             output = raw.worker_output
             normalized = self._normalized_payload(task, request, raw, output)
 

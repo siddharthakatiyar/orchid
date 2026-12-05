@@ -37,6 +37,7 @@ class FakeThread:
             "providerTurns": {}, "runtimeRequests": {}, "nodes": {}, "attempts": {}, "turnItems": {},
         }
         self.decisions: dict[str, str] = {}
+        self.answered_commands: set[str] = set()
         self.dispatched: list[dict[str, Any]] = []
         self.dispatched_all: list[dict[str, Any]] = []  # every dispatched command, whatever its type
         self.interrupts: list[dict[str, Any]] = []
@@ -152,6 +153,7 @@ class FakeT3Server:
         config_delay: float = 0.0,
     ) -> None:
         self.config_delay = config_delay  # seconds server.getConfig takes to answer
+        self.drop_after_respond: set[str] = set()  # request ids whose answer is applied but never acknowledged
         self.script = script
         self.honor_interrupts = honor_interrupts  # False: an interrupt is recorded but the run keeps going
         self.token = token
@@ -197,6 +199,12 @@ class FakeT3Server:
             self.url = f"ws://127.0.0.1:{port}/ws"
             ready.set()
             await self._stop
+            # A scripted worker may still be waiting (a stuck or never-answered run): stop it here, so the loop does not
+            # close with a pending task.
+            scripts = [t.script_task for t in self.threads.values() if t.script_task is not None and not t.script_task.done()]
+            for task in scripts:
+                task.cancel()
+            await asyncio.gather(*scripts, return_exceptions=True)
 
     def _gate(self, connection: Any, request: Any) -> Any:
         self.paths.append(request.path)
@@ -280,8 +288,16 @@ class FakeT3Server:
             if self.script is not None and thread.script_task is None:
                 thread.script_task = asyncio.create_task(self.script(thread, payload))
         elif kind == "runtime-request.respond":
-            thread.decisions[payload["requestId"]] = payload["decision"]
+            # Like the real server: the first answer per commandId wins; a replay with the same commandId is a no-op.
+            if payload["commandId"] not in thread.answered_commands:
+                thread.answered_commands.add(payload["commandId"])
+                thread.decisions.setdefault(payload["requestId"], payload["decision"])
             thread.decision_events.setdefault(payload["requestId"], asyncio.Event()).set()
+            if payload["requestId"] in self.drop_after_respond:
+                # The answer is applied but its acknowledgement is lost: the connection drops before the reply.
+                self.drop_after_respond.discard(payload["requestId"])
+                await connection.close()
+                return
         elif kind == "run.interrupt":
             thread.interrupts.append(payload)
             if self.honor_interrupts:

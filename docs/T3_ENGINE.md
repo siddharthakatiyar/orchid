@@ -132,8 +132,9 @@ the owner can.
    attempt's runtime, the instance's `billing_mode`) must be inside the project's standing policy, as on the native path.
    Otherwise nothing is sent to T3 (not even a connection), a `policy_authorization` artifact records the refusal, and the
    attempt is `MISCONFIGURED` (`t3_policy_blocked`), which blocks the task for a human instead of retrying it.
-   `billing_mode = "api"` on an instance makes that check require a budget (or `paid_api_spend` is refused) exactly as for
-   native API providers; the default is `subscription`.
+   The T3 engine supports **subscription (plan-billed) instances only for now**: `billing_mode` may be omitted or
+   `"subscription"`; `"api"` is refused when the config is loaded, because this check has no per-call cost estimate and
+   an API-billed call could never satisfy a standing policy's budget rule.
 1. `server.getConfig`: refuse (`MISCONFIGURED`, `t3_auto_routing_enabled`) if `loadBalancingEnabled`,
    `snoozeLimitedThreads` or `autoResumeLimitedThreads` is on anywhere in the visible config. **Live:** `settings` shows
    `snoozeLimitedThreads` and `autoResumeLimitedThreads` (and `serverVersion` under `environment`), so those two are guarded; but
@@ -156,7 +157,9 @@ the owner can.
 4. `orchestration.subscribeThread` with `afterSequence` from the persisted cursor (`<state_dir>/<execution_id>.json`),
    written after each processed event. A restart resumes from the cursor, does not relaunch (same `commandId`), does not
    re-send the prompt, and keeps per-turn usage. A dropped subscription is resumed the same way within the attempt (up to
-   five reconnects, before its deadline).
+   five reconnects, before its deadline). The state file is bound to its attempt (execution id, worktree path, T3 project,
+   instance, model, role): a state file of the same execution id with any other binding, or with none, is never resumed
+   and its final report is never reused (`t3_attempt_binding_mismatch`, no T3 call, nothing written to the checkout).
 5. Each pending runtime request (`runtime-request.updated`, `status: pending`; it carries only its `kind`) goes through the project's standing policy (`policy.gate.authorize`, never a per-call grant):
    - What the request asks about is on turn items, not on the request: `command_execution.input` / `file_change.fileName` of the
      tool item with the request's `nativeRequestRef.nativeId` (just before the request) or the `approval_request` item's `prompt`
@@ -169,6 +172,10 @@ the owner can.
    - anything else, no policy, an unreadable request, an authorizer error, or no answer within
      `approval_timeout_seconds`: **decline**. Every decision is appended to `<execution_id>.approvals.jsonl` without
      command text.
+   - Each approval is decided **once**: the decision is persisted in the state file before it is sent and audited once.
+     A lost acknowledgement, a reconnect or a restart replays exactly that decision with the same `commandId`; the policy
+     is never asked again for an approval that already has a decision. A send on a closed connection takes the reconnect
+     path, so a healthy run is resumed, not interrupted.
 6. The terminal run's `output.value` is validated with `validate_worker_output` and written to the request's output path for
    the gateway. A missing or invalid report is `INVALID_OUTPUT`.
 7. A failure is an `error` turn item with `failure {class, message, code, retryable, resetAt?}` (a run has no failure field at
@@ -188,6 +195,21 @@ terminal. If that is not confirmed the attempt is `UNCERTAIN` (`t3_thread_may_be
 the supervisor blocks the task for a human instead of starting a second worker beside a thread that may still run. The
 gateway applies the same rule when its own timeout fires first: it waits for the engine's stop and reports `UNCERTAIN`
 (`remote_stop_unconfirmed`) unless the run was confirmed stopped.
+
+**Restart and retry.** A T3 worker has no local process journal and keeps running when Orchid stops, so the engine
+records each thread it starts on the task (`remote_run` artifact, before the prompt) and records when it is finished or
+confirmed stopped (`remote_run_stopped`). Then:
+
+- Restart recovery (`serve --loop` start-up, `orchidctl recover`) asks the engine about every unresolved remote run of a
+  `RUNNING` task: interrupt, then confirm the run is terminal. Only then is the attempt treated like any other dead
+  attempt (`RETRYABLE`, checkout cleaned up). If it cannot be confirmed, or no T3 engine is configured (plain
+  `orchidctl recover`, `--loop-plan`), the task becomes `BLOCKED` (`recovery:remote_run_unconfirmed`) and its checkout is
+  kept.
+- An owner `retry` is applied only after every remote run of the task is confirmed stopped; otherwise it is refused
+  (`retry_refused`, with the reason) and the task stays `BLOCKED`. Under `--loop-plan` there is no engine to confirm, so
+  such a retry is always refused: stop the thread in T3, then retry under `--t3-config`.
+- As a backstop, no new provider invocation of the task starts while another of its remote runs is unresolved and
+  cannot be confirmed stopped (the attempt needs a human, `remote_run_unconfirmed`).
 
 The token lives in a `Secret` (never printed), goes only in the `Authorization` header of the WebSocket upgrade, is never in
 the URL, a frame, state, an error code or a log line, and the `websockets` library's own DEBUG logging (which prints

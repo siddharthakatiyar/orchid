@@ -22,6 +22,13 @@ code.
   only with `allow_plaintext_network = true`), maps Orchid projects to T3 projects, and refuses `require_server_config =
   false` so the version pin and the auto-routing/auto-resume refusal always run. Unknown `[t3]` keys are now refused.
   Without `--t3-config`, `serve` is unchanged.
+  Hardened after review: the provider call must be inside the project's standing policy before any T3 connection; no
+  launch, prompt or approval answer after a timeout or cancellation; an attempt whose thread may still run is `UNCERTAIN`
+  and blocks the task; restart recovery and owner `retry` confirm a T3 worker stopped (interrupting it) before cleaning up
+  or starting another, and keep the task `BLOCKED` with its checkout otherwise; a reused thread or cached report must
+  match the attempt's checkout and T3 project; approval decisions are persisted and replayed unchanged; the WebSocket
+  ignores ambient proxies; a missing `serverVersion` is refused; provider families compare case-insensitively; API-billed
+  T3 instances are refused for now.
 - Per-task dollar budget (roadmap Phase 2; [docs/BUDGET.md](docs/BUDGET.md)): the submission's `budget.usd`, capped by the
   standing policy's `budget.max_usd_per_task`, plus an optional per-project `budget.max_usd_per_day`. Spend is summed from the
   durable provider-reported `cost_recorded` events; before every paid dispatch the supervisor refuses when it is used up
