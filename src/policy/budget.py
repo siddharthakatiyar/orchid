@@ -84,7 +84,10 @@ class BudgetGuard:
             if _exhausted(limit, spent, estimate):
                 return BudgetVerdict("task", limit, spent, estimate)
         if self.policy is not None and self.policy.max_usd_per_day > 0:
-            midnight = self.now().astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+            now = self.now()
+            if now.utcoffset() is None:
+                raise ValueError("budget clock must be timezone-aware")
+            midnight = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
             spent = self.store.reported_spend_usd(
                 project_id=str(task["project_id"]), since=midnight.isoformat(timespec="microseconds").replace("+00:00", "Z")
             )

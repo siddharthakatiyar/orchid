@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import shlex
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from config import canonical_json_bytes, sha256_hex
+from config.schema import LogicalRole, RetryableFailureKind
+from contracts.worker import ProviderUsage
 from orchidctl import service
 from orchidctl.loop import SupervisorLoop
 from policy import BudgetGuard
 from policy.budget import task_limit_usd
-from policy.model import Budget
+from policy.model import Budget, PolicyError, parse_policy
+from providers import AdapterStatus, DeterministicMockProvider, ProviderGateway, RawAdapterOutcome
 from state import StateStore
-from supervisor.supervisor import TruthSliceSupervisor
+from supervisor.supervisor import SupervisorCrash, TruthSliceSupervisor
 from tests.orchidctl.conftest import assert_valid
 from tests.orchidctl.test_loop import TASK, Rig
 
@@ -120,10 +125,42 @@ def test_a_retry_of_an_exhausted_task_stops_again_instead_of_continuing(rig: Rig
     assert result["accepted"] is True
     runner.tick()
     assert state(rig.ctx)["state"] == "BLOCKED" and rig.ctx.store.list_executions(TASK) == []  # never auto-raised
+    blocks = [a for a in rig.ctx.store.list_actions(TASK) if a["kind"] == "BLOCK_TASK"]
+    assert [a["status"] for a in blocks] == ["applied", "applied"]
+    assert len({a["idempotency_key"] for a in blocks}) == 2
+
+
+def test_stop_all_can_win_the_race_to_block_an_exhausted_retry(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    submit(rig, usd=1.0)
+    report_cost(rig.ctx.store, 1.0, "inv-1")
+    runner = loop(rig)
+    assert runner.tick() == 1 and state(rig.ctx)["state"] == "BLOCKED"
+    result = service.apply_action(rig.ctx, TASK, {
+        "schema_version": "orchid.execution-api/v1", "kind": "action_request", "idempotency_key": "retry",
+        "action": "retry",
+    })
+    assert result["accepted"]
+    plan_action = TruthSliceSupervisor._plan_action
+
+    def stop_before_transition(self, *args, **kwargs):
+        action = plan_action(self, *args, **kwargs)
+        if action["kind"] == "BLOCK_TASK":
+            self.stop_all()
+        return action
+
+    monkeypatch.setattr(TruthSliceSupervisor, "_plan_action", stop_before_transition)
+    assert runner.tick() == 1 and state(rig.ctx)["state"] == "CANCELLED"
+    blocks = [a for a in rig.ctx.store.list_actions(TASK) if a["kind"] == "BLOCK_TASK"]
+    assert [(a["status"], a["details"].get("outcome")) for a in blocks] == [
+        ("applied", None), ("failed", "STOP_ALL"),
+    ]
 
 
 # --- exhaustion in the middle of a task ---------------------------------------------------------------------------------
-def test_a_budget_used_up_by_a_step_stops_the_task_before_the_next_paid_step(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("action", ["retry", "revise"])
+def test_budget_refuses_review_and_blocks_again_after_owner_intake(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
     submit(rig, usd=1.0)
     original = TruthSliceSupervisor._verify
 
@@ -132,12 +169,118 @@ def test_a_budget_used_up_by_a_step_stops_the_task_before_the_next_paid_step(rig
         return original(self, task)
 
     monkeypatch.setattr(TruthSliceSupervisor, "_verify", costly_step)
-    assert loop(rig).tick() == 1
+    runner = loop(rig)
+    assert runner.tick() == 1
     task = state(rig.ctx)
     assert task["state"] == "BLOCKED" and task["state_reason"].startswith("budget_exhausted")
     roles = [e["role"] for e in rig.ctx.store.list_executions(TASK)]
     assert roles == ["implement"]  # the writer ran; the review was refused
     assert reason_codes(rig.ctx)[-1][0] == "budget_cap"
+    response = service.apply_action(rig.ctx, TASK, {
+        "schema_version": "orchid.execution-api/v1", "kind": "action_request",
+        "idempotency_key": "follow-up", "action": action,
+        **({"feedback": "Tighten the implementation."} if action == "revise" else {}),
+    })
+    assert response["accepted"] and state(rig.ctx)["state"] == "BLOCKED"
+    assert runner.tick() == 1
+    assert state(rig.ctx)["state"] == "BLOCKED"
+    assert state(rig.ctx)["state_reason"] == task["state_reason"]
+    assert [e["role"] for e in rig.ctx.store.list_executions(TASK)] == ["implement"]
+    blocks = [a for a in rig.ctx.store.list_actions(TASK) if a["kind"] == "BLOCK_TASK"]
+    assert [(a["from_state"], a["status"]) for a in blocks] == [("REVIEW", "applied"), ("READY", "applied")]
+
+
+@pytest.mark.parametrize(("retry_limit", "cost", "estimate"), [
+    (3, 1.5, None),  # an eligible retry would exceed the budget
+    (1, 1.5, None),  # budget exhaustion takes precedence over route exhaustion
+    (3, 0.6, 0.5),  # an estimate can refuse a retry even before the cap is reached
+])
+def test_configured_timeout_cannot_spend_past_the_budget_in_the_retry_loop(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, retry_limit: int, cost: float, estimate: float | None,
+) -> None:
+    submit(rig, usd=1.0)
+    calls = []
+
+    def timeout(self, request, cancellation, environment):
+        calls.append(request.invocation_id)
+        return RawAdapterOutcome(
+            AdapterStatus.TIMED_OUT, "2026-08-31T00:00:00Z", "2026-08-31T00:00:01Z",
+            timed_out=True, safe_error_code="timeout",
+            native_usage=ProviderUsage(cost_usd=cost, provider_reported=True),
+        )
+
+    monkeypatch.setattr(DeterministicMockProvider, "invoke_raw_with_environment", timeout)
+    configured = rig.fixture.configured_execution(rig.ctx.store)
+    roles = dict(configured.resolved.config.roles)
+    role = roles[LogicalRole.IMPLEMENTATION_WORKER]
+    roles[LogicalRole.IMPLEMENTATION_WORKER] = replace(role, retries=replace(
+        role.retries,
+        max_invocations_per_candidate=retry_limit,
+        max_total_invocations=retry_limit,
+        retryable_failure_kinds=frozenset({RetryableFailureKind.TIMEOUT}),
+    ))
+    projects = configured.resolved.config.projects
+    config = replace(
+        configured.resolved.config, roles=roles,
+        projects=replace(projects, entries={**projects.entries, PROJECT: projects.entries["truth-slice-demo"]}),
+    )
+    configured.resolved = replace(
+        configured.resolved, config=config, resolved_config_hash=sha256_hex(canonical_json_bytes(config)),
+    )
+    if estimate is not None:
+        monkeypatch.setattr(service, "budget_guard_for", lambda ctx, project: BudgetGuard(
+            ctx.store, estimate=lambda task, role: estimate,
+        ))
+    messages = []
+    runner = SupervisorLoop(
+        rig.ctx, lambda ctx, project: {"configured_execution": configured},
+        interval=0.05, log=messages.append,
+    )
+    assert runner.tick() == 1
+    assert len(calls) == 1, messages
+    assert rig.ctx.store.reported_spend_usd(task_id=TASK) == pytest.approx(cost)
+    assert state(rig.ctx)["state"] == "BLOCKED"
+    (code, reason), = reason_codes(rig.ctx)
+    assert code == "budget_cap" and reason.startswith("budget_exhausted")
+    if estimate is not None:
+        assert "estimated at $0.5000" in reason
+
+
+@pytest.mark.parametrize("recover", [False, True], ids=["fresh", "recovered"])
+def test_legacy_gateway_records_cost_and_blocks_the_next_paid_step(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, recover: bool,
+) -> None:
+    submit(rig, usd=1.0)
+    invoke = ProviderGateway.invoke
+    calls = []
+
+    def costly_implementation(self, request, cancellation):
+        calls.append(request.worker.role)
+        result = invoke(self, request, cancellation)
+        if request.worker.role == "implement":
+            return replace(result, usage=ProviderUsage(2, 3, cost_usd=1.5, provider_reported=True))
+        return result
+
+    monkeypatch.setattr(ProviderGateway, "invoke", costly_implementation)
+    if recover:
+        invoke_or_recover = TruthSliceSupervisor._invoke_or_recover
+
+        def crash_after_result(self, *args, **kwargs):
+            invoke_or_recover(self, *args, **kwargs)
+            raise SupervisorCrash("restart after persisting the legacy result")
+
+        with monkeypatch.context() as patch:
+            # Recreate a result persisted before legacy invocations recorded cost events.
+            patch.setattr(TruthSliceSupervisor, "_announce_cost", lambda *args, **kwargs: None)
+            patch.setattr(TruthSliceSupervisor, "_invoke_or_recover", crash_after_result)
+            assert loop(rig).tick() == 1 and state(rig.ctx)["state"] == "RUNNING"
+        assert rig.ctx.store.reported_spend_usd(task_id=TASK) == 0.0
+
+    assert loop(rig).tick() == 1
+    assert state(rig.ctx)["state"] == "BLOCKED"
+    assert calls == ["implement"]
+    assert [e["role"] for e in rig.ctx.store.list_executions(TASK)] == ["implement"]
+    assert rig.ctx.store.reported_spend_usd(task_id=TASK) == 1.5
 
 
 # --- estimates ----------------------------------------------------------------------------------------------------------
@@ -189,3 +332,17 @@ def test_a_daily_cap_per_project_blocks_every_task_of_the_day_and_resets_at_midn
     tomorrow = datetime.now(UTC) + timedelta(days=1)
     guard.now = lambda: tomorrow  # the next UTC day: yesterday's spend no longer counts
     assert guard.check(store.get_task(TASK), "implement") is None
+
+
+def test_daily_budget_rejects_a_naive_clock(rig: Rig) -> None:
+    submit(rig)
+    guard = BudgetGuard(rig.ctx.store, Budget(max_usd_per_day=1.0), now=lambda: datetime(2026, 8, 31))
+    with pytest.raises(ValueError, match="timezone-aware"):
+        guard.check(state(rig.ctx), "implement")
+
+
+@pytest.mark.parametrize("field", ["max_usd_per_task", "max_usd_per_day"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_policy_budget_limits_must_be_finite(field: str, value: float) -> None:
+    with pytest.raises(PolicyError, match=rf"budget\.{field}.*finite"):
+        parse_policy({"max_runtime_seconds": 30, "budget": {field: value}})
