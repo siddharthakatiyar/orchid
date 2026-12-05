@@ -15,10 +15,14 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from state import TaskState
+from contracts.limits import format_utc, parse_utc
+from state import StateStoreError, TaskState
+from state.availability import AvailabilityStore
+from supervisor.provider_wait import ProviderWaitReconciler, RetryAtElapsedProber
 from supervisor.supervisor import SupervisorAlreadyRunning
 
 from . import service
@@ -26,13 +30,26 @@ from .service import Context
 
 OptionsFor = Callable[[Context, str], Mapping[str, Any]]
 
-# States a supervisor advances on its own. Everything else (terminal, RETRYABLE, PROVIDER_WAIT) needs intake to move.
+# States a supervisor advances on its own. PROVIDER_WAIT and RETRYABLE are woken by this loop's reconcile steps
+# (below) and become READY; BLOCKED, ESCALATED and the terminal states need intake (a human) to move.
 DRIVEN_STATES = frozenset(
     {TaskState.DRAFT.value, TaskState.READY.value, TaskState.RUNNING.value, TaskState.SELF_TEST.value,
      TaskState.REVIEW.value, TaskState.INTEGRATION.value}
 )
 BACKOFF_BASE_SECONDS = 2.0
 BACKOFF_MAX_SECONDS = 300.0
+
+# A task that keeps hitting its provider's limit is not parked for ever: after this many resumes that ended in another
+# limit, or this long since it first parked (weekly windows are the longest real ones), it becomes ESCALATED.
+MAX_PROVIDER_RESUMES = 3
+PROVIDER_WAIT_DEADLINE = timedelta(days=8)
+# A RETRYABLE task (a failed attempt with budget left, ``retry_count <= max_retries`` by the store) is retried after
+# a short backoff measured from the moment it became RETRYABLE: 15 s, 30 s, 60 s ... capped at 5 minutes.
+RETRY_BACKOFF_BASE = timedelta(seconds=15)
+RETRY_BACKOFF_MAX = timedelta(minutes=5)
+# Reaching one of these states means the attempt made it past the provider call: a later limit starts a new streak.
+_PROGRESS_STATES = frozenset({"SELF_TEST", "REVIEW", "INTEGRATION", "DONE"})
+ACTOR = "loop"
 
 
 @dataclass
@@ -51,6 +68,13 @@ class SupervisorLoop:
     interval: float = 2.0
     log: Callable[[str], None] = lambda message: print(message, file=sys.stderr, flush=True)
     clock: Callable[[], float] = time.monotonic
+    # Wall clock (UTC) for everything durable and absolute: a provider's ``retry_at``, probe schedules, deadlines. One
+    # injectable source, so a fake clock drives the whole wait/resume path in tests. ``clock`` above is only the
+    # in-memory error back-off.
+    now: Callable[[], datetime] = lambda: datetime.now(UTC)
+    max_provider_resumes: int = MAX_PROVIDER_RESUMES
+    provider_wait_deadline: timedelta = PROVIDER_WAIT_DEADLINE
+    _reconciler: ProviderWaitReconciler | None = field(default=None, init=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
     _thread: threading.Thread | None = field(default=None, init=False)
     _failures: dict[str, _Failure] = field(default_factory=dict, init=False)
@@ -70,8 +94,9 @@ class SupervisorLoop:
             paused = store.is_task_paused(task_id)
             has_cancel = any(r["status"] == "pending" for r in store.list_cancellations(task_id))
             has_revision = not paused and any(r["status"] == "pending" for r in store.list_revisions(task_id))
+            has_retry = not paused and any(r["status"] == "pending" for r in store.list_retries(task_id))
             driven = task["state"] in DRIVEN_STATES and not paused
-            if driven or has_cancel or has_revision:
+            if driven or has_cancel or has_revision or has_retry:
                 work.append(task)
         return work
 
@@ -79,6 +104,7 @@ class SupervisorLoop:
         """Drive every task that has work once, serially. Returns how many were driven. Never raises."""
 
         driven = 0
+        self.reconcile_waits()
         for task in self.pending():
             if self._stop.is_set():
                 break
@@ -86,16 +112,98 @@ class SupervisorLoop:
             driven += 1
         return driven
 
+    # --- PROVIDER_WAIT and RETRYABLE: level-triggered wake-up ----------------------------------------------------
+
+    def reconcile_waits(self) -> None:
+        """Wake what has waited long enough, from durable state only. Never raises.
+
+        ``PROVIDER_WAIT``: the availability tracker holds each limited key's ``retry_at`` and its next probe time
+        (reset time plus 1-3 minutes of jitter, drawn once and stored). ``ProviderWaitReconciler`` makes no provider
+        call before then (``AvailabilityStore.begin_probe`` refuses) and its probe for these providers is the
+        next real attempt, so waking costs nothing; it moves the task ``PROVIDER_WAIT -> READY`` through the
+        transition table and the drive below dispatches it. A task still limited after ``max_provider_resumes`` resumes,
+        or parked for longer than ``provider_wait_deadline``, is ``ESCALATED`` instead, with the reason in its event.
+        ``RETRYABLE``: moved to ``READY`` after its backoff; the retry budget (``max_retries``) is the bound.
+        """
+
+        try:
+            waiting = self.ctx.store.list_tasks(state=TaskState.PROVIDER_WAIT)
+            retryable = self.ctx.store.list_tasks(state=TaskState.RETRYABLE)
+            if not waiting and not retryable:
+                return
+            mode = self.ctx.store.get_control_mode()["mode"]
+            if mode != "RUNNING":
+                return
+            for task in waiting:
+                self._bound_provider_wait(task)
+            if self.ctx.store.list_tasks(state=TaskState.PROVIDER_WAIT):
+                for error in self._provider_reconciler().tick().errors:
+                    self.log(f"orchid loop: provider wait: {error}")
+            for task in retryable:
+                self._auto_retry(task)
+        except Exception as error:  # reading or writing the store failed; the next pass tries again
+            self.log(f"orchid loop: wait reconcile failed: {type(error).__name__}: {error}")
+
+    def _provider_reconciler(self) -> ProviderWaitReconciler:
+        if self._reconciler is None:
+            self._reconciler = ProviderWaitReconciler(
+                AvailabilityStore(self.ctx.store, clock=self.now), RetryAtElapsedProber()
+            )
+        return self._reconciler
+
+    def _bound_provider_wait(self, task: Mapping[str, Any]) -> None:
+        if self.ctx.store.is_task_paused(task["id"]):
+            return
+        events = self.ctx.store.list_events(task_id=task["id"])
+        resumes, first_wait = wait_streak(events)
+        if resumes >= self.max_provider_resumes:
+            why = f"still limited after {resumes} resumes"
+        elif first_wait is not None and self.now() - first_wait > self.provider_wait_deadline:
+            why = f"waiting since {format_utc(first_wait)}, longer than {self.provider_wait_deadline}"
+        else:
+            return
+        evidence = next((e["evidence"] for e in reversed(events) if e["event_type"] == "provider_wait"), None)
+        evidence = evidence or next(e["evidence"] for e in events if e["evidence"])
+        try:
+            self.ctx.store.transition_task(
+                task["id"], TaskState.ESCALATED, evidence=evidence, actor=ACTOR, unless_stopped=True,
+                reason=f"provider_wait_exhausted: {why}",
+            )
+        except StateStoreError as error:
+            self.log(f"orchid loop: {task['id']}: cannot escalate a waiting task: {error}")
+            return
+        availability = AvailabilityStore(self.ctx.store, clock=self.now)
+        for provider, account in availability.task_open_waits(task["id"]):
+            availability.release_wait(task["id"], provider, account, "provider_wait_exhausted")
+        self.log(f"orchid loop: {task['id']} -> ESCALATED (provider_wait_exhausted: {why})")
+
+    def _auto_retry(self, task: Mapping[str, Any]) -> None:
+        store = self.ctx.store
+        if store.is_task_paused(task["id"]):
+            return
+        delay = min(RETRY_BACKOFF_MAX, RETRY_BACKOFF_BASE * 2 ** max(task["retry_count"] - 1, 0))
+        if self.now() < parse_utc(task["updated_at"]) + delay:
+            return
+        try:
+            store.transition_task(
+                task["id"], TaskState.READY, evidence=_evidence_of(store, task["id"]), actor=ACTOR,
+                reason="automatic retry", unless_stopped=True,
+            )
+        except StateStoreError as error:  # e.g. review-only continuation forbids writer scheduling: a human decides
+            self.log(f"orchid loop: {task['id']}: not retried: {error}")
+
     def _drive(self, task: Mapping[str, Any]) -> None:
         task_id = task["id"]
         try:
             ticket = ticket_for(self.ctx, task)
             project = self.ctx.store.get_project(task["project_id"])
-            if task["state"] in {TaskState.DRAFT.value, TaskState.READY.value}:
-                prepare_integration_branch(project["repo_path"], ticket)
+            # Idempotent (create-if-missing, compare-and-swap forward), and needed whatever the stored state: a BLOCKED or
+            # RETRYABLE task with a pending ``retry`` becomes READY inside the supervisor's own pass.
+            prepare_integration_branch(project["repo_path"], ticket)
             supervisor = service.build_supervisor(
                 self.ctx, task["project_id"], project["repo_path"], **dict(self.options_for(self.ctx, task["project_id"]))
             )
+            supervisor.availability.clock = self.now  # one clock for retry_at and the probe schedule
             outcome = supervisor.run(ticket)
         except SupervisorAlreadyRunning:
             self.log(f"orchid loop: another supervisor holds the lease; {task_id} waits for the next pass")
@@ -120,6 +228,7 @@ class SupervisorLoop:
         if self._thread is not None:
             raise RuntimeError("loop already started")
         service.recover(self.ctx)
+        self._provider_reconciler().recover()  # abandon a probe a crash left half-finished
         self._thread = threading.Thread(target=self._run, name="orchid-supervisor-loop", daemon=True)
         self._thread.start()
 
@@ -144,6 +253,34 @@ class SupervisorLoop:
             return True
         self._thread.join(grace_seconds)
         return not self._thread.is_alive()
+
+
+def wait_streak(events: list[Mapping[str, Any]]) -> tuple[int, datetime | None]:
+    """``(resumes, first_wait)`` of the task's current run of provider waits, from its immutable events.
+
+    ``resumes`` counts ``provider_ready`` events since the streak began, ``first_wait`` is when it first parked. A
+    streak starts when the task is parked in ``PROVIDER_WAIT`` and ends when the task gets past the provider call (SELF_TEST or later)
+    or leaves through a revision; an attempt that is limited again does not end it."""
+
+    resumes, first = 0, None
+    for event in events:
+        kind, to_state = event["event_type"], event.get("to_state")
+        if kind == "task_transitioned" and to_state == "PROVIDER_WAIT" and first is None:
+            first = parse_utc(event["created_at"])  # also covers a park that journaled no ``provider_wait``
+        elif kind == "provider_ready":
+            resumes += 1
+        elif (kind == "task_transitioned" and to_state in _PROGRESS_STATES) or kind == "revision_requested":
+            resumes, first = 0, None
+    return resumes, first
+
+
+def _evidence_of(store: Any, task_id: str) -> list[dict[str, Any]]:
+    """Any recorded evidence of the task, for a transition the loop makes itself (the store requires some)."""
+
+    for event in reversed(store.list_events(task_id=task_id)):
+        if event["evidence"]:
+            return event["evidence"]
+    raise StateStoreError(f"task {task_id} has no recorded evidence")
 
 
 def ticket_for(ctx: Context, task: Mapping[str, Any]) -> dict[str, Any]:

@@ -276,6 +276,10 @@ class TruthSliceSupervisor:
             }:
                 # Per-task pause: stop at the stage boundary; durable state is untouched (docs/EXECUTION_API.md).
                 return self._outcome(str(task["task_id"]), reason="task_paused")
+            if any(r["status"] == "applied" for r in self.store.reconcile_retries(str(task["task_id"]))):
+                # Level-triggered intake: an owner `retry` row moves BLOCKED/RETRYABLE -> READY (a legal edge).
+                self._after_transition(TaskState.READY)
+                durable = self.store.get_task(str(task["task_id"]))
             if self.store.begin_revision(str(task["task_id"])) is not None:
                 # Level-triggered intake: a pending `revise` row becomes READY plus a new attempt.
                 self._after_transition(TaskState.READY)

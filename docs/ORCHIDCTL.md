@@ -35,6 +35,7 @@ Every command accepts `--json`, `--root` and `--db`.
 | `events <task_id> [--since CURSOR] [--follow]` | The task's event log. | `event_page` (one per line with `--follow`) |
 | `list [--project P] [--state S]` | All tasks, oldest first. | `task_list` (extension: `tasks[]` are `task` documents) |
 | `cancel <task_id> [--reason R]` | The `cancel` action. | `action_result` |
+| `retry <task_id> [--reason R] [--idempotency-key K]` | The `retry` action for a `BLOCKED` or `RETRYABLE` task: intake that the supervisor loop applies (`→ READY`). | `action_result` |
 | `pause [--reason R]` / `resume [--reason R]` | Set Orchid's global control mode (`PAUSED` / `RUNNING`). | `control_mode` (extension) |
 | `pause --task ID [--reason R] [--idempotency-key K]` / `resume --task ID …` | The per-task `pause` / `resume` actions. | `action_result` |
 | `revise <task_id> (--feedback TEXT \| --feedback-file PATH\|-) [--idempotency-key K]` | The `revise` action: queue a new attempt for a `DONE`, `BLOCKED` or `ESCALATED` task. | `action_result` |

@@ -15,6 +15,12 @@ code.
 
 ### Added
 
+- Provider limits resume by themselves under `orchidctl serve --loop` (roadmap Phase 1 exit criterion): the loop wakes
+  `PROVIDER_WAIT` tasks once the durable `retry_at` (plus the stored probe jitter) has passed and never before, with no provider
+  call or probe in between; a task still limited after `max_provider_resumes` resumes or parked longer than
+  `provider_wait_deadline` becomes `ESCALATED`; `RETRYABLE` tasks are retried after a backoff within their retry budget. The
+  `retry` action is implemented as intake (migration `0007`, `task_retries`) for `BLOCKED`/`RETRYABLE`; `blocked` events
+  for a parked task carry `reason_code` and `retry_at`. Manual runbook in `docs/SUPERVISOR_LOOP.md`.
 - `orchidctl serve --loop`: an opt-in, level-triggered supervisor reconcile loop (`docs/SUPERVISOR_LOOP.md`). It picks up
   submitted tasks and pending cancel/revise intake, builds each project's supervisor through `build_supervisor` (policy and
   `context_provider` apply), recovers at start, backs off failing tasks and stops gracefully on SIGTERM. Single host, one task at a time.

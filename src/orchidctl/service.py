@@ -497,6 +497,7 @@ def task_list(ctx: Context, *, project: str | None = None, state: str | None = N
 # --- events ---------------------------------------------------------------------------------
 
 
+_TIMESTAMP_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z")
 _CURSOR_RE = re.compile(r"[0-9]{1,18}")  # ASCII digits only; fits a signed 64-bit event sequence
 
 
@@ -506,6 +507,27 @@ def parse_cursor(value: str | None) -> int:
     if not _CURSOR_RE.fullmatch(value):
         raise CliError("invalid_cursor", f"invalid cursor {value!r}: expected the next_cursor of a previous page", EXIT_INVALID)
     return int(value)
+
+
+def _provider_wait_extras(ctx: Context, event: Mapping[str, Any]) -> dict[str, Any]:
+    """``reason_code`` and ``retry_at`` of a ``blocked`` event for a parked task (both optional in the contract).
+
+    The supervisor journals ``provider_wait`` right after the transition; its ``retry_at`` is the provider's reset time
+    (or the next backoff), so a client sees when the task will be resumed. Absent when no timestamp is known."""
+
+    extras: dict[str, Any] = {"reason_code": "provider_wait"}
+    for later in ctx.store.list_events(task_id=event["task_id"], after_sequence=event["sequence"], limit=3):
+        if later["event_type"] == "provider_wait":
+            details = later.get("details") or {}
+            retry_at = details.get("retry_at") or next(
+                (w.get("retry_at") or w.get("next_probe_at") for w in details.get("waiting_on", [])
+                 if w.get("retry_at") or w.get("next_probe_at")), None)
+            if isinstance(retry_at, str) and _TIMESTAMP_RE.fullmatch(retry_at):
+                extras["retry_at"] = retry_at
+            break
+        if later["event_type"] == "task_transitioned":
+            break
+    return extras
 
 
 def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> dict[str, Any] | None:
@@ -527,16 +549,21 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
                 payload["integrated_sha"] = integration["integrated_sha"]
         elif target in {"BLOCKED", "ESCALATED", "PROVIDER_WAIT"}:
             contract_type, payload = "blocked", {"reason": reason or target.lower()}
+            if target == "PROVIDER_WAIT":
+                payload.update(_provider_wait_extras(ctx, event))
+            elif isinstance(reason, str) and reason.startswith("provider_wait_exhausted"):
+                payload["reason_code"] = "provider_wait_exhausted"
         elif target == "RETRYABLE":
             contract_type, payload = "failed", {"reason": reason or "attempt failed", "retryable": True}
         else:
             contract_type = "state_changed"
             payload = {"from": event["from_state"], "to": target, "reason": reason}
-    elif kind in {"revision_requested", "task_paused", "task_resumed", "cancel_requested", "cancel_refused"} \
-            and event["to_state"]:
+    elif kind in {"revision_requested", "task_paused", "task_resumed", "cancel_requested", "cancel_refused",
+                  "retry_requested", "retry_refused"} and event["to_state"]:
         contract_type = "state_changed"
         label = {"revision_requested": "revision requested", "task_paused": "task paused", "task_resumed": "task resumed",
-                 "cancel_requested": "cancel requested", "cancel_refused": "cancel refused"}[kind]
+                 "cancel_requested": "cancel requested", "cancel_refused": "cancel refused",
+                 "retry_requested": "retry requested", "retry_refused": "retry refused"}[kind]
         payload = {"from": event["to_state"], "to": event["to_state"],
                    "reason": f"{label}: {reason}" if reason else label}
     elif kind == "artifact_recorded":
@@ -712,6 +739,27 @@ def revise(ctx: Context, task_id: str, *, feedback: str, idempotency_key: str | 
     return _from_ledger(ctx, "revise", task_id, outcome)
 
 
+def retry(ctx: Context, task_id: str, *, reason: str | None = None, idempotency_key: str | None = None) -> dict[str, Any]:
+    """The owner's ``retry`` action: write retry intake. The supervisor loop turns it into ``READY``.
+
+    Accepted for BLOCKED and RETRYABLE tasks (``accepted: true``, ``status: "pending"``; the task state is unchanged
+    until the loop reconciles it, then the same key reports ``applied`` or ``refused``). Any other state is refused with
+    the allowed states in ``reason``. BLOCKED and ESCALATED stay human decisions: only the owner's call moves them.
+    """
+
+    _require_task(ctx, task_id)
+    if reason is not None and not reason.strip():
+        raise CliError("invalid_reason", "reason must be non-empty when provided", EXIT_INVALID)
+    try:
+        outcome = ctx.store.request_retry(
+            task_id, idempotency_key=idempotency_key or _new_key(), request_sha256=_digest("retry", reason=reason),
+            reason=reason,
+        )
+    except IdempotencyConflictError as error:
+        raise CliError("idempotency_conflict", str(error), EXIT_REFUSED) from None
+    return _from_ledger(ctx, "retry", task_id, outcome)
+
+
 def hold(ctx: Context, task_id: str, *, paused: bool, reason: str | None = None,
          idempotency_key: str | None = None) -> dict[str, Any]:
     """The per-task ``pause`` / ``resume`` actions (intake only; see docs/EXECUTION_API.md)."""
@@ -753,7 +801,6 @@ EXIT_NOT_IMPLEMENTED = EXIT_ERROR  # HTTP 501; the CLI never dispatches these ac
 NOT_IMPLEMENTED_ACTIONS = {
     "approve": "human approval gates are not implemented yet (no approval_required events are emitted)",
     "continue_review": "review-only continuation is not exposed through the Execution API yet",
-    "retry": "operator retry (BLOCKED -> REVIEW) is not implemented yet",
 }
 
 
@@ -774,6 +821,8 @@ def apply_action(ctx: Context, task_id: str, request: Any) -> dict[str, Any]:
         return cancel(ctx, task_id, reason=request.get("reason"), idempotency_key=request["idempotency_key"])
     if action == "revise":
         return revise(ctx, task_id, feedback=request["feedback"], idempotency_key=request["idempotency_key"])
+    if action == "retry":
+        return retry(ctx, task_id, reason=request.get("reason"), idempotency_key=request["idempotency_key"])
     if action in {"pause", "resume"}:
         return hold(ctx, task_id, paused=action == "pause", reason=request.get("reason"),
                     idempotency_key=request["idempotency_key"])
