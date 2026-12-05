@@ -223,19 +223,28 @@ class DeterministicVerifier:
             if not attempts:  # cancelled before the first attempt: nothing ran
                 break
             final = attempts[-1]
+            no_evidence = None
             if final["status"] == "interrupted":
                 # An interrupted attempt never passes. The result row carries the newest attempt that has logs.
                 logged = [a for a in attempts if a.get("stdout_path")]
-                if not logged:
-                    raise RuntimeError(f"no completed attempt evidence for {stage}:{test_id}")
-                final = {**logged[-1], "status": ProcessState.FAILED.value}
+                if logged:
+                    final = {**logged[-1], "status": ProcessState.FAILED.value}
+                elif cancellation.cancelled:
+                    break  # cancelled with no completed attempt: nothing to record, nothing passed
+                else:
+                    # Every reserved attempt was interrupted before it completed (crashes on each restart). The gate must
+                    # fail closed and visibly rather than raise on every restart and strand the task in its stage.
+                    final = self._interrupted_view(stage, candidate_sha, test_id)
+                    no_evidence = (
+                        f"every reserved attempt of {test_id} was interrupted before it completed; no evidence exists"
+                    )
             row = self._result_row(task, stage, candidate_sha, test_id, command, final)
-            if len(attempts) > 1:
+            if len(attempts) > 1 or no_evidence:
                 # The verdict (artifact + event) and the test result that lets the gate proceed commit together,
                 # so a crash can never leave one without the other.
                 recorded = self.store.atomically(
                     lambda: self._commit_rerun(task, row, stage=stage, candidate_sha=candidate_sha, test_id=test_id,
-                                               attempts=attempts, reruns=reruns)
+                                               attempts=attempts, reruns=reruns, reason=no_evidence)
                 )
             else:
                 recorded = self.store.record_test_result(row)
@@ -243,6 +252,19 @@ class DeterministicVerifier:
             if final["status"] != ProcessState.SUCCEEDED.value:
                 break
         return results
+
+    def _interrupted_view(self, stage: str, candidate_sha: str, test_id: str) -> dict[str, Any]:
+        """A failed result with honest, hashed placeholder logs for a test none of whose attempts completed."""
+
+        directory = self.runner.log_root / f"interrupted-{self._key(test_id)}-{stage}-{candidate_sha[:12]}"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stdout, stderr = directory / "stdout.log", directory / "stderr.log"
+        for path, text in ((stdout, f"no attempt of {test_id} completed: every reserved attempt was interrupted\n"),
+                           (stderr, "")):
+            if not path.exists():
+                path.write_text(text, encoding="utf-8")
+        return {"status": ProcessState.FAILED.value, "exit_code": None, "duration_seconds": 0.0,
+                "stdout_path": str(stdout), "stderr_path": str(stderr)}
 
     @staticmethod
     def _attempt_view(process_result: Any) -> dict[str, Any]:
@@ -379,6 +401,7 @@ class DeterministicVerifier:
         test_id: str,
         attempts: list[dict[str, Any]],
         reruns: int,
+        reason: str | None = None,
     ) -> dict[str, Any]:
         """Persist the verdict of a rerun as evidence, announce it, and record the test result: ``flaky`` or ``failed``.
 
@@ -393,6 +416,7 @@ class DeterministicVerifier:
             "candidate_sha": candidate_sha,
             "verdict": verdict,
             "reruns_allowed": reruns,
+            **({"reason": reason} if reason else {}),
             "attempts": [
                 {k: item.get(k) for k in ("status", "exit_code", "duration_seconds", "stdout_sha256", "stderr_sha256",
                                           "failed_ids")}
@@ -423,7 +447,7 @@ class DeterministicVerifier:
             event_type="test_rerun_verdict",
             dedup_key=f"{stage}:{candidate_sha}:{test_id}",
             details={"test_id": test_id, "stage": stage, "verdict": verdict, "attempts": len(attempts),
-                     "report_sha256": digest},
+                     "report_sha256": digest, **({"reason": reason} if reason else {})},
             evidence=[{"kind": "test_result", "id": artifact["id"], "sha256": digest, "git_sha": candidate_sha,
                        "path": str(target)}],
         )

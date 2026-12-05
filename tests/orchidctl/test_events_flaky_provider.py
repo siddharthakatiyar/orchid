@@ -438,6 +438,37 @@ def test_an_interrupted_attempt_stays_spent_across_a_restart(tmp_path, monkeypat
     assert not any(r["status"] == "succeeded" for r in ctx.store.list_test_results(tid))
 
 
+def test_every_attempt_interrupted_fails_the_gate_visibly_instead_of_stranding_the_task(tmp_path, monkeypatch) -> None:
+    fixture, counters = _suite_fixture(tmp_path, "flaky")
+    ctx = _ctx(fixture, tmp_path, monkeypatch)
+    service.policy_set(ctx, PROJECT, _policy(fixture, flaky_reruns=1))
+    real = ctx.store.record_artifact
+    crashes: list[int] = []
+
+    def crash(**kwargs):
+        if kwargs.get("kind") == "test_attempt" and len(crashes) < 2:
+            crashes.append(kwargs["payload"]["attempt"])
+            raise RuntimeError("crash before the attempt was written")
+        return real(**kwargs)
+
+    monkeypatch.setattr(ctx.store, "record_artifact", crash)
+    for _ in range(2):  # both reserved attempts are interrupted before their test_attempt artifact commits
+        with pytest.raises(RuntimeError, match="crash before"):
+            _build(ctx, fixture).run(fixture.ticket)
+    assert crashes == [1, 2]
+    tid = fixture.ticket["task_id"]
+    assert ctx.store.get_task(tid)["state"] == "SELF_TEST" and not _attempt_artifacts(ctx, tid)
+    # the restart used to raise "no completed attempt evidence" forever; now the gate fails and the task moves on
+    outcome = _build(ctx, fixture).run(fixture.ticket)
+    assert outcome.state != "DONE" and ctx.store.get_task(tid)["state"] != "SELF_TEST"
+    results = ctx.store.list_test_results(tid)
+    assert results and all(r["status"] == "failed" for r in results)  # never a pass
+    reasons = [e for e in ctx.store.list_events(task_id=tid) if e["event_type"] == "test_rerun_verdict"]
+    assert reasons and "interrupted" in reasons[0]["details"]["reason"] and reasons[0]["details"]["verdict"] == "failed"
+    assert _runs(counters, "b") == 2  # no third invocation was granted
+    assert_valid(service.global_event_page(ctx, 0), "event_page")
+
+
 def test_recovered_attempt_logs_are_rehashed_and_a_mismatch_fails_closed(tmp_path, monkeypatch) -> None:
     from supervisor.verification import DeterministicVerifier
 

@@ -88,8 +88,9 @@ a missing binary, a timeout, bad output, disabled-means-no-subprocess and a supe
 ## Service wiring
 
 `orchidctl.service.context_provider_for(ctx, project_id)` and `build_supervisor(...)` read the project's standing policy and
-hand the provider to the supervisor (a caller may not pass its own). Orchid has no long-running supervisor loop in
-`orchidctl serve` yet (the API writes intake only), so `build_supervisor` is the seam any supervisor driver must use.
+hand the provider to the supervisor (a caller may not pass its own). The API writes intake only; the opt-in
+`orchidctl serve --loop` ([SUPERVISOR_LOOP.md](SUPERVISOR_LOOP.md)) builds a supervisor through `build_supervisor` on every drive,
+so this policy applies, and `build_supervisor` is the seam any other supervisor driver must use.
 
 ## Deferred
 

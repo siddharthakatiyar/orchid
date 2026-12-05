@@ -23,6 +23,7 @@ curl -H "Authorization: Bearer $(cat ~/.orchid-api-token)" http://127.0.0.1:8765
 | `--port` | Default 8765; `0` picks a free port (printed on start; one `{"kind":"server","url":…}` line with `--json`). |
 | `--token-file` | The token file. Else `$ORCHID_API_TOKEN_FILE`, else `$ORCHID_API_TOKEN`. |
 | `--slots` | Worker slots reported by `/v1/capacity` (default 1). |
+| `--loop`, `--loop-plan`, `--loop-interval`, `--loop-grace` | Opt-in supervisor reconcile loop (off by default): [SUPERVISOR_LOOP.md](SUPERVISOR_LOOP.md). |
 | `--root`, `--db` | As for every `orchidctl` command. |
 
 ### Security
@@ -221,7 +222,7 @@ with a probe time → `CIRCUIT_OPEN`. The tracker keys rows by provider and acco
 
 SSE and signed webhooks for events; `GET /v1/tasks` (list); per-principal tokens and TLS; a real `REVISING` state;
 revising from the previous candidate instead of the base; and every action marked `501` above. The supervisor driver that picks up `READY` tasks is separate from this
-server.
+server by default; `orchidctl serve --loop` adds an opt-in single-host one ([SUPERVISOR_LOOP.md](SUPERVISOR_LOOP.md)).
 
 ## Contract tests
 
