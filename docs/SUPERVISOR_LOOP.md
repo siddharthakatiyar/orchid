@@ -118,7 +118,8 @@ orchidctl serve --token-file ~/.orchid-api-token --loop --loop-plan plan.json
 | Option | Meaning |
 | --- | --- |
 | `--loop` | Run the reconcile loop in the server process. |
-| `--loop-plan FILE` | JSON `{"implementation_plan": …, "review_plan": …[, "provider_timeout_seconds": 30]}`: the deterministic **mock engine** (the same plans `orchid-truth-slice-demo` uses). Required with `--loop`. |
+| `--loop-plan FILE` | JSON `{"implementation_plan": …, "review_plan": …[, "provider_timeout_seconds": 30]}`: the deterministic **mock engine** (the same plans `orchid-truth-slice-demo` uses). Required with `--loop` unless `--t3-config` is given. |
+| `--t3-config FILE` | Instead of `--loop-plan`: run each role on a T3 Code thread ([T3_ENGINE.md](T3_ENGINE.md)); the token comes from `$ORCHID_T3_TOKEN` or a 0600 `token_file`. |
 | `--loop-interval S` | Seconds between idle passes (default 2). |
 | `--loop-grace S` | On SIGTERM / Ctrl-C, how long to wait for the task in flight (default 30). |
 

@@ -15,6 +15,13 @@ code.
 
 ### Added
 
+- `orchidctl serve --loop --t3-config FILE` selects the T3 Code engine ([docs/T3_ENGINE.md](docs/T3_ENGINE.md)): a `[t3]` config
+  binds a declared instance and model to each role (`[t3.roles.implementation]`, `[t3.roles.review]`, different provider
+  families required), takes the scoped session token from `$ORCHID_T3_TOKEN` (or `token_env`) or a 0600 `token_file` (never
+  the config file; the variable is removed from the environment after start-up), accepts a non-loopback URL (plain `ws://`
+  only with `allow_plaintext_network = true`), maps Orchid projects to T3 projects, and refuses `require_server_config =
+  false` so the version pin and the auto-routing/auto-resume refusal always run. Unknown `[t3]` keys are now refused.
+  Without `--t3-config`, `serve` is unchanged.
 - Per-task dollar budget (roadmap Phase 2; [docs/BUDGET.md](docs/BUDGET.md)): the submission's `budget.usd`, capped by the
   standing policy's `budget.max_usd_per_task`, plus an optional per-project `budget.max_usd_per_day`. Spend is summed from the
   durable provider-reported `cost_recorded` events; before every paid dispatch the supervisor refuses when it is used up

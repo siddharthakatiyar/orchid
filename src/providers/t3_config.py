@@ -12,24 +12,36 @@ Configuration is a ``[t3]`` table (TOML) or ``"t3"`` object (JSON)::
     token_env = "ORCHID_T3_TOKEN"        # the bearer session, scoped; never the owner's
     project_id = "<T3 project id>"
     state_dir = "~/.orchid/t3"           # optional; durable replay cursors live here
+    # token_file = "/path/to/t3-token"   # alternative to token_env: a 0600 file owned by this user
 
     [[t3.instances]]
     instance_id = "claudeAgent"
     provider_family = "anthropic"
     models = ["claude-sonnet-5-5"]
     approval_support = ["approval-required"]
+
+    [t3.roles.implementation]            # used by ``orchidctl serve --loop --t3-config`` (orchidctl.t3_engine)
+    instance_id = "claudeAgent"
+    model = "claude-sonnet-5-5"
+
+A plain ``ws://`` URL is accepted for a loopback host only, unless ``allow_plaintext_network = true`` says the
+operator knows the bearer token crosses a network link unencrypted (a VM talking to its own host, for example).
 """
 
 from __future__ import annotations
 
+import errno
+import ipaddress
 import json
 import os
 import re
+import stat
 import tomllib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from contracts import ContractValidationError
 
@@ -40,6 +52,65 @@ _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 DEFAULT_TOKEN_ENV = "ORCHID_T3_TOKEN"
 KNOWN_APPROVAL_MODES = ("approval-required", "auto-accept-edits", "auto", "full-access")
+ROLE_NAMES = ("implementation", "review")
+MAX_TOKEN_FILE_BYTES = 4096
+_TABLE_KEYS = frozenset({
+    "url", "project_id", "token_env", "token_file", "state_dir", "approval_timeout_seconds", "require_server_config",
+    "allow_plaintext_network", "provider_timeout_seconds", "instances", "roles", "project_ids",
+})
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def read_token_file(path: str | Path) -> Secret:
+    """Read a bearer token from ``path``: a regular file (no symlink), owned by this user, mode 0600 or
+    stricter. Errors name the path and the problem, never the content."""
+
+    source = Path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(source, flags)
+    except OSError as error:
+        if error.errno in {errno.ELOOP, getattr(errno, "EMLINK", -1)}:
+            raise ContractValidationError(f"t3 token file {source} must be a regular file, not a symlink") from None
+        raise ContractValidationError(f"cannot read t3 token file {source}: {error.strerror}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ContractValidationError(f"t3 token file {source} must be a regular file")
+        if info.st_uid != os.getuid():
+            raise ContractValidationError(f"t3 token file {source} must be owned by the current user")
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise ContractValidationError(
+                f"t3 token file {source} has mode {stat.S_IMODE(info.st_mode):04o}; it must be 0600 (chmod 600 {source})"
+            )
+        data = b""
+        while len(data) <= MAX_TOKEN_FILE_BYTES:
+            chunk = os.read(fd, 1024)
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > MAX_TOKEN_FILE_BYTES:
+            raise ContractValidationError(f"t3 token file {source} is larger than {MAX_TOKEN_FILE_BYTES} bytes")
+        value = data.decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        raise ContractValidationError(f"cannot read t3 token file {source}") from None
+    finally:
+        os.close(fd)
+    if not value:
+        raise ContractValidationError(f"t3 token file {source} is empty")
+    if not value.isprintable() or any(ch.isspace() for ch in value):
+        raise ContractValidationError(f"t3 token file {source} must hold one token without whitespace")
+    return Secret(value)
 
 
 @dataclass(frozen=True)
@@ -90,6 +161,23 @@ def t3_availability_key(instance_id: str, model: str) -> tuple[str, str]:
 
 
 @dataclass(frozen=True)
+class T3RoleBinding:
+    """Which declared instance and model serve one Orchid role (``implementation`` or ``review``)."""
+
+    role: str
+    instance_id: str
+    model: str
+
+    def __post_init__(self) -> None:
+        if self.role not in ROLE_NAMES:
+            raise ContractValidationError(f"unknown t3 role {self.role!r}; expected one of {list(ROLE_NAMES)}")
+        if not _NAME.fullmatch(self.instance_id or ""):
+            raise ContractValidationError(f"t3 role {self.role}: instance_id is not a valid name")
+        if not _MODEL.fullmatch(self.model or ""):
+            raise ContractValidationError(f"t3 role {self.role}: model is not a valid model id")
+
+
+@dataclass(frozen=True)
 class T3EngineConfig:
     url: str
     project_id: str
@@ -98,6 +186,12 @@ class T3EngineConfig:
     approval_timeout_seconds: float = 120.0
     require_server_config: bool = True
     instances: tuple[T3InstanceDescriptor, ...] = ()
+    token_file: Path | None = None
+    allow_plaintext_network: bool = False
+    provider_timeout_seconds: float = 1800.0
+    roles: tuple[T3RoleBinding, ...] = ()
+    # Orchid project id -> T3 project id; projects not listed use ``project_id``.
+    project_ids: tuple[tuple[str, str], ...] = ()
     # Held only when a caller passes it explicitly (tests, a secret manager); otherwise read from
     # ``token_env`` at use time so the token never sits in a config object or file.
     _token: Secret | None = field(default=None, repr=False, compare=False)
@@ -107,19 +201,83 @@ class T3EngineConfig:
             raise ContractValidationError("t3 url must be a ws:// or wss:// URL")
         if "@" in self.url.split("/", 3)[2]:
             raise ContractValidationError("t3 url must not embed credentials")
+        try:
+            host = urlsplit(self.url).hostname
+        except ValueError:
+            raise ContractValidationError("t3 url is not a valid URL") from None
+        if not host:
+            raise ContractValidationError("t3 url needs a host")
+        if self.url.startswith("ws://") and not _is_loopback_host(host) and not self.allow_plaintext_network:
+            raise ContractValidationError(
+                "t3 url is plain ws:// to a non-loopback host: the bearer token would cross the network unencrypted; "
+                "use wss://, or set allow_plaintext_network = true for a private link you trust (a VM to its host)"
+            )
         if not self.project_id:
             raise ContractValidationError("t3 project_id is required")
         if self.approval_timeout_seconds <= 0:
             raise ContractValidationError("t3 approval_timeout_seconds must be positive")
+        if self.provider_timeout_seconds <= 0:
+            raise ContractValidationError("t3 provider_timeout_seconds must be positive")
         names = [item.instance_id for item in self.instances]
         if len(names) != len(set(names)):
             raise ContractValidationError("duplicate t3 instance_id")
+        if not _NAME.fullmatch(self.token_env or ""):
+            raise ContractValidationError("t3 token_env must be an environment variable name")
+        for orchid_project, t3_project in self.project_ids:
+            if not orchid_project or not t3_project:
+                raise ContractValidationError("t3 project_ids entries need an Orchid and a T3 project id")
+        self._validate_roles()
 
-    def token(self) -> Secret | None:
+    def _validate_roles(self) -> None:
+        seen = [binding.role for binding in self.roles]
+        if len(seen) != len(set(seen)):
+            raise ContractValidationError("duplicate t3 role")
+        for binding in self.roles:
+            descriptor = self.descriptor(binding.instance_id)
+            if descriptor is None:
+                raise ContractValidationError(f"t3 role {binding.role}: instance {binding.instance_id} is not declared")
+            if not descriptor.enabled:
+                raise ContractValidationError(f"t3 role {binding.role}: instance {binding.instance_id} is disabled")
+            if not descriptor.supports_restricted_mode:
+                raise ContractValidationError(
+                    f"t3 role {binding.role}: instance {binding.instance_id} does not declare approval-required"
+                )
+            if binding.model not in descriptor.models:
+                raise ContractValidationError(
+                    f"t3 role {binding.role}: model {binding.model} is not declared for {binding.instance_id}"
+                )
+        implementation, review = self.role("implementation"), self.role("review")
+        if implementation is not None and review is not None and not check_independence(
+            self.instances, implementation.instance_id, review.instance_id
+        ):
+            raise ContractValidationError(
+                "t3 roles: the reviewer must come from a different provider_family than the implementer"
+            )
+
+    def role(self, name: str) -> T3RoleBinding | None:
+        return next((binding for binding in self.roles if binding.role == name), None)
+
+    def project_for(self, orchid_project_id: str) -> str:
+        return dict(self.project_ids).get(orchid_project_id, self.project_id)
+
+    def resolve_token(self) -> Secret:
+        """The bearer token, or a ``ContractValidationError`` that says where it was looked for (never its value).
+        ``token_file`` wins over ``token_env`` when both are set."""
+
         if self._token is not None:
             return self._token
+        if self.token_file is not None:
+            return read_token_file(self.token_file)
         value = os.environ.get(self.token_env, "").strip()
-        return Secret(value) if value else None
+        if not value:
+            raise ContractValidationError(f"no t3 token: set ${self.token_env} or token_file")
+        return Secret(value)
+
+    def token(self) -> Secret | None:
+        try:
+            return self.resolve_token()
+        except ContractValidationError:
+            return None
 
     def with_token(self, token: str) -> "T3EngineConfig":
         from dataclasses import replace
@@ -149,8 +307,25 @@ def parse_t3_config(data: Mapping[str, Any]) -> T3EngineConfig:
             )
         )
     if "token" in table:
-        raise ContractValidationError("t3 token must come from the environment (token_env), not the config file")
+        raise ContractValidationError(
+            "t3 token must come from the environment (token_env) or a token_file, not the config file"
+        )
+    unknown = sorted(set(table) - _TABLE_KEYS)
+    if unknown:
+        raise ContractValidationError(f"unknown t3 configuration keys: {unknown}")
+    raw_roles = table.get("roles", {})
+    if not isinstance(raw_roles, Mapping):
+        raise ContractValidationError("t3 roles must be a table of role name -> {instance_id, model}")
+    roles = []
+    for name, raw in raw_roles.items():
+        if not isinstance(raw, Mapping) or set(raw) - {"instance_id", "model"}:
+            raise ContractValidationError(f"t3 role {name} must be {{instance_id, model}}")
+        roles.append(T3RoleBinding(str(name), str(raw.get("instance_id", "")), str(raw.get("model", ""))))
+    raw_projects = table.get("project_ids", {})
+    if not isinstance(raw_projects, Mapping):
+        raise ContractValidationError("t3 project_ids must be a table of Orchid project id -> T3 project id")
     state_dir = table.get("state_dir")
+    token_file = table.get("token_file")
     return T3EngineConfig(
         url=str(table.get("url", "")),
         project_id=str(table.get("project_id", "")),
@@ -159,7 +334,19 @@ def parse_t3_config(data: Mapping[str, Any]) -> T3EngineConfig:
         approval_timeout_seconds=float(table.get("approval_timeout_seconds", 120.0)),
         require_server_config=bool(table.get("require_server_config", True)),
         instances=tuple(descriptors),
+        token_file=Path(str(token_file)).expanduser() if token_file else None,
+        allow_plaintext_network=_strict_bool(table, "allow_plaintext_network", False),
+        provider_timeout_seconds=float(table.get("provider_timeout_seconds", 1800.0)),
+        roles=tuple(roles),
+        project_ids=tuple((str(key), str(value)) for key, value in raw_projects.items()),
     )
+
+
+def _strict_bool(table: Mapping[str, Any], key: str, default: bool) -> bool:
+    value = table.get(key, default)
+    if not isinstance(value, bool):
+        raise ContractValidationError(f"t3 {key} must be true or false")
+    return value
 
 
 def load_t3_config(path: str | Path) -> T3EngineConfig:
@@ -225,12 +412,15 @@ def check_independence(
 
 __all__ = [
     "DEFAULT_TOKEN_ENV",
+    "ROLE_NAMES",
     "T3EngineConfig",
     "T3InstanceDescriptor",
+    "T3RoleBinding",
     "check_independence",
     "eligible_instances",
     "load_t3_config",
     "parse_t3_config",
+    "read_token_file",
     "reviewer_candidates",
     "t3_availability_key",
 ]
