@@ -122,15 +122,33 @@ class DemoFixture:
     def configured_supervisor(
         self,
         *,
+        crash_after_state: str | None = None,
+        **options: Any,
+    ) -> TruthSliceSupervisor:
+        """Build one explicitly selected profile without provider-name literals."""
+
+        store = StateStore(self.database)
+        return TruthSliceSupervisor(
+            store,
+            self.repo,
+            self.artifacts,
+            configured_execution=self.configured_execution(store, **options),
+            crash_after_state=crash_after_state,
+        )
+
+    def configured_execution(
+        self,
+        store: StateStore,
+        *,
         profile: str = "mock_a",
         worker_plan: dict[str, Any] | None = None,
         review_plan: dict[str, Any] | None = None,
         process_environment: dict[str, str] | None = None,
-        crash_after_state: str | None = None,
         invocation_id_generator: Any | None = None,
         adapter_factory: Any | None = None,
-    ) -> TruthSliceSupervisor:
-        """Build one explicitly selected profile without provider-name literals."""
+    ) -> ConfiguredExecutionService:
+        """The configured mock execution service of one profile on ``store`` (a host that builds its own supervisors,
+        such as ``orchidctl serve --loop``, passes it as ``configured_execution``)."""
 
         repository_root = Path(__file__).resolve().parents[2]
         loaded = load_configuration(
@@ -183,8 +201,7 @@ class DemoFixture:
             },
             mock_plans=plans,
         )
-        store = StateStore(self.database)
-        service = ConfiguredExecutionService(
+        return ConfiguredExecutionService(
             resolved=resolved,
             availability=availability,
             adapter_capabilities=capabilities,
@@ -197,13 +214,6 @@ class DemoFixture:
             ),
             credential_source=ExplicitEnvironmentCredentialSource(),
             process_environment=process_environment or {},
-        )
-        return TruthSliceSupervisor(
-            store,
-            self.repo,
-            self.artifacts,
-            configured_execution=service,
-            crash_after_state=crash_after_state,
         )
 
 

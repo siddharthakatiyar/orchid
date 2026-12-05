@@ -65,6 +65,10 @@ def build_parser() -> argparse.ArgumentParser:
     cancel.add_argument("task_id")
     cancel.add_argument("--reason")
     cancel.add_argument("--idempotency-key", help="deduplicates a retried cancel (same key and reason replays the recorded outcome)")
+    retry = commands.add_parser("retry", parents=[common], help="retry a BLOCKED or RETRYABLE task (intake; the loop applies it)")
+    retry.add_argument("task_id")
+    retry.add_argument("--reason")
+    retry.add_argument("--idempotency-key", help="deduplicates a retried request (same key and reason replays the outcome)")
 
     pause = commands.add_parser(
         "pause", parents=[common], help="pause the supervisor (global control mode), or one task with --task"
@@ -272,6 +276,17 @@ def _cmd_events(ctx: Context, args: argparse.Namespace) -> int:
         return service.EXIT_OK
 
 
+def _cmd_retry(ctx: Context, args: argparse.Namespace) -> int:
+    result = service.retry(ctx, args.task_id, reason=args.reason, idempotency_key=args.idempotency_key)
+    if args.json:
+        _out(_dump(result))
+    elif result["accepted"]:
+        _out(f"retry requested for {result['task_id']} (state {result['state']}; the supervisor loop applies it)")
+    else:
+        _out(f"retry refused for {result['task_id']}: {result.get('reason')}")
+    return service.EXIT_OK if result["accepted"] else service.EXIT_REFUSED
+
+
 def _cmd_cancel(ctx: Context, args: argparse.Namespace) -> int:
     result = service.cancel(ctx, args.task_id, reason=args.reason, idempotency_key=args.idempotency_key)
     if args.json:
@@ -457,6 +472,7 @@ _COMMANDS: dict[str, Callable[[Context, argparse.Namespace], int]] = {
     "events": _cmd_events,
     "list": _cmd_list,
     "cancel": _cmd_cancel,
+    "retry": _cmd_retry,
     "revise": _cmd_revise,
     "pause": _control("PAUSED"),
     "resume": _control("RUNNING"),

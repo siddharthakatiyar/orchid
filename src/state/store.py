@@ -2109,6 +2109,125 @@ class StateStore:
 
         return self._write(operation)
 
+    # --- retry intake (migration 0007) ------------------------------------------------------------
+
+    RETRYABLE_BY_OWNER = frozenset({TaskState.BLOCKED, TaskState.RETRYABLE})
+
+    @staticmethod
+    def _retry_receipt(task_state: str, row: sqlite3.Row, event_sequence: int) -> dict[str, Any]:
+        status = row["status"]
+        reason = "retry queued; the supervisor will apply or refuse it" if status == "pending" else (
+            row["result_reason"] or row["reason"])
+        return {"accepted": status != "refused", "status": status, "state": task_state, "reason": reason,
+                "event_sequence": event_sequence}
+
+    def request_retry(
+        self, task_id: str, *, idempotency_key: str, request_sha256: str, reason: str | None = None,
+        actor: str = "operator",
+    ) -> dict[str, Any]:
+        """Write retry intake for a BLOCKED or RETRYABLE task. Never changes the task state.
+
+        Returns ``{accepted, status, state, reason, event_sequence, replayed}``; ``status`` is ``pending`` once queued.
+        Any other state is refused at intake (``accepted: False``, not recorded), as is a second retry while one is
+        pending. ESCALATED and PROVIDER_WAIT are not owner-retryable here (``revise`` and the wait reconciler own them).
+        """
+
+        self._require_non_empty("idempotency_key", idempotency_key)
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            task = self._task_row(conn, task_id)
+            replay = self._ledger_replay(conn, task_id, idempotency_key, request_sha256)
+            if replay is not None:
+                row = conn.execute(
+                    "SELECT * FROM task_retries WHERE task_id = ? AND idempotency_key = ?", (task_id, idempotency_key)
+                ).fetchone()
+                if row is not None:
+                    return {**self._retry_receipt(task["state"], row, replay["event_sequence"]), "replayed": True}
+                return {**replay, "state": task["state"], "replayed": True}
+            state = self._parse_state(task["state"])
+
+            def refused(why: str) -> dict[str, Any]:
+                return {"accepted": False, "status": "refused", "state": state.value, "reason": why,
+                        "event_sequence": self._last_sequence(conn, task_id), "replayed": False}
+
+            if state not in self.RETRYABLE_BY_OWNER:
+                allowed = ", ".join(sorted(s.value for s in self.RETRYABLE_BY_OWNER))
+                return refused(f"cannot retry a task in state {state.value}; retry needs one of: {allowed}")
+            if conn.execute(
+                "SELECT 1 FROM task_retries WHERE task_id = ? AND status = 'pending'", (task_id,)
+            ).fetchone():
+                return refused("a retry is already pending for this task")
+            now = _utc_now()
+            cursor = conn.execute(
+                "INSERT INTO task_retries(task_id, idempotency_key, reason, requested_from_state, requested_by,"
+                " requested_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (task_id, idempotency_key, reason, state.value, actor, now),
+            )
+            self._append_event(
+                conn, task_id=task_id, event_type="retry_requested", from_state=state, to_state=state,
+                actor=actor, evidence=self._task_evidence(task),
+                details={"retry_id": cursor.lastrowid, "reason": reason},
+            )
+            result = {"accepted": True, "status": "pending", "state": state.value,
+                      "reason": "retry queued; the supervisor will apply or refuse it",
+                      "event_sequence": self._last_sequence(conn, task_id)}
+            self._ledger_put(conn, task_id, idempotency_key, "retry", request_sha256, result)
+            return {**result, "replayed": False}
+
+        return self._write(operation)
+
+    def reconcile_retries(self, task_id: str, *, actor: str = "supervisor") -> list[dict[str, Any]]:
+        """Apply or refuse every pending retry of ``task_id``, oldest first.
+
+        Applying is the legal ``BLOCKED|RETRYABLE -> READY`` transition (a ``task_transitioned`` event by ``actor``);
+        a task that is no longer in one of those states, or one the table or a review continuation forbids, is refused
+        (``retry_refused`` event). A paused task keeps its retry pending: the caller must not reconcile while paused.
+        """
+
+        def operation(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                "SELECT * FROM task_retries WHERE task_id = ? AND status = 'pending' ORDER BY id", (task_id,)
+            ).fetchall()
+            resolved: list[dict[str, Any]] = []
+            for row in rows:
+                task = self._task_row(conn, task_id)
+                state = self._parse_state(task["state"])
+                now = _utc_now()
+                if state not in self.RETRYABLE_BY_OWNER:
+                    status, note = "refused", f"task is {state.value}, not BLOCKED or RETRYABLE"
+                else:
+                    try:
+                        self.transition_task(
+                            task_id, TaskState.READY, evidence=self._task_evidence(task), actor=actor,
+                            reason="operator retry",
+                        )
+                        status, note = "applied", row["reason"] or "retried"
+                    except StateStoreError as error:
+                        status, note = "refused", str(error)
+                if status == "refused":
+                    self._append_event(
+                        conn, task_id=task_id, event_type="retry_refused", from_state=state, to_state=state,
+                        actor=actor, evidence=self._task_evidence(task),
+                        details={"retry_id": row["id"], "reason": note},
+                    )
+                conn.execute(
+                    "UPDATE task_retries SET status = ?, resolved_at = ?, result_reason = ? WHERE id = ?",
+                    (status, now, note[:2000], row["id"]),
+                )
+                resolved.append({"id": row["id"], "idempotency_key": row["idempotency_key"], "status": status,
+                                 "reason": note})
+            return resolved
+
+        return self._write(operation)
+
+    def list_retries(self, task_id: str) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            self._task_row(conn, task_id)
+            return [dict(r) for r in conn.execute("SELECT * FROM task_retries WHERE task_id = ? ORDER BY id", (task_id,))]
+        finally:
+            conn.close()
+
     def list_cancellations(self, task_id: str) -> list[dict[str, Any]]:
         conn = self._connect()
         try:

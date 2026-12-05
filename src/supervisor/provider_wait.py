@@ -236,7 +236,7 @@ class ProviderWaitReconciler:
             evidence = [self._evidence(record)]
             try:
                 resumed = self.store.transition_task(
-                    task_id, TaskState.READY, evidence=evidence, actor=ACTOR, unless_stopped=True
+                    task_id, TaskState.READY, evidence=evidence, actor=ACTOR, reason="provider_ready", unless_stopped=True
                 )
             except StateStoreError as exc:
                 report.errors.append(f"{task_id}: {exc}")

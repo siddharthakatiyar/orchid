@@ -103,9 +103,9 @@ The request is an `action_request` (`idempotency_key`, `action`, plus `gate`/`de
 | `approve {gate, decision}` | `501`: no human gates (`approval_required` events are not emitted yet). |
 | `continue_review` | `501`: not exposed through the API yet (it exists as an internal supervisor operation). |
 | `pause`, `resume` | Done, per task (see [Pause and resume](#pause-and-resume)). Orchid's global control mode stays `orchidctl pause`/`resume` without `--task`. |
-| `retry` | `501`: BLOCKED → REVIEW is still illegal. |
+| `retry` | Done, as intake for `BLOCKED` and `RETRYABLE` tasks (see [SUPERVISOR_LOOP.md](SUPERVISOR_LOOP.md#the-retry-action)): `200` with `status: "pending"`, the supervisor applies it as `→ READY`; `409` with `accepted: false` for any other state. |
 
-A `501` changes nothing. `cancel`, `revise`, `pause` and `resume` use an **action idempotency ledger**
+A `501` changes nothing. `cancel`, `revise`, `retry`, `pause` and `resume` use an **action idempotency ledger**
 (`api_action_ledger`, migration 0005), keyed by `(task, idempotency_key)` and the digest of the request: a replay of the
 same body returns the stored `action_result` and writes nothing (no new event, no second revision); the same key with a
 different body is `409 idempotency_conflict`. Only accepted outcomes are recorded, so a refused `revise` can be retried

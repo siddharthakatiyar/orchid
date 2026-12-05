@@ -325,7 +325,6 @@ def test_cancel_action_and_its_refusal(api, env) -> None:
 @pytest.mark.parametrize("extra", [
     {"action": "approve", "gate": "merge", "decision": "approve"},
     {"action": "continue_review"},
-    {"action": "retry"},
 ])
 def test_actions_the_engine_cannot_do_are_501_not_implemented(api, env, extra) -> None:
     api.post("/v1/tasks", _submission(env))
