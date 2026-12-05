@@ -162,6 +162,16 @@ def context_provider_for(ctx: Context, project_id: str, *, env: Mapping[str, str
     return None if record is None else provider_from_policy(record.policy, env=env)
 
 
+def budget_guard_for(ctx: Context, project_id: str) -> Any:
+    """The dollar budget guard of a project. Always on: the submission's ``budget.usd`` applies even with no policy, and
+    the standing policy's ``budget.max_usd_per_task`` / ``max_usd_per_day`` cap it (read at call time, so level-triggered)."""
+
+    from policy import BudgetGuard, PolicyStore
+
+    record = PolicyStore(ctx.store).get(project_id)
+    return BudgetGuard(ctx.store, None if record is None else record.policy.budget)
+
+
 def build_supervisor(
     ctx: Context, project_id: str, repo_path: str | Path, *, artifact_root: str | Path | None = None, **options: Any
 ) -> Any:
@@ -175,11 +185,14 @@ def build_supervisor(
 
     if "context_provider" in options:
         raise ValueError("context_provider comes from the project's standing policy, not from the caller")
+    if "budget_guard" in options:
+        raise ValueError("the budget guard comes from the project's standing policy, not from the caller")
     return TruthSliceSupervisor(
         ctx.store,
         repo_path,
         artifact_root if artifact_root is not None else ctx.root / "artifacts" / project_id,
         context_provider=context_provider_for(ctx, project_id),
+        budget_guard=budget_guard_for(ctx, project_id),
         project_id=project_id,
         **options,
     )
@@ -553,6 +566,8 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
                 payload.update(_provider_wait_extras(ctx, event))
             elif isinstance(reason, str) and reason.startswith("provider_wait_exhausted"):
                 payload["reason_code"] = "provider_wait_exhausted"
+            elif isinstance(reason, str) and reason.startswith("budget_exhausted"):
+                payload["reason_code"] = "budget_cap"
         elif target == "RETRYABLE":
             contract_type, payload = "failed", {"reason": reason or "attempt failed", "retryable": True}
         else:

@@ -15,6 +15,12 @@ code.
 
 ### Added
 
+- Per-task dollar budget (roadmap Phase 2; [docs/BUDGET.md](docs/BUDGET.md)): the submission's `budget.usd`, capped by the
+  standing policy's `budget.max_usd_per_task`, plus an optional per-project `budget.max_usd_per_day`. Spend is summed from the
+  durable provider-reported `cost_recorded` events; before every paid dispatch the supervisor refuses when it is used up
+  (or, where a provider gives an estimate, cannot cover the next call) and moves the task to `BLOCKED` with a
+  `budget_exhausted` reason (`reason_code: "budget_cap"` on `/v1/events`). Providers that report no dollars are never blocked.
+  The contract is unchanged.
 - Provider limits resume by themselves under `orchidctl serve --loop` (roadmap Phase 1 exit criterion): the loop wakes
   `PROVIDER_WAIT` tasks once the durable `retry_at` (plus the stored probe jitter) has passed and never before, with no provider
   call or probe in between; a task still limited after `max_provider_resumes` resumes or parked longer than

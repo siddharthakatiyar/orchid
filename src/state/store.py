@@ -866,6 +866,36 @@ class StateStore:
         finally:
             conn.close()
 
+    def reported_spend_usd(
+        self, *, task_id: str | None = None, project_id: str | None = None, since: str | None = None
+    ) -> float:
+        """Dollars providers reported, summed from the durable ``cost_recorded`` events (one per invocation).
+
+        The ledger is the immutable event log itself, so it survives a restart and cannot drift from the hashed results
+        the events point at. ``task_id`` or ``project_id`` narrow it; ``since`` (an event timestamp, UTC) bounds it from
+        below. Only a figure a provider reported is in it: a plan-billed call that reports no dollars adds nothing.
+        """
+
+        clauses, params = ["e.event_type = 'cost_recorded'"], []
+        if task_id is not None:
+            clauses.append("e.task_id = ?")
+            params.append(task_id)
+        if project_id is not None:
+            clauses.append("t.project_id = ?")
+            params.append(project_id)
+        if since is not None:
+            clauses.append("e.created_at >= ?")
+            params.append(since)
+        statement = (
+            "SELECT COALESCE(SUM(json_extract(e.details_json, '$.usd')), 0.0) FROM events e "
+            f"JOIN tasks t ON t.id = e.task_id WHERE {' AND '.join(clauses)}"
+        )
+        conn = self._connect()
+        try:
+            return float(conn.execute(statement, params).fetchone()[0])
+        finally:
+            conn.close()
+
     def last_event_sequence(self, task_id: str) -> int:
         """Sequence of the task's newest event (1 when it has none)."""
 

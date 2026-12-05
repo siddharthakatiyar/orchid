@@ -216,7 +216,7 @@ plain test runner reruns; the sandboxed `contained_tests` path does not yet.
 ([PROVIDER_AVAILABILITY.md](PROVIDER_AVAILABILITY.md)) mapped to the seven contract states: `available` → `READY`,
 `rate_limit` → `THROTTLED`, `usage_window` → `COOLDOWN`, `credits_exhausted` → `CREDITS_EXHAUSTED`, an `unknown` row
 with a probe time → `CIRCUIT_OPEN`. The tracker keys rows by provider and account, so `key.engine` is the fixed value
-`tracker`. `budget` is omitted (no spend ledger exists yet).
+`tracker`. `budget` is omitted (the per-task spend ledger of [BUDGET.md](BUDGET.md) is not summed into a capacity window yet).
 
 ## Not done yet
 

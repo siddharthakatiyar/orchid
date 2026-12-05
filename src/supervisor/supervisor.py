@@ -114,6 +114,7 @@ class TruthSliceSupervisor:
         provider_timeout_seconds: float | None = None,
         crash_after_state: str | None = None,
         mirror_refresh: Callable[[], object] | None = None,
+        budget_guard=None,
     ) -> None:
         if configured_execution is not None and any(
             value is not None
@@ -178,6 +179,8 @@ class TruthSliceSupervisor:
         self.implementation_plan = dict(implementation_plan or {})
         self.review_plan = dict(review_plan or {"summary": "No blocking findings.", "findings": []})
         self.configured_execution = configured_execution
+        # Opt-in dollar budget (policy.BudgetGuard, built from the standing policy by orchidctl.service.build_supervisor).
+        self.budget_guard = budget_guard
         # Live provider availability. The clock is replaceable (``self.availability.clock``).
         self.availability = AvailabilityStore(store)
         if configured_execution is not None and configured_execution.availability_overlay is None:
@@ -288,6 +291,15 @@ class TruthSliceSupervisor:
             if state in {TaskState.READY, TaskState.RUNNING, TaskState.SELF_TEST, TaskState.RETRYABLE}:
                 from supervisor.review_continuation import enforce_review_only
                 enforce_review_only(self, task, role='implement')
+            if self.budget_guard is not None and state in {TaskState.READY, TaskState.RUNNING, TaskState.REVIEW}:
+                # Before every paid dispatch (the writer from READY or RUNNING, the reviewer from REVIEW), and so also after
+                # every step that reported a cost: an exhausted budget is a visible stop, never a silent continue.
+                verdict = self.budget_guard.check(durable, "review" if state is TaskState.REVIEW else "implement")
+                if verdict is not None:
+                    reason = self._block(
+                        task, evidence=[self._commit_evidence("base", str(task["base_sha"]))], reason=verdict.reason
+                    )
+                    return self._outcome(str(task["task_id"]), reason=reason)
             if state is TaskState.DRAFT:
                 self._accept(task)
             elif state is TaskState.READY:

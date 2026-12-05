@@ -260,7 +260,7 @@ def wait_streak(events: list[Mapping[str, Any]]) -> tuple[int, datetime | None]:
 
     ``resumes`` counts ``provider_ready`` events since the streak began, ``first_wait`` is when it first parked. A
     streak starts when the task is parked in ``PROVIDER_WAIT`` and ends when the task gets past the provider call (SELF_TEST or later)
-    or leaves through a revision; an attempt that is limited again does not end it."""
+    or leaves through a revision or an accepted owner ``retry`` (the owner decided to try again: a fresh streak); an attempt that is limited again does not end it."""
 
     resumes, first = 0, None
     for event in events:
@@ -269,9 +269,24 @@ def wait_streak(events: list[Mapping[str, Any]]) -> tuple[int, datetime | None]:
             first = parse_utc(event["created_at"])  # also covers a park that journaled no ``provider_wait``
         elif kind == "provider_ready":
             resumes += 1
-        elif (kind == "task_transitioned" and to_state in _PROGRESS_STATES) or kind == "revision_requested":
+        elif (
+            (kind == "task_transitioned" and to_state in _PROGRESS_STATES)
+            or kind == "revision_requested"
+            or _is_applied_owner_retry(event)
+        ):
             resumes, first = 0, None
     return resumes, first
+
+
+def _is_applied_owner_retry(event: Mapping[str, Any]) -> bool:
+    """The transition ``StateStore.reconcile_retries`` makes when it accepts an owner ``retry`` (a refused one is no transition)."""
+
+    return (
+        event["event_type"] == "task_transitioned"
+        and event.get("to_state") == "READY"
+        and event.get("from_state") in {"BLOCKED", "RETRYABLE"}
+        and (event.get("details") or {}).get("reason") == "operator retry"
+    )
 
 
 def _evidence_of(store: Any, task_id: str) -> list[dict[str, Any]]:

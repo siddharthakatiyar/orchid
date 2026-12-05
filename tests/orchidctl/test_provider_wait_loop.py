@@ -15,7 +15,7 @@ import pytest
 
 from contracts.limits import format_utc
 from orchidctl import service
-from orchidctl.loop import SupervisorLoop
+from orchidctl.loop import SupervisorLoop, wait_streak
 from state import TaskState
 from state.availability import AvailabilityState, AvailabilityStore
 from tests.availability.helpers import FakeClock, limited_mock_factory
@@ -390,3 +390,56 @@ def test_retry_command_writes_the_same_intake(rig, engine, clock, capsys) -> Non
     assert cli.main(["retry", "nope", "--root", str(rig.root)]) != 0  # unknown task is an error, not a crash
     capsys.readouterr()
     assert make_loop(rig, engine, clock).tick() == 1 and state(rig) == "DONE"
+
+
+# --- review nits of PR #20 --------------------------------------------------------------------------------------------
+def test_a_paused_waiting_task_stays_parked_past_its_probe_time_until_resumed(rig, engine, clock) -> None:
+    submit(rig)
+    loop = park(rig, engine, clock)
+    service.hold(rig.ctx, TASK, paused=True)
+    engine.limited = False
+    calls = executions(rig)
+    after_probe_time(rig, clock)
+    clock.advance(days=1)  # far past the reset and the probe time
+    assert loop.tick() == 0
+    assert state(rig) == "PROVIDER_WAIT" and executions(rig) == calls  # not READY, nothing dispatched
+    assert tracker(rig, clock).task_open_waits(TASK) != []  # the wait is still open for the resume to find
+    assert "provider_ready" not in [e["event_type"] for e in rig.ctx.store.list_events(task_id=TASK)]
+
+    service.hold(rig.ctx, TASK, paused=False)
+    assert loop.tick() == 1 and state(rig) == "DONE"  # resumed: woken and finished
+
+
+def test_an_accepted_owner_retry_starts_a_fresh_wait_streak(rig, engine, clock) -> None:
+    engine.limit = {"limit_message": "You've hit your usage limit. Try again in 5 hours.", "limit_kind": None}
+    submit(rig)
+    loop = make_loop(rig, engine, clock, max_provider_resumes=2)
+    assert loop.tick() == 1 and state(rig) == "PROVIDER_WAIT"
+    after_probe_time(rig, clock)
+    assert loop.tick() == 1 and state(rig) == "PROVIDER_WAIT"  # one resume that ended in another limit
+    assert wait_streak(rig.ctx.store.list_events(task_id=TASK))[0] == 1
+
+    evidence = [{"kind": "commit", "id": "base", "sha256": None, "git_sha": rig.fixture.base_sha, "path": None}]
+    rig.ctx.store.transition_task(TASK, TaskState.BLOCKED, evidence=evidence, reason="needs a human")
+    assert service.apply_action(rig.ctx, TASK, retry_request())["accepted"] is True
+    assert loop.tick() == 1 and state(rig) == "PROVIDER_WAIT"  # retried, limited on the new attempt
+    assert wait_streak(rig.ctx.store.list_events(task_id=TASK))[0] == 0  # the retry reset the streak
+
+    after_probe_time(rig, clock)
+    assert loop.tick() == 1 and state(rig) == "PROVIDER_WAIT"  # without the reset this resume would hit the bound
+    assert wait_streak(rig.ctx.store.list_events(task_id=TASK))[0] == 1
+    after_probe_time(rig, clock)
+    assert loop.tick() == 1 and state(rig) == "PROVIDER_WAIT"  # resumes == 2 only now; escalation is the next pass
+    assert loop.tick() == 0 and state(rig) == "ESCALATED"
+
+
+def test_a_refused_retry_does_not_reset_the_wait_streak() -> None:
+    def event(kind, to_state=None, from_state=None, reason=None):
+        return {"event_type": kind, "to_state": to_state, "from_state": from_state, "details": {"reason": reason},
+                "created_at": "2026-12-04T10:00:00.000000Z"}
+
+    events = [event("task_transitioned", "PROVIDER_WAIT"), event("provider_ready"),
+              event("retry_requested", "PROVIDER_WAIT"), event("retry_refused", "PROVIDER_WAIT", reason="not blocked")]
+    assert wait_streak(events)[0] == 1
+    events.append(event("task_transitioned", "READY", from_state="BLOCKED", reason="operator retry"))
+    assert wait_streak(events) == (0, None)
