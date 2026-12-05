@@ -1,0 +1,20 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "event_page",
+  "next_cursor": null,
+  "events": [
+    {
+      "sequence": 9066,
+      "id": "evt_01JEXB1A06",
+      "type": "approval_required",
+      "task_id": "FRIDAY-1423-r1",
+      "timestamp": "2026-12-05T08:31:44Z",
+      "payload": {
+        "gate": "scope_amendment:2",
+        "summary": "needs the owner",
+        "decisions": ["approve", "reject"],
+        "reason_code": "Scope Amendment Required"
+      }
+    }
+  ]
+}

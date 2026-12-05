@@ -1,0 +1,11 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "action_result",
+  "action": "approve",
+  "task_id": "FRIDAY-1423-r1",
+  "accepted": true,
+  "status": "pending",
+  "state": "SELF_TEST",
+  "event_sequence": 9069,
+  "reason": "decision queued; the supervisor will apply it"
+}

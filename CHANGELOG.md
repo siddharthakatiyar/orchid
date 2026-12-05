@@ -15,6 +15,19 @@ code.
 
 ### Added
 
+- Scope amendments (roadmap Phase 2, brownfield readiness; [docs/SCOPE_AMENDMENTS.md](docs/SCOPE_AMENDMENTS.md)): a worker
+  may ask, in an optional `scope_amendment` field of its report, to add paths to a task's `owned_files`, and a candidate's
+  out-of-scope edits are an implicit request (configurable). The standing policy's new `scope_amendment` section approves
+  routine paths (`auto_approve`: globs or `@docs`, `@same_directory`, `@tests_next_to_owned`), always denies a `never` list
+  on top of a built-in floor (CI, lockfiles, secrets, infra, migrations, `.github/`, agent instruction files, the host-pinned
+  paths) and caps `max_paths_per_task` / `max_amendments_per_task`. Anything else is an `approval_required` event
+  (`reason_code: scope_amendment_required`) answered through the existing `approve` action (`orchidctl approve`), which is
+  intake the supervisor applies; approval widens `owned_files` durably (migration `0008`, the stored contract is untouched)
+  and the gate continues, denial blocks with a clear reason. Every request and decision is a durable event
+  (`scope_amendment_requested` / `_approved` / `_denied`, with who decided) on `/v1/events` and `orchidctl events`, and
+  `orchid bench` reports them apart from unscoped edits. Review hardening: one NUL-delimited, rename-safe diff for the gate and the verifier, a case- and nesting-proof `never` floor, amendments bound to the candidate sha, approvals re-checked against the task state and current policy when committed, the T3 prompt only when enabled, exact-path bench comparison. Second review round: an owner's approval is re-checked inside the write transaction against the freshly read policy and the exact row (compare-and-set), and is bound to the candidate sha (a moved worktree voids it, never strands the task); the scope diff passes `--ignore-submodules=none` so a changed gitlink cannot be hidden by configuration and keeps raw non-UTF-8 bytes distinct from literal escapes; deny matching is case-insensitive per character without length-changing folds, and the contract's `prohibited_files` stay root-anchored; policy patterns reject control characters and Unicode line separators before trimming. Contract change is additive in v1 (consumers MUST ignore unknown event types and optional fields; emitted only for opted-in projects): three output-only event types,
+  an optional `reason_code` on `approval_required`, new examples and `validate_examples.py` coverage. Off unless the policy
+  has the section.
 - Per-task dollar budget (roadmap Phase 2; [docs/BUDGET.md](docs/BUDGET.md)): the submission's `budget.usd`, capped by the
   standing policy's `budget.max_usd_per_task`, plus an optional per-project `budget.max_usd_per_day`. Spend is summed from the
   durable provider-reported `cost_recorded` events; before every paid dispatch the supervisor refuses when it is used up

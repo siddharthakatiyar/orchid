@@ -75,11 +75,12 @@ Per task (`results[]` in `results.json`), aggregated per type, language, size an
 | `gates_passed` | state `DONE` and integrated (Orchid's own gates: scope, required tests, review) |
 | `hidden_tests` / `hidden_pass` | the PR's test files overlaid on the result, then `full_test_command` run: `pass`, `fail`, `none` (PR has no identifiable tests), `not_integrated` (counts as a miss). The run covers the whole suite, so a regression also fails it |
 | `unscoped_files` / `unscoped_integrated` | files in the result outside `owned_files` or inside `prohibited_files`. **Zero tolerance**: the report flags FAIL if any was integrated, and `orchid bench run` exits 3 |
+| `amended_files`, `amendments_requested` / `_approved` / `_denied` | [Scope amendments](SCOPE_AMENDMENTS.md): integrated files outside the original `owned_files` that a recorded, approved amendment covers (not counted as unscoped), and the amendment outcomes. Zero unless the engine ran with a scope-amendment policy; the shipped `mock` engine does not |
 | `diff_ratio`, `file_overlap` | changed lines of the result over the human's (non-test files), and the share of the human's files the result touched |
 | `regressions`, `regression_rate` | tests passing at `base` that fail at the result, over tests passing at `base`. Parsed from unittest `-v`, `pytest -v` (`path::test PASSED`) or `pytest -rA` (`PASSED path::test`) output; otherwise suite-level (0 or 1, `suite_level: true`). A base-passing test that never reported because the run errored, timed out or failed to collect counts as a regression, and an incomplete run is never reported as 0 |
 | `seconds`, `cost_usd`, `tokens_in/out`, `cache_hit_ratio` | engine wall clock and what the engine reports (the mock reports 0) |
 
-Not yet measured: reviewer verdicts and fit score, scope amendments needed, refusal accuracy, owner effort. These need
+Not yet measured: reviewer verdicts and fit score, refusal accuracy, owner effort. These need
 real runs and later Orchid features.
 
 ## Commands

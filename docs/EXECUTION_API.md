@@ -100,16 +100,33 @@ The request is an `action_request` (`idempotency_key`, `action`, plus `gate`/`de
 | --- | --- |
 | `cancel` | Done, as intake (see [Cancel](#cancel)). `200` with `status: "pending"` (queued) or `"applied"` (already cancelled); `409` with `accepted: false` when the transition table has no edge (a `DONE` task). |
 | `revise {feedback}` | Done. Writes intake (see [Revise](#revise)). `200` queued, `409` refused with the reason. |
-| `approve {gate, decision}` | `501`: no human gates (`approval_required` events are not emitted yet). |
+| `approve {gate, decision[, reason]}` | Done for **`scope_amendment:<id>` gates** (see [Approve](#approve-scope-amendments) and [SCOPE_AMENDMENTS.md](SCOPE_AMENDMENTS.md)): intake, `200` with `status: "pending"`, `409` refused when the gate is not pending. Any other `gate` is `501`: no other human gate exists. |
 | `continue_review` | `501`: not exposed through the API yet (it exists as an internal supervisor operation). |
 | `pause`, `resume` | Done, per task (see [Pause and resume](#pause-and-resume)). Orchid's global control mode stays `orchidctl pause`/`resume` without `--task`. |
 | `retry` | Done, as intake for `BLOCKED` and `RETRYABLE` tasks (see [SUPERVISOR_LOOP.md](SUPERVISOR_LOOP.md#the-retry-action)): `200` with `status: "pending"`, the supervisor applies it as `→ READY`; `409` with `accepted: false` for any other state. |
 
-A `501` changes nothing. `cancel`, `revise`, `retry`, `pause` and `resume` use an **action idempotency ledger**
+A `501` changes nothing. `cancel`, `revise`, `retry`, `pause`, `resume` and `approve` use an **action idempotency ledger**
 (`api_action_ledger`, migration 0005), keyed by `(task, idempotency_key)` and the digest of the request: a replay of the
 same body returns the stored `action_result` and writes nothing (no new event, no second revision); the same key with a
 different body is `409 idempotency_conflict`. Only accepted outcomes are recorded, so a refused `revise` can be retried
 under the same key once the task reaches a revisable state.
+
+### Approve (scope amendments)
+
+`approve {gate: "scope_amendment:<id>", decision: "approve" | "reject", reason?}` answers the `approval_required` event the
+supervisor emits when a worker's request to widen `owned_files` (or an out-of-scope edit treated as one) is neither
+auto-approved nor denied by the standing policy. Same axiom as the other actions: **the request writes intake, the supervisor
+reconciles.**
+
+- Accepted: `accepted: true`, `status: "pending"`, the task state (`SELF_TEST`) unchanged, one internal journal event. The
+  supervisor applies it at the top of its next pass: `approve` widens the task's effective `owned_files` durably and the gate
+  runs; `reject` moves the task to `BLOCKED` (`scope_amendment_denied: ... (owner)`). The same key then reports `applied`.
+- Refused (`accepted: false`, `409`, nothing recorded): the gate is not this task's or unknown (a gate id is ASCII digits only), already decided, already
+  answered, or the task is no longer in `SELF_TEST`. An answer queued earlier that the supervisor can no longer honour (the task was cancelled, the feature was switched off, or the current policy now denies the path) is replayed as `accepted: false`, `status: "refused"`, never `applied`.
+- Replay: the same key and body returns the same receipt and writes nothing; the same key with another body is
+  `409 idempotency_conflict`.
+- Events: `scope_amendment_requested`, `approval_required` (with `reason_code: "scope_amendment_required"`),
+  `scope_amendment_approved` / `scope_amendment_denied` with `decided_by` ([Events](#events)).
 
 ### Cancel
 
@@ -191,11 +208,12 @@ contract form. Revise and per-task pause/resume are visible as `state_changed` e
 | `accepted`, `state_changed`, `done`, `blocked`, `failed` | task state transitions | as before |
 | `gate_result` | the review verdict; and the outcome of a test whose failure was **rerun** | gate `test_rerun:<test_id>`, same payload shape as any gate (below) |
 | `artifact` | every artifact recorded after this change, with a content hash and a regular file on disk | `{kind, sha256, bytes}`; `bytes` is the file's real size. Kinds: `test_result` and `flaky_test` → `test_report`, `diff` → `diff`, `execution_result`/`review`/`integration_result` → `other`. Internal artifacts (routing, policy authorisation, snapshots, context) and ones without a hash or file are not announced. No `url`: nothing serves artifacts yet. Artifacts recorded before this change have no event. |
+| `scope_amendment_requested`, `scope_amendment_approved`, `scope_amendment_denied` | a request to widen a task's `owned_files`, and its decision ([SCOPE_AMENDMENTS.md](SCOPE_AMENDMENTS.md)) | new output-only event types, additive in v1. `{amendment_id, paths, source: "explicit" \| "implicit", reason?}`; `approved`/`denied` add `decided_by: {kind: "policy" \| "owner", rule?}` and `decision_reason?`. Only for projects whose standing policy has a `scope_amendment` section; consumers MUST ignore event types and fields they do not know. |
+| `approval_required` | a scope amendment waiting for the owner | `{gate: "scope_amendment:<id>", summary, decisions: ["approve", "reject"], reason_code: "scope_amendment_required"}`; `reason_code` is a new optional field. A denial also appears as `blocked` with `reason_code: "scope_amendment_denied"`. |
 | `cost` | a provider execution whose **provider reported** a dollar figure | `{usd, provider, model, input_tokens, output_tokens}`; `model` is the configured model **alias**, never the native model id, and `usd` is finite and non-negative. The event commits in the same transaction as the execution result it comes from, and recovery re-announces it from the hashed result (idempotent). Mock providers and subscription CLIs report none, so nothing is emitted: no estimate, no zero. |
 
 Still **not emitted**: `pr_opened` and `pr_updated` (Orchid has no `pull_request` integration mode yet, so no PR exists to
-announce; it integrates by fast-forwarding a local branch), `approval_required` and `question` (no human gates or worker
-questions exist yet). They stay in the schema.
+announce; it integrates by fast-forwarding a local branch) and `question` (no worker questions exist yet). They stay in the schema.
 
 **Flaky tests.** With `flaky_reruns: N` in the project's standing policy ([POLICY.md](POLICY.md)), a required test that fails
 (a plain non-zero exit; timeouts, cancellation and start failures are not retried) is rerun, at most `N` times (`N` ≤ 5;
@@ -229,5 +247,5 @@ server by default; `orchidctl serve --loop` adds an opt-in single-host one ([SUP
 `tests/orchidctl/test_server.py` validates every HTTP response against `contracts/execution-api.v1.json` (with both
 `jsonschema` and the stdlib validator in `orchidctl.schema`), compares HTTP documents with `orchidctl --json` output,
 and covers auth, loopback binding, token files, idempotent submit, malformed bodies, revise/pause/resume and the remaining `501` actions.
-`tests/supervisor/test_revise.py` drives revise and pause end to end on the demo fixture.
+`tests/supervisor/test_revise.py` drives revise and pause end to end on the demo fixture; `tests/orchidctl/test_scope_amendment.py` drives scope amendments (policy, owner, caps, restarts, redelivery, HTTP, CLI).
 `contracts/validate_examples.py` checks the published examples.

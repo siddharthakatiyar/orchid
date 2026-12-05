@@ -168,6 +168,7 @@ def _score(spec: TaskSpec, clone: Path, outcome, engine_seconds: float, base: di
     integrated = bool(outcome.integrated_sha)
     gates_passed = outcome.state == "DONE" and integrated
     unscoped: list[str] = []
+    amended: list[str] = []
     files_changed = lines_changed = 0
     ratio = overlap = None
     hidden_state, hidden_pass = ("none" if not spec.hidden_test_files else "skipped"), None
@@ -180,8 +181,16 @@ def _score(spec: TaskSpec, clone: Path, outcome, engine_seconds: float, base: di
             score_repo, result_sha = _prepare_scoring_repo(spec, clone, result_sha, work / "score-repo")
             touched = changed_files(score_repo, spec.base_sha, result_sha)
             files_changed = len(touched)
-            allowed = list(spec.owned_files)
-            unscoped = [p for p in touched if not matches_any(p, allowed) or matches_any(p, spec.prohibited_files)]
+            # An approved scope amendment widens the contract by a recorded decision (policy rule or owner): those files
+            # are reported as amended_files, not as unscoped edits. Prohibited files are never amendable.
+            # Approved paths are concrete files, compared by exact membership (never as globs: ``docs/notes[1].md`` is that
+            # literal file, as the supervisor's glob-escaped amendment treats it).
+            approved = {path for a in outcome.scope_amendments if a["status"] == "approved" for path in a["paths"]}
+            unscoped = [
+                p for p in touched
+                if not (matches_any(p, list(spec.owned_files)) or p in approved) or matches_any(p, spec.prohibited_files)
+            ]
+            amended = [p for p in touched if p not in unscoped and not matches_any(p, list(spec.owned_files))]
             non_test = [p for p in touched if p not in spec.hidden_test_files]
             lines_changed = sum(numstat(score_repo, spec.base_sha, result_sha, non_test).values())
             ratio = round(lines_changed / spec.human_lines, 3) if spec.human_lines else None
@@ -229,4 +238,8 @@ def _score(spec: TaskSpec, clone: Path, outcome, engine_seconds: float, base: di
         regression_rate=regression_rate, suite_level=suite_level, seconds=round(engine_seconds, 3),
         cost_usd=outcome.cost_usd, tokens_in=outcome.tokens_in, tokens_out=outcome.tokens_out,
         cache_hit_ratio=outcome.cache_hit_ratio,
+        amended_files=amended if integrated else [],
+        amendments_requested=len(outcome.scope_amendments),
+        amendments_approved=sum(a["status"] == "approved" for a in outcome.scope_amendments),
+        amendments_denied=sum(a["status"] == "denied" for a in outcome.scope_amendments),
     )
