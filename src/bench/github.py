@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.error
 import urllib.request
 from typing import Any, Callable
 
@@ -21,8 +22,13 @@ def _fetch(url: str, token: str) -> Any:
     request = urllib.request.Request(url, headers={
         "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "orchid-bench",
     })
-    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 (https api.github.com only)
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 (https api.github.com only)
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        raise BenchError(f"GitHub API returned HTTP {error.code} for {url}") from None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+        raise BenchError(f"GitHub API request failed for {url}: {error}") from None
 
 
 def guess_type(title: str, labels: list[str]) -> str:

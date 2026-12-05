@@ -23,8 +23,7 @@ class RunConfig:
     contextos: bool = False
 
 
-def run_benchmark(specs: list[TaskSpec], config: RunConfig, *, workdir: str | Path | None = None,
-                  keep: bool = False) -> dict:
+def run_benchmark(specs: list[TaskSpec], config: RunConfig, *, workdir: str | Path | None = None) -> dict:
     runner = resolve_engine(config.engine)
     started = datetime.now(UTC)
     holder = None if workdir else tempfile.TemporaryDirectory(prefix="orchid-bench-")

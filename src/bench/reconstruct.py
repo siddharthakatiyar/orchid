@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import TASKS_SCHEMA
-from .gitutil import BenchError, changed_files, git, matches_any, numstat
+from .gitutil import BenchError, changed_files, git, matches_any, numstat, validate_repo, validate_sha
 from .model import TaskSpec
 
 TASK_TYPES = ("feature", "bugfix", "refactor", "config", "migration", "cross-repo", "unknown")
@@ -80,7 +80,7 @@ def reconstruct(document: dict[str, Any], *, base_dir: str | Path = ".") -> list
         repo = merged.get("repo")
         if not repo:
             raise BenchError(f"PR {label}: no 'repo' (set it per PR or in defaults)")
-        repo_path = Path(repo)
+        repo_path = Path(validate_repo(repo))
         if not repo_path.is_absolute() and "://" not in str(repo):
             repo_path = (Path(base_dir) / repo_path).resolve()
         tip = merged.get("merge_sha") or merged.get("head_sha")
@@ -89,9 +89,13 @@ def reconstruct(document: dict[str, Any], *, base_dir: str | Path = ".") -> list
         title = merged.get("title")
         if not isinstance(title, str) or not title.strip():
             raise BenchError(f"PR {label}: needs a non-empty 'title'")
-        tip_sha = git(repo_path, "rev-parse", "--verify", f"{tip}^{{commit}}")
-        base = merged.get("base_sha") or f"{tip_sha}^1"
-        base_sha = git(repo_path, "rev-parse", "--verify", f"{base}^{{commit}}")
+        tip = validate_sha(tip, f"PR {label}: merge_sha/head_sha")
+        tip_sha = git(repo_path, "rev-parse", "--verify", "--end-of-options", f"{tip}^{{commit}}")
+        if merged.get("base_sha"):
+            base = validate_sha(merged["base_sha"], f"PR {label}: base_sha")
+        else:
+            base = f"{tip_sha}^1"
+        base_sha = git(repo_path, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}")
         files = changed_files(repo_path, base_sha, tip_sha)
         if not files:
             raise BenchError(f"PR {label}: no files changed between {base_sha[:12]} and {tip_sha[:12]}")
@@ -114,6 +118,8 @@ def reconstruct(document: dict[str, Any], *, base_dir: str | Path = ".") -> list
         if not (isinstance(full, list) and all(isinstance(c, str) for c in full)):
             raise BenchError(f"PR {label}: full_test_command must be a list of strings")
         task_id = str(merged.get("task_id") or f"bench-{re.sub(r'[^A-Za-z0-9._-]', '-', label)}")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", task_id) or ".." in task_id:
+            raise BenchError(f"PR {label}: task_id {task_id!r} must match [A-Za-z0-9._-] and not contain '..'")
         if task_id in seen:
             raise BenchError(f"duplicate task id {task_id!r}")
         seen.add(task_id)
@@ -123,7 +129,8 @@ def reconstruct(document: dict[str, Any], *, base_dir: str | Path = ".") -> list
             body=str(merged.get("body") or ""), base_sha=base_sha, tip_sha=tip_sha, task_type=task_type,
             language=str(merged.get("language") or _language(files)), human_files=tuple(files),
             hidden_test_files=tuple(hidden), test_command=tuple(command), contract_mode=mode,
-            owned_files=tuple(owned), prohibited_files=tuple(merged.get("prohibited_files") or DEFAULT_PROHIBITED),
+            owned_files=tuple(owned), prohibited_files=tuple(DEFAULT_PROHIBITED if merged.get("prohibited_files") is None
+                                   else merged["prohibited_files"]),
             human_lines=lines, size=_size(lines),
             full_test_command=tuple(full), test_timeout_seconds=int(merged.get("test_timeout_seconds", 300)),
             mock_behavior=dict(merged.get("mock_behavior") or {}),

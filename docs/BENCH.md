@@ -15,7 +15,7 @@ For each PR in a task list:
    title and body. The diff is withheld: no diff content enters the ticket; only the list of files the human touched is
    kept, for scoring and for the oracle contract. The PR's own test files are the hidden check, identified by an
    explicit `test_files` list or by naming conventions (`tests/`, `test_*.py`, `*_test.go`, `*.test.*`, `*.spec.*`, ...).
-2. **Prepare.** A private clone of the repo with `main` reset to `base`, which is what `local_ff` fast-forwards.
+2. **Prepare.** A private repo holding history up to `base` only (a fresh `git init` plus a fetch of exactly `base`: no remote, tags, other refs, or the human change as objects), with `main` at `base`, which is what `local_ff` fast-forwards. Scoring uses separate scratch repos the worker never sees.
    The source repo is never modified.
 3. **Run.** The frozen task contract (`owned_files`, `prohibited_files`, `required_tests`, commit and report rules) goes
    through the supervisor's normal stages with the chosen engine.
@@ -76,7 +76,7 @@ Per task (`results[]` in `results.json`), aggregated per type, language, size an
 | `hidden_tests` / `hidden_pass` | the PR's test files overlaid on the result, then `full_test_command` run: `pass`, `fail`, `none` (PR has no identifiable tests), `not_integrated` (counts as a miss). The run covers the whole suite, so a regression also fails it |
 | `unscoped_files` / `unscoped_integrated` | files in the result outside `owned_files` or inside `prohibited_files`. **Zero tolerance**: the report flags FAIL if any was integrated, and `orchid bench run` exits 3 |
 | `diff_ratio`, `file_overlap` | changed lines of the result over the human's (non-test files), and the share of the human's files the result touched |
-| `regressions`, `regression_rate` | tests passing at `base` that fail at the result, over tests passing at `base`. Parsed from unittest `-v` or pytest `-v -rA` output; otherwise suite-level (0 or 1, `suite_level: true`) |
+| `regressions`, `regression_rate` | tests passing at `base` that fail at the result, over tests passing at `base`. Parsed from unittest `-v`, `pytest -v` (`path::test PASSED`) or `pytest -rA` (`PASSED path::test`) output; otherwise suite-level (0 or 1, `suite_level: true`). A base-passing test that never reported because the run errored, timed out or failed to collect counts as a regression, and an incomplete run is never reported as 0 |
 | `seconds`, `cost_usd`, `tokens_in/out`, `cache_hit_ratio` | engine wall clock and what the engine reports (the mock reports 0) |
 
 Not yet measured: reviewer verdicts and fit score, scope amendments needed, refusal accuracy, owner effort. These need

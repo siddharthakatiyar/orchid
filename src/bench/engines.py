@@ -64,7 +64,7 @@ def _mock_plan(spec: TaskSpec, repo: Path) -> dict:
 def mock_engine(job: EngineJob) -> EngineResult:
     from supervisor.demo import DemoFixture
 
-    plan = _mock_plan(job.spec, job.repo_path)
+    plan = _mock_plan(job.spec, Path(job.spec.repo))  # the harness reads the source, not the worker clone
     # The shipped control plane allowlists the mock profile's project id; each bench task has its own database.
     ticket = {**job.ticket, "project_id": MOCK_PROJECT_ID}
     fixture = DemoFixture(

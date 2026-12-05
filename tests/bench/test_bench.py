@@ -188,3 +188,164 @@ def test_github_listing_with_stub_fetch() -> None:
     assert guess_type("Add thing", []) == "feature"
     with pytest.raises(gitutil.BenchError):
         list_merged_prs("bad repo", "tok")
+
+
+# --- review fixes: leakage, option injection, regression scoring -------------------------------------------------
+
+
+def test_worker_clone_cannot_reach_the_human_change(world, tmp_path: Path) -> None:
+    import subprocess
+
+    from bench.score import prepare_clone
+
+    repo, shas, tasks = world
+    spec = reconstruct(load_task_list(tasks))[0]
+    gitutil.git(repo, "tag", "human-pr1", shas["pr1"])
+    gitutil.git(repo, "branch", "feature-pr1", shas["pr1"])
+    clone = prepare_clone(spec, tmp_path / "work")
+    blob = gitutil.git(repo, "rev-parse", f"{shas['pr1']}:test_mul.py")
+    for sha in (shas["pr1"], shas["pr2"], shas["pr3"], blob):
+        absent = subprocess.run(["git", "-C", str(clone), "cat-file", "-e", sha], capture_output=True)
+        assert absent.returncode != 0, f"{sha[:8]} is present in the worker clone"
+    assert gitutil.git(clone, "remote") == ""
+    assert gitutil.git(clone, "tag") == ""
+    refs = gitutil.git(clone, "for-each-ref", "--format=%(refname)").split()
+    assert sorted(refs) == ["refs/heads/bench-control", "refs/heads/main"]
+    assert gitutil.git(clone, "rev-parse", "main") == spec.base_sha
+    assert subprocess.run(["git", "-C", str(clone), "fetch", "origin"], capture_output=True).returncode != 0
+    # nothing reachable or unreachable mentions the hidden test
+    objects = gitutil.git(clone, "cat-file", "--batch-all-objects", "--batch-check")
+    assert blob not in objects
+
+
+def test_scoring_still_sees_the_tip_from_a_separate_repo(world, tmp_path: Path) -> None:
+    from bench.score import _prepare_scoring_repo, prepare_clone
+
+    _, shas, tasks = world
+    spec = reconstruct(load_task_list(tasks))[0]
+    clone = prepare_clone(spec, tmp_path / "work")
+    score_repo, _ = _prepare_scoring_repo(spec, clone, None, tmp_path / "score")
+    assert gitutil.git_ok(score_repo, "cat-file", "-e", spec.tip_sha)
+    assert not gitutil.git_ok(clone, "cat-file", "-e", spec.tip_sha)
+
+
+@pytest.mark.parametrize("bad", ["-x", "--upload-pack=touch /tmp/pwned", "", "a\nb"])
+def test_unsafe_repo_strings_are_refused(world, tmp_path: Path, bad: str) -> None:
+    from dataclasses import replace
+
+    from bench.score import prepare_clone
+
+    _, _, tasks = world
+    document = load_task_list(tasks)
+    document["prs"][0]["repo"] = bad
+    with pytest.raises(gitutil.BenchError):
+        reconstruct(document)
+    spec = replace(reconstruct(load_task_list(tasks))[0], repo=bad)
+    with pytest.raises(gitutil.BenchError):
+        prepare_clone(spec, tmp_path / "w")
+
+
+@pytest.mark.parametrize("bad", ["--output=/tmp/x", "-1", "main", "zz", "abc", "a" * 65])
+def test_non_hex_or_dashed_shas_are_refused(world, bad: str) -> None:
+    _, _, tasks = world
+    for key in ("merge_sha", "base_sha"):
+        document = load_task_list(tasks)
+        document["prs"][0][key] = bad
+        with pytest.raises(gitutil.BenchError):
+            reconstruct(document)
+
+
+def test_dashed_result_sha_and_task_id_are_refused(world, tmp_path: Path) -> None:
+    from bench.score import _checkout
+
+    repo, _, tasks = world
+    with pytest.raises(gitutil.BenchError):
+        _checkout(repo, "--detach", tmp_path, "x")
+    document = load_task_list(tasks)
+    document["prs"][0]["task_id"] = "../../escape"
+    with pytest.raises(gitutil.BenchError, match="task_id"):
+        reconstruct(document)
+
+
+def test_explicit_empty_prohibited_files_is_honoured(world) -> None:
+    _, _, tasks = world
+    document = load_task_list(tasks)
+    document["prs"][0]["prohibited_files"] = []
+    assert reconstruct(document)[0].prohibited_files == ()
+
+
+def test_parse_pytest_dash_v_and_rA_and_file_errors() -> None:
+    assert parse_test_results("PASSED t.py::test_x\nFAILED t.py::test_y - assert 0\n") == {
+        "t.py::test_x": True, "t.py::test_y": False}
+    both = "t.py::test_x PASSED   [100%]\n\nPASSED t.py::test_x\n"
+    assert parse_test_results(both) == {"t.py::test_x": True}
+    teardown = "t.py::test_x PASSED\nt.py::test_x ERROR\n"
+    assert parse_test_results(teardown) == {"t.py::test_x": False}
+    out = parse_test_results("ERROR test_maths.py - ImportError: boom\nPASSED t.py::test_ok\n")
+    assert out == {"test_maths.py": False, "t.py::test_ok": True}
+
+
+def test_collection_error_counts_as_regressions(tmp_path: Path) -> None:
+    import sys
+    # The full-suite command prints pytest -v style results. At base every test passes; at the result, maths.py is
+    # broken so 'test_maths.py' fails to collect: its tests never report and the run exits non-zero.
+    script = (
+        "import os, sys\n"
+        "broken = 'return 0' in open('maths.py').read()\n"
+        "if broken:\n"
+        "    print('ERROR test_maths.py - ImportError')\n"
+        "    print('test_strings.py::test_shout PASSED')\n"
+        "    sys.exit(2)\n"
+        "print('test_maths.py::test_add PASSED')\n"
+        "print('test_maths.py::test_two PASSED')\n"
+        "print('test_strings.py::test_shout PASSED')\n"
+    )
+    row = _single(tmp_path, {"mode": "writes", "writes": {
+        "maths.py": "def add(a, b):\n    return 0\n\n\ndef mul(a, b):\n    return a * b\n"}},
+        [sys.executable, "-c", "import maths"], full=[sys.executable, "-c", script])
+    assert row["suite_level"] is False
+    assert row["regressions"] == 2 and row["base_passing"] == 3 and row["regression_rate"] == round(2 / 3, 3)
+
+
+def test_timeout_is_never_a_clean_zero(tmp_path: Path) -> None:
+    import sys
+
+    script = (
+        "import time\n"
+        "broken = 'return 0' in open('maths.py').read()\n"
+        "print('t.py::test_a PASSED', flush=True)\n"
+        "if broken:\n"
+        "    time.sleep(30)\n"
+        "print('t.py::test_b PASSED')\n"
+    )
+    from bench.run import RunConfig, run_benchmark
+
+    repo, shas = make_repo(tmp_path)
+    document = load_task_list(task_list(repo, shas, tmp_path / "t.json"))
+    document["prs"] = [document["prs"][0]]
+    document["prs"][0]["mock_behavior"] = {"mode": "writes", "writes": {
+        "maths.py": "def add(a, b):\n    return 0\n\n\ndef mul(a, b):\n    return a * b\n"}}
+    document["defaults"]["test_command"] = [sys.executable, "-c", "import maths"]
+    document["defaults"]["full_test_command"] = [sys.executable, "-c", script]
+    document["defaults"]["test_timeout_seconds"] = 2
+    row = run_benchmark(reconstruct(document), RunConfig(label="r"))["results"][0]
+    assert row["integrated"] and row["suite_level"] is False
+    assert row["regressions"] >= 1 and row["base_passing"] == 2
+
+
+def test_overlay_distinguishes_deleted_test_from_git_failure(world, tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from bench.score import _overlay_hidden_tests, _prepare_scoring_repo, prepare_clone
+
+    _, _, tasks = world
+    spec = reconstruct(load_task_list(tasks))[0]
+    clone = prepare_clone(spec, tmp_path / "w")
+    score_repo, _ = _prepare_scoring_repo(spec, clone, None, tmp_path / "s")
+    target = tmp_path / "t"
+    target.mkdir()
+    (target / "test_gone.py").write_text("x")
+    _overlay_hidden_tests(replace(spec, hidden_test_files=("test_gone.py",)), score_repo, target)
+    assert not (target / "test_gone.py").exists()      # absent from the tip: the PR deleted it
+    with pytest.raises(gitutil.BenchError):            # a git failure is not a deletion
+        _overlay_hidden_tests(replace(spec, tip_sha="1" * 40), score_repo, target)
