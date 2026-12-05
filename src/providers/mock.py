@@ -302,6 +302,7 @@ class DeterministicMockProvider:
                 for finding in plan.get("findings", [])
             ), blockers=tuple(plan.get("blockers", [])),
             open_questions=tuple(plan.get("open_questions", [])),
+            scope_amendment=plan.get("scope_amendment"),
         )
         request.output_path.parent.mkdir(parents=True, exist_ok=True)
         request.output_path.write_text(json.dumps(output.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")

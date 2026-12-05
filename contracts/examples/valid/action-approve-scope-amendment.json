@@ -1,0 +1,9 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "action_request",
+  "idempotency_key": "slack-approval-901-1",
+  "action": "approve",
+  "gate": "scope_amendment:2",
+  "decision": "approve",
+  "reason": "the owner agrees the session store belongs to this change"
+}

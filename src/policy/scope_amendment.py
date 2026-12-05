@@ -1,0 +1,276 @@
+"""Scope amendments: the standing policy's answer to "may this task's ``owned_files`` grow?" (docs/SCOPE_AMENDMENTS.md).
+
+Pure and deterministic: the same inputs always give the same decision, and nothing here touches I/O. The supervisor asks;
+this module decides *what the policy says* and never decides for the owner. Every path gets one of three answers:
+
+* ``deny``    the path is prohibited by the contract, a frozen interface location, or on a ``never`` list (the built-in
+              floor or the owner's additions), or a cap is exhausted. Always denied: no owner override.
+* ``approve`` the path matches an ``auto_approve`` glob or named rule (``@docs``, ``@same_directory``,
+              ``@tests_next_to_owned``).
+* ``owner``   neither: the owner decides, through an ``approval_required`` event and the ``approve`` action.
+
+A request is all-or-nothing: one denied path denies the amendment; every path approved approves it; otherwise the owner
+sees the whole set (with what the policy would have said per path).
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import glob
+import posixpath
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from contracts.task import path_matches
+
+# Always denied, whatever the owner configures (the owner can add to this list, never remove from it): CI and release
+# pipelines, lockfiles, secrets, infrastructure, database migrations, git internals, agent instruction files (a prompt
+# injection vector), and Orchid's own host-pinned files (docs/HOST_PINNED_PATHS.md). A pattern without ``/`` is matched
+# against the file name at any depth; one with ``/`` is anchored at the repository root.
+BUILTIN_NEVER: tuple[str, ...] = (
+    ".github/*", "*/.github/*", ".gitlab-ci.yml", ".gitlab/*", ".circleci/*", ".buildkite/*", "Jenkinsfile",
+    "azure-pipelines.yml", ".travis.yml", "bitbucket-pipelines.yml",
+    "*.lock", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "go.sum", "Pipfile.lock", "poetry.lock",
+    "uv.lock", "Cargo.lock", "Gemfile.lock", "composer.lock",
+    ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.keystore", "id_rsa*", "id_ed25519*", ".npmrc", ".pypirc",
+    "*secret*", "*credential*",
+    "terraform/*", "*/terraform/*", "*.tf", "*.tfvars", "infra/*", "infrastructure/*", "deploy/*", "k8s/*", "helm/*",
+    "charts/*", "ansible/*", "Dockerfile", "Dockerfile.*", "docker-compose*.yml", "docker-compose*.yaml",
+    "migrations/*", "*/migrations/*", "alembic/*", "db/migrate/*", "prisma/migrations/*",
+    ".git/*", ".gitmodules", ".gitattributes", "CODEOWNERS", "*/CODEOWNERS",
+    "AGENTS.md", "CLAUDE.md", ".claude/*", ".codex/*", ".cursorrules", ".cursor/*",
+    "docs/HOST_PINNED_PATHS.md",
+    "src/execution/process/runner.py", "src/execution/process/managed.py", "src/execution/process/managed_launcher.py",
+    "src/providers/codex_launch.py", "src/providers/codex_status_wrapper.py",
+    "tools/probe_codex_descriptor_candidate.py", "src/providers/opencode_review.py",
+    "src/providers/opencode_review_runtime.py", "src/providers/opencode_review_transport.py",
+    "tools/run_independent_review.py", "docs/phase2a3d_codex_containment_qualification.json",
+    "docs/phase2d3_2_installed_helper_qualification.json", "docs/phase2d4_2_installed_helper_qualification.json",
+)
+
+NAMED_RULES = ("docs", "same_directory", "tests_next_to_owned")
+DEFAULT_MAX_PATHS = 10
+DEFAULT_MAX_AMENDMENTS = 3
+MAX_CAP = 1000
+MAX_RULES = 200
+_TEST_NAME = re.compile(
+    r"^(test_.*\.\w+|.*_test\.\w+|.*\.(test|spec)\.\w+|.*Tests?\.\w+|conftest\.py)$"
+)
+_TEST_DIRS = frozenset({"tests", "test", "__tests__", "spec"})
+_DOC_NAME = re.compile(r"^(README|CHANGELOG|CHANGES|HISTORY|CONTRIBUTING)(\..+)?$", re.I)
+_TOP_LEVEL = {"auto_approve", "never", "max_paths_per_task", "max_amendments_per_task", "implicit_requests"}
+
+
+@dataclass(frozen=True)
+class ScopeAmendmentPolicy:
+    auto_approve: tuple[str, ...] = ()
+    never: tuple[str, ...] = ()
+    max_paths_per_task: int = DEFAULT_MAX_PATHS
+    max_amendments_per_task: int = DEFAULT_MAX_AMENDMENTS
+    implicit_requests: bool = True  # a scope failure becomes an implicit amendment request
+
+    def to_document(self) -> dict[str, Any]:
+        return {
+            "auto_approve": list(self.auto_approve),
+            "never": list(self.never),
+            "max_paths_per_task": self.max_paths_per_task,
+            "max_amendments_per_task": self.max_amendments_per_task,
+            "implicit_requests": self.implicit_requests,
+        }
+
+
+def parse_scope_amendment(value: Any, errors: list[str]) -> ScopeAmendmentPolicy | None:
+    """Validate the optional ``scope_amendment`` section; problems are appended to ``errors``. ``None`` = feature off."""
+
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        errors.append("scope_amendment must be an object")
+        return None
+    for key in sorted(set(value) - _TOP_LEVEL):
+        errors.append(f"scope_amendment: unknown field {key!r}")
+    auto = _patterns("scope_amendment.auto_approve", value.get("auto_approve"), errors, named=True)
+    never = _patterns("scope_amendment.never", value.get("never"), errors, named=False)
+    caps: dict[str, int] = {}
+    for name, default in (("max_paths_per_task", DEFAULT_MAX_PATHS), ("max_amendments_per_task", DEFAULT_MAX_AMENDMENTS)):
+        raw = value.get(name, default)
+        if isinstance(raw, bool) or not isinstance(raw, int) or not 0 <= raw <= MAX_CAP:
+            errors.append(f"scope_amendment.{name} must be an integer in [0, {MAX_CAP}] (0 allows none)")
+            raw = default
+        caps[name] = raw
+    implicit = value.get("implicit_requests", True)
+    if not isinstance(implicit, bool):
+        errors.append("scope_amendment.implicit_requests must be true or false")
+        implicit = True
+    return ScopeAmendmentPolicy(
+        auto, never, caps["max_paths_per_task"], caps["max_amendments_per_task"], implicit
+    )
+
+
+def _patterns(name: str, value: Any, errors: list[str], *, named: bool) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+        errors.append(f"{name} must be a list of non-empty strings")
+        return ()
+    if len(value) > MAX_RULES:
+        errors.append(f"{name} is limited to {MAX_RULES} entries")
+        return ()
+    out: list[str] = []
+    for item in value:
+        item = item.strip()
+        if item.startswith("@"):
+            if not named:
+                errors.append(f"{name}: named rules ({item!r}) are only meaningful in auto_approve")
+            elif item[1:] not in NAMED_RULES:
+                errors.append(f"{name}: unknown rule {item!r} (known: {', '.join('@' + r for r in NAMED_RULES)})")
+            out.append(item)
+            continue
+        if item.startswith("/") or ".." in item.split("/") or "\\" in item or item.startswith("!"):
+            errors.append(f"{name}: {item!r} must be a safe repository-relative path or glob")
+        elif item in {"*", "**", "*/*", "**/*"}:
+            errors.append(f"{name}: {item!r} matches everything; list narrower patterns")
+        else:
+            out.append(item)
+    return tuple(dict.fromkeys(out))
+
+
+# --- decisions --------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PathDecision:
+    status: str  # "approve" | "deny" | "owner"
+    rule: str | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        return {"status": self.status, "rule": self.rule}
+
+
+@dataclass(frozen=True)
+class AmendmentDecision:
+    outcome: str  # "approved" | "denied" | "owner"
+    rule: str | None
+    reason: str
+    paths: Mapping[str, PathDecision]
+
+    def per_path(self) -> dict[str, dict[str, Any]]:
+        return {path: decision.to_json() for path, decision in self.paths.items()}
+
+
+def pattern_matches(path: str, pattern: str) -> bool:
+    """A pattern with ``/`` is anchored at the repository root, one without matches the file name at any depth;
+    a trailing ``/`` means everything below that directory. ``*`` crosses ``/`` (the contract's glob rule)."""
+
+    path = posixpath.normpath(path)
+    if pattern.endswith("/"):
+        pattern += "*"
+    if "/" not in pattern:
+        return fnmatch.fnmatchcase(path, pattern) or fnmatch.fnmatchcase(posixpath.basename(path), pattern)
+    return fnmatch.fnmatchcase(path, pattern)
+
+
+def _any(path: str, patterns: Sequence[str]) -> str | None:
+    return next((pattern for pattern in patterns if pattern_matches(path, pattern)), None)
+
+
+def _owned_dirs(owned: Sequence[str]) -> list[str]:
+    return [posixpath.dirname(pattern) for pattern in owned]
+
+
+def _in_dirs(directory: str, dirs: Sequence[str]) -> bool:
+    return any(fnmatch.fnmatchcase(directory, candidate) for candidate in dirs)
+
+
+def _named_rule(rule: str, path: str, owned: Sequence[str]) -> bool:
+    directory, name = posixpath.dirname(path), posixpath.basename(path)
+    if rule == "docs":
+        return directory.split("/")[0] in {"docs", "doc"} or (directory == "" and bool(_DOC_NAME.match(name)))
+    dirs = _owned_dirs(owned)
+    if rule == "same_directory":
+        return _in_dirs(directory, dirs)
+    if rule == "tests_next_to_owned":
+        if not _TEST_NAME.match(name) and directory.split("/")[-1] not in _TEST_DIRS:
+            return False
+        parent = posixpath.dirname(directory)
+        return (
+            _in_dirs(directory, dirs)
+            or (directory.split("/")[-1] in _TEST_DIRS and _in_dirs(parent, dirs))
+            or directory.split("/")[0] in {"tests", "test"}
+        )
+    return False
+
+
+def decide_path(
+    policy: ScopeAmendmentPolicy, task: Mapping[str, Any], path: str
+) -> PathDecision:
+    """What the policy says about one concrete path of one task."""
+
+    if path_matches(path, list(task.get("prohibited_files", ()))):  # the verifier's own rule
+        return PathDecision("deny", "prohibited_by_contract")
+    for interface in task.get("frozen_interfaces", ()):
+        if path in interface.get("locations", ()):
+            return PathDecision("deny", "frozen_interface")
+    configured = _any(path, policy.never)
+    if configured is not None:
+        return PathDecision("deny", f"never:{configured}")
+    builtin = _any(path, BUILTIN_NEVER)
+    if builtin is not None:
+        return PathDecision("deny", f"never:{builtin}")
+    owned = list(task.get("owned_files", ()))
+    for rule in policy.auto_approve:
+        if rule.startswith("@"):
+            if _named_rule(rule[1:], path, owned):
+                return PathDecision("approve", f"auto_approve:{rule}")
+        elif pattern_matches(path, rule):
+            return PathDecision("approve", f"auto_approve:{rule}")
+    return PathDecision("owner")
+
+
+def decide(
+    policy: ScopeAmendmentPolicy,
+    task: Mapping[str, Any],
+    paths: Sequence[str],
+    *,
+    amendments_so_far: int,
+    approved_paths_so_far: int,
+) -> AmendmentDecision:
+    """Decide a whole request. ``task`` carries the effective ``owned_files`` (earlier approvals included)."""
+
+    per_path = {path: decide_path(policy, task, path) for path in paths}
+    if amendments_so_far >= policy.max_amendments_per_task:
+        return AmendmentDecision(
+            "denied", "cap:max_amendments_per_task",
+            f"{amendments_so_far} amendment(s) already recorded; the cap is {policy.max_amendments_per_task}", per_path,
+        )
+    if approved_paths_so_far + len(paths) > policy.max_paths_per_task:
+        return AmendmentDecision(
+            "denied", "cap:max_paths_per_task",
+            f"{approved_paths_so_far} path(s) already added, {len(paths)} requested; the cap is {policy.max_paths_per_task}",
+            per_path,
+        )
+    denied = [(path, d) for path, d in per_path.items() if d.status == "deny"]
+    if denied:
+        return AmendmentDecision(
+            "denied", denied[0][1].rule, "; ".join(f"{path}: {d.rule}" for path, d in denied), per_path
+        )
+    if all(d.status == "approve" for d in per_path.values()):
+        rules = sorted({str(d.rule) for d in per_path.values()})
+        return AmendmentDecision("approved", ",".join(rules), "every path matched an auto_approve rule", per_path)
+    waiting = [path for path, d in per_path.items() if d.status == "owner"]
+    return AmendmentDecision(
+        "owner", None, f"no auto_approve rule covers: {', '.join(waiting)}", per_path
+    )
+
+
+def widen_owned_files(owned_files: Sequence[str], approved_paths: Sequence[str]) -> list[str]:
+    """``owned_files`` plus the approved concrete paths (glob-escaped, so a path with ``[`` or ``*`` stays literal)."""
+
+    widened = list(owned_files)
+    for path in approved_paths:
+        escaped = glob.escape(path)
+        if escaped not in widened:
+            widened.append(escaped)
+    return widened

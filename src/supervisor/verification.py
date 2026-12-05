@@ -472,6 +472,12 @@ class DeterministicVerifier:
             target.write_bytes(content)
         return target, hashlib.sha256(content).hexdigest()
 
+    def changed_files(self, worktree: Path, base_sha: str) -> tuple[str, ...]:
+        """The files ``HEAD`` changes against ``base_sha``: the list ``verify_candidate`` checks the scope of."""
+
+        head = self._git(worktree, "rev-parse", "HEAD").strip()
+        return tuple(line for line in self._git(worktree, "diff", "--name-only", base_sha, head).splitlines() if line)
+
     @staticmethod
     def _git(worktree: Path, *args: str) -> str:
         result = subprocess.run(

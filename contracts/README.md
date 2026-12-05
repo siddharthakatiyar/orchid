@@ -46,6 +46,15 @@ The same documents travel over `orchidctl … --json` (`submit`, `status`, `canc
 - `capacity.providers[].status` uses the seven availability states from
   roadmap §7.4, not Orchid's internal lowercase `AvailabilityStatus`.
 
+## Scope amendments (additive in v1)
+
+[docs/SCOPE_AMENDMENTS.md](../docs/SCOPE_AMENDMENTS.md) added, without a version bump (rule 4: output-only enum values and
+optional fields): the event types `scope_amendment_requested`, `scope_amendment_approved` and `scope_amendment_denied`
+(`payload_scope_amendment`); an optional `reason_code` on `approval_required`; and `approve` for gates named
+`scope_amendment:<id>` (the `approve` action itself, its fields and its action enum were already in v1). The worker-side
+request is an optional `scope_amendment` object in `worker_output/v1` (`src/contracts/worker.py`), which is not part of this
+schema. `validate_examples.py` fails if no valid example exercises these.
+
 ## What the schema deliberately does not decide
 
 These are server-side checks that JSON Schema cannot state (or that would

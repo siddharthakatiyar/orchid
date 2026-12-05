@@ -30,6 +30,7 @@ from config import (
     to_primitive,
 )
 from contracts import (
+    path_matches,
     AuditMetadata,
     CancellationToken,
     NormalizedOutcome,
@@ -45,11 +46,12 @@ from contracts.limits import LimitKind, LimitSignal
 from execution.process import LocalProcessRunner
 from git.worktree import WorktreeManager
 from policy import gate as policy_gate
+from policy.scope_amendment import ScopeAmendmentPolicy, decide as decide_scope_amendment, widen_owned_files
 from providers import DeterministicMockProvider, ProviderGateway, ProviderRegistry
 from state import ClaimUnavailableError, InvalidTransitionError, NotFoundError, StateStore, TaskState
 from state.availability import DEFAULT_ACCOUNT, AvailabilityStore
 
-from .context import ContextBuildError, ContextBuilder, wrap_operator_feedback
+from .context import ContextBuildError, ContextBuilder, scope_amendment_context, wrap_operator_feedback
 from .configured_execution import (
     ConfiguredExecutionService,
     PreparedInvocation,
@@ -116,6 +118,7 @@ class TruthSliceSupervisor:
         crash_after_state: str | None = None,
         mirror_refresh: Callable[[], object] | None = None,
         budget_guard=None,
+        scope_amendment_policy: ScopeAmendmentPolicy | None = None,
     ) -> None:
         if configured_execution is not None and any(
             value is not None
@@ -182,6 +185,9 @@ class TruthSliceSupervisor:
         self.configured_execution = configured_execution
         # Opt-in dollar budget (policy.BudgetGuard, built from the standing policy by orchidctl.service.build_supervisor).
         self.budget_guard = budget_guard
+        # Opt-in scope amendments (policy.ScopeAmendmentPolicy from the standing policy; None = off, scope failures fail
+        # exactly as before; docs/SCOPE_AMENDMENTS.md).
+        self.scope_amendment_policy = scope_amendment_policy
         # Live provider availability. The clock is replaceable (``self.availability.clock``).
         self.availability = AvailabilityStore(store)
         if configured_execution is not None and configured_execution.availability_overlay is None:
@@ -259,7 +265,7 @@ class TruthSliceSupervisor:
     def _run_owned(self, ticket: Mapping[str, Any]) -> SupervisorOutcome:
         """Advance a ticket while holding the process-level single-writer lease."""
 
-        task = validate_task_contract(ticket)
+        task = contract_task = validate_task_contract(ticket)
         if Path(task["repo_path"]).resolve() != self.repo_path:
             raise ValueError("ticket repo_path does not match the supervisor repository")
         if self.project_id is not None and task["project_id"] != self.project_id:
@@ -288,6 +294,10 @@ class TruthSliceSupervisor:
                 # Level-triggered intake: a pending `revise` row becomes READY plus a new attempt.
                 self._after_transition(TaskState.READY)
                 durable = self.store.get_task(str(task["task_id"]))
+            # Level-triggered intake: an owner's queued answer to a scope amendment becomes approved or denied, and the
+            # task's effective owned_files are always the contract's plus what has been approved so far (durable).
+            self.store.reconcile_scope_amendments(str(task["task_id"]))
+            task = self._effective_task(contract_task)
             state = TaskState(durable["state"])
             if state in {TaskState.READY, TaskState.RUNNING, TaskState.SELF_TEST, TaskState.RETRYABLE}:
                 from supervisor.review_continuation import enforce_review_only
@@ -539,6 +549,9 @@ class TruthSliceSupervisor:
         )
         if revision is not None:
             extra["operator_feedback"] = wrap_operator_feedback(revision)
+        amendments = self.store.list_scope_amendments(task_id)
+        if amendments:
+            extra["scope_amendments"] = scope_amendment_context(amendments)
         context_target = self._task_artifacts(task_id) / execution_id / "context.json"
         recorded = self.store.get_artifact(f"context-{execution_id}")
         reuse = False
@@ -751,6 +764,12 @@ class TruthSliceSupervisor:
             return blocked
         report_path = Path(implementation["metadata"]["worker_report_path"])
         worker_output = validate_worker_output(json.loads(report_path.read_text(encoding="utf-8")))
+        stopped = self._scope_amendment_gate(
+            task, execution_id=execution_id, worktree=Path(worktree_record["path"]), worker_output=worker_output
+        )
+        if stopped is not None:
+            return stopped
+        task = self._effective_task(task)  # an approved amendment widens owned_files for this very verification
         token = CancellationToken()
         self._register_token(execution_id, token)
         try:
@@ -807,6 +826,76 @@ class TruthSliceSupervisor:
         )
         self.store.finish_action(action["idempotency_key"], details={"outcome": outcome})
         return outcome
+
+    def _effective_task(self, task: Mapping[str, Any]) -> Mapping[str, Any]:
+        """The contract's task with its ``owned_files`` widened by every approved scope amendment (durable, idempotent).
+        The stored contract itself never changes."""
+
+        paths = self.store.approved_amendment_paths(str(task["task_id"]))
+        if not paths:
+            return task
+        return {**task, "owned_files": widen_owned_files(task["owned_files"], paths)}
+
+    def _scope_amendment_gate(
+        self, task: Mapping[str, Any], *, execution_id: str, worktree: Path, worker_output: WorkerOutput
+    ) -> str | None:
+        """Scope amendments (docs/SCOPE_AMENDMENTS.md), decided before the candidate's gates run.
+
+        ``None``: carry on and verify (nothing to amend, the feature is off, or the amendment is approved and the task's
+        effective ``owned_files`` now cover it). A string: stop this run with that reason, the amendment waits for the
+        owner (task stays ``SELF_TEST``) or was denied (task ``BLOCKED``). Every step is durable and idempotent, so a
+        restart between any two of them resumes from the amendment row.
+        """
+
+        task_id = str(task["task_id"])
+        amendment = self.store.get_scope_amendment(task_id, execution_id)
+        if amendment is None:
+            policy = self.scope_amendment_policy
+            if policy is None:
+                return None
+            owned = list(task["owned_files"])
+            outside = [
+                path for path in self.verifier.changed_files(worktree, str(task["base_sha"]))
+                if not path_matches(path, owned)
+            ]
+            asked = worker_output.scope_amendment
+            patterns = list(asked["paths"]) if asked else []
+            matched = [path for path in outside if path_matches(path, patterns)]
+            unmatched = [pattern for pattern in patterns if not any(path_matches(path, [pattern]) for path in outside)]
+            requested = list(outside) if policy.implicit_requests else matched
+            if not requested:
+                return None  # nothing to amend (or implicit requests are off): the scope check judges the candidate
+            existing = self.store.list_scope_amendments(task_id)
+            decision = decide_scope_amendment(
+                policy, task, requested, amendments_so_far=len(existing),
+                approved_paths_so_far=len(self.store.approved_amendment_paths(task_id)),
+            )
+            amendment, _ = self.store.create_scope_amendment(
+                task_id, execution_id=execution_id, candidate_sha=worker_output.head_sha,
+                source="explicit" if matched else "implicit", paths=requested, unmatched=unmatched,
+                reason=asked["reason"] if asked else "the candidate edits files outside owned_files",
+                outcome="pending" if decision.outcome == "owner" else decision.outcome,
+                decided_by=None if decision.outcome == "owner" else "policy", rule=decision.rule,
+                decision_reason=decision.reason, path_decisions=decision.per_path(),
+            )
+        if amendment["status"] == "pending":
+            # An answer may have been queued after this pass began; apply it now rather than waiting for the next one.
+            self.store.reconcile_scope_amendments(task_id)
+            amendment = self.store.get_scope_amendment(task_id, execution_id) or amendment
+        if amendment["status"] == "pending":
+            return "scope_amendment_pending"
+        if amendment["status"] == "approved":
+            return None
+        shown = ", ".join(amendment["paths"][:5]) + (f" (+{len(amendment['paths']) - 5} more)" if len(amendment["paths"]) > 5 else "")
+        by = "owner" if amendment["decided_by"] == "operator" else f"policy {amendment['decision_rule']}"
+        self.store.finish_action(
+            self._action_key(task_id, "RUN_VERIFICATION", str(worker_output.head_sha)), status="failed",
+            details={"scope_amendment_id": amendment["id"], "outcome": "denied"},
+        )
+        return self._block(
+            task, evidence=[self._commit_evidence("candidate", str(worker_output.head_sha))],
+            reason=f"scope_amendment_denied: {shown} ({by})",
+        )
 
     def _policy_gate_tests(self, task: Mapping[str, Any], execution_id: str) -> str | None:
         """With a standing policy, every required test command must be one the policy lists.

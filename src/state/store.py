@@ -8,7 +8,7 @@ import re
 import sqlite3
 import threading
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar
@@ -2266,6 +2266,240 @@ class StateStore:
                 "SELECT * FROM task_cancellations WHERE task_id = ? ORDER BY id", (task_id,))]
         finally:
             conn.close()
+
+    # --- scope amendments (migration 0008; docs/SCOPE_AMENDMENTS.md) --------------------------------
+
+    SCOPE_GATE_PREFIX = "scope_amendment:"
+
+    @staticmethod
+    def _amendment(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        document = dict(row)
+        document["paths"] = _json_from_db(document.pop("paths_json"))
+        document["unmatched"] = _json_from_db(document.pop("unmatched_json"))
+        document["path_decisions"] = _json_from_db(document.pop("path_decisions_json"))
+        document["gate"] = f"scope_amendment:{document['id']}"
+        return document
+
+    def create_scope_amendment(
+        self, task_id: str, *, execution_id: str, candidate_sha: str | None, source: str, paths: Sequence[str],
+        unmatched: Sequence[str], reason: str | None, outcome: str, decided_by: str | None, rule: str | None,
+        decision_reason: str, path_decisions: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], bool]:
+        """Record one amendment of a candidate and its decision (``outcome``: ``approved``, ``denied`` or ``pending``)
+        with its events, in one transaction. Idempotent per ``(task, execution)``: a repeat after a restart returns the
+        stored row and writes nothing (``created`` False). A pending one also announces ``approval_required``."""
+
+        if outcome not in {"approved", "denied", "pending"} or source not in {"explicit", "implicit"}:
+            raise ValidationError("invalid scope amendment")
+        if not paths:
+            raise ValidationError("a scope amendment needs at least one path")
+
+        def operation(conn: sqlite3.Connection) -> tuple[dict[str, Any], bool]:
+            task = self._task_row(conn, task_id)
+            existing = conn.execute(
+                "SELECT * FROM scope_amendments WHERE task_id = ? AND execution_id = ?", (task_id, execution_id)
+            ).fetchone()
+            if existing is not None:
+                return self._amendment(existing), False
+            now = _utc_now()
+            decided = outcome != "pending"
+            cursor = conn.execute(
+                "INSERT INTO scope_amendments(task_id, execution_id, candidate_sha, source, paths_json, unmatched_json,"
+                " reason, requested_at, status, decided_by, decision_rule, decision_reason, path_decisions_json,"
+                " decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (task_id, execution_id, candidate_sha, source, _json(list(paths)), _json(list(unmatched)), reason, now,
+                 outcome, decided_by if decided else None, rule if decided else None,
+                 decision_reason[:2000] if decided else None, _json(dict(path_decisions)), now if decided else None),
+            )
+            amendment_id = cursor.lastrowid
+            state = self._parse_state(task["state"])
+            common = {"amendment_id": amendment_id, "paths": list(paths), "source": source}
+            if reason:
+                common["reason"] = reason
+            self._append_event(
+                conn, task_id=task_id, event_type="scope_amendment_requested", from_state=state, to_state=state,
+                actor="worker" if source == "explicit" else "supervisor", evidence=self._task_evidence(task),
+                details=common,
+            )
+            if decided:
+                self._append_event(
+                    conn, task_id=task_id,
+                    event_type="scope_amendment_approved" if outcome == "approved" else "scope_amendment_denied",
+                    from_state=state, to_state=state, actor="supervisor", evidence=self._task_evidence(task),
+                    details={**common, "decided_by": decided_by, "rule": rule, "decision_reason": decision_reason[:2000]},
+                )
+            else:
+                summary = (
+                    f"Worker asks to add {len(paths)} path(s) to owned_files: {', '.join(paths)}"
+                    if source == "explicit" else
+                    f"The candidate edits {len(paths)} path(s) outside owned_files: {', '.join(paths)}"
+                )
+                if reason:
+                    summary += f" (reason: {reason})"
+                self._append_event(
+                    conn, task_id=task_id, event_type="approval_required", from_state=state, to_state=state,
+                    actor="supervisor", evidence=self._task_evidence(task),
+                    details={"gate": f"scope_amendment:{amendment_id}", "summary": summary[:2000],
+                             "decisions": ["approve", "reject"], "reason_code": "scope_amendment_required",
+                             "amendment_id": amendment_id},
+                )
+            row = conn.execute("SELECT * FROM scope_amendments WHERE id = ?", (amendment_id,)).fetchone()
+            return self._amendment(row), True
+
+        return self._write(operation)
+
+    def get_scope_amendment(self, task_id: str, execution_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            return self._amendment(conn.execute(
+                "SELECT * FROM scope_amendments WHERE task_id = ? AND execution_id = ?", (task_id, execution_id)
+            ).fetchone())
+        finally:
+            conn.close()
+
+    def list_scope_amendments(self, task_id: str) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            self._task_row(conn, task_id)
+            return [
+                self._amendment(row) for row in conn.execute(
+                    "SELECT * FROM scope_amendments WHERE task_id = ? ORDER BY id", (task_id,))
+            ]
+        finally:
+            conn.close()
+
+    def approved_amendment_paths(self, task_id: str) -> list[str]:
+        """The concrete paths approved for the task so far, in approval order (its effective ``owned_files`` widening)."""
+
+        paths: list[str] = []
+        conn = self._connect()
+        try:
+            for row in conn.execute(
+                "SELECT paths_json FROM scope_amendments WHERE task_id = ? AND status = 'approved' ORDER BY id", (task_id,)
+            ):
+                paths.extend(p for p in _json_from_db(row["paths_json"]) if p not in paths)
+        finally:
+            conn.close()
+        return paths
+
+    def awaiting_owner_amendment(self, task_id: str) -> bool:
+        """True while an amendment waits for the owner and no answer has been queued: nothing to drive."""
+
+        conn = self._connect()
+        try:
+            return conn.execute(
+                "SELECT 1 FROM scope_amendments WHERE task_id = ? AND status = 'pending' AND owner_decision IS NULL",
+                (task_id,),
+            ).fetchone() is not None
+        finally:
+            conn.close()
+
+    def _amendment_receipt(self, task_state: str, row: Mapping[str, Any], event_sequence: int) -> dict[str, Any]:
+        applied = row["status"] != "pending"
+        decided = "approved" if row["status"] == "approved" else "denied"
+        return {
+            "accepted": True, "status": "applied" if applied else "pending", "state": task_state,
+            "reason": f"scope amendment {row['id']} {decided} by the owner" if applied else
+            "decision queued; the supervisor will apply it",
+            "event_sequence": event_sequence,
+        }
+
+    def request_scope_amendment_decision(
+        self, task_id: str, *, gate: str, decision: str, idempotency_key: str, request_sha256: str,
+        reason: str | None = None, actor: str = "operator",
+    ) -> dict[str, Any]:
+        """Owner intake for the ``approve`` action on a ``scope_amendment:<id>`` gate. Never changes the amendment's
+        status or the task state; the supervisor applies it (``reconcile_scope_amendments``).
+
+        Same key and body replays the stored receipt (no second event); the same key with another body is an
+        ``IdempotencyConflictError``. Refused, and not recorded: a gate that is not this task's, one already decided or
+        already answered, or a task that is no longer in SELF_TEST."""
+
+        self._require_non_empty("idempotency_key", idempotency_key)
+        if decision not in {"approve", "reject"} or not gate.startswith(self.SCOPE_GATE_PREFIX):
+            raise ValidationError("invalid scope amendment decision")
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            task = self._task_row(conn, task_id)
+            state = self._parse_state(task["state"])
+            replay = self._ledger_replay(conn, task_id, idempotency_key, request_sha256)
+            suffix = gate[len(self.SCOPE_GATE_PREFIX):]
+            row = conn.execute(
+                "SELECT * FROM scope_amendments WHERE task_id = ? AND id = ?",
+                (task_id, int(suffix) if suffix.isdigit() else -1),
+            ).fetchone()
+            if replay is not None:
+                current = self._amendment_receipt(task["state"], dict(row), replay["event_sequence"]) if row else replay
+                return {**current, "state": task["state"], "replayed": True}
+
+            def refused(why: str) -> dict[str, Any]:
+                return {"accepted": False, "status": "refused", "state": state.value, "reason": why,
+                        "event_sequence": self._last_sequence(conn, task_id), "replayed": False}
+
+            if row is None:
+                return refused(f"task {task_id} has no pending approval {gate!r}")
+            if row["status"] != "pending":
+                return refused(f"{gate} is already {row['status']}")
+            if row["owner_decision"] is not None:
+                return refused(f"a decision for {gate} is already queued ({row['owner_decision']})")
+            if state is not TaskState.SELF_TEST:
+                return refused(f"cannot decide {gate} while the task is {state.value}; it needs SELF_TEST")
+            now = _utc_now()
+            conn.execute(
+                "UPDATE scope_amendments SET owner_decision = ?, owner_key = ?, owner_reason = ?, owner_decided_at = ?"
+                " WHERE id = ?", (decision, idempotency_key, reason, now, row["id"]),
+            )
+            self._append_event(
+                conn, task_id=task_id, event_type="scope_amendment_decision_queued", from_state=state, to_state=state,
+                actor=actor, evidence=self._task_evidence(task),
+                details={"amendment_id": row["id"], "gate": gate, "decision": decision, "reason": reason},
+            )
+            result = {"accepted": True, "status": "pending", "state": state.value,
+                      "reason": "decision queued; the supervisor will apply it",
+                      "event_sequence": self._last_sequence(conn, task_id)}
+            self._ledger_put(conn, task_id, idempotency_key, "approve", request_sha256, result)
+            return {**result, "replayed": False}
+
+        return self._write(operation)
+
+    def reconcile_scope_amendments(self, task_id: str, *, actor: str = "supervisor") -> list[dict[str, Any]]:
+        """Apply every queued owner decision of ``task_id`` (``pending`` -> ``approved``/``denied``), oldest first, with
+        the ``scope_amendment_approved``/``scope_amendment_denied`` event in the same transaction. Idempotent: a row
+        that is no longer pending is skipped, so a restart or a second pass changes nothing."""
+
+        def operation(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                "SELECT * FROM scope_amendments WHERE task_id = ? AND status = 'pending' AND owner_decision IS NOT NULL"
+                " ORDER BY id", (task_id,),
+            ).fetchall()
+            resolved: list[dict[str, Any]] = []
+            for row in rows:
+                task = self._task_row(conn, task_id)
+                state = self._parse_state(task["state"])
+                approved = row["owner_decision"] == "approve"
+                now = _utc_now()
+                note = row["owner_reason"] or ("approved by the owner" if approved else "rejected by the owner")
+                conn.execute(
+                    "UPDATE scope_amendments SET status = ?, decided_by = 'operator', decision_rule = 'owner',"
+                    " decision_reason = ?, decided_at = ? WHERE id = ?",
+                    ("approved" if approved else "denied", note[:2000], now, row["id"]),
+                )
+                details = {"amendment_id": row["id"], "paths": _json_from_db(row["paths_json"]), "source": row["source"],
+                           "decided_by": "owner", "rule": "owner", "decision_reason": note[:2000]}
+                if row["reason"]:
+                    details["reason"] = row["reason"]
+                self._append_event(
+                    conn, task_id=task_id,
+                    event_type="scope_amendment_approved" if approved else "scope_amendment_denied",
+                    from_state=state, to_state=state, actor="operator", evidence=self._task_evidence(task),
+                    details=details,
+                )
+                resolved.append({"id": row["id"], "status": "approved" if approved else "denied"})
+            return resolved
+
+        return self._write(operation)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
