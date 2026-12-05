@@ -208,43 +208,129 @@ class DeterministicVerifier:
             if cancellation.cancelled:
                 break
             reruns = self._flaky_reruns(task)
-            attempts = [self._run_test_once(test, worktree, cancellation)]
-            # Rerun only this failing test (never the other tests, never the whole set), at most ``reruns`` times.
-            # A timeout, cancellation or start failure is not a flake and is not retried.
-            while (
-                len(attempts) <= reruns
-                and attempts[-1].state is ProcessState.FAILED
-                and not cancellation.cancelled
-            ):
-                attempts.append(self._run_test_once(test, worktree, cancellation))
-            process_result = attempts[-1]
+            command = list(test["command"])
+            if reruns and not self._is_pytest(command):
+                reruns = 0  # no trusted case-level selection for this command: never rerun more than a case
+            if not reruns:
+                process_result = self._run_test_once(command, test, worktree, cancellation)
+                results.append(self.store.record_test_result(self._result_row(
+                    task, stage, candidate_sha, test_id, command, self._attempt_view(process_result))))
+                if process_result.state is not ProcessState.SUCCEEDED:
+                    break
+                continue
+            attempts = self._attempts_with_reruns(
+                task, test, stage=stage, candidate_sha=candidate_sha, worktree=worktree,
+                cancellation=cancellation, reruns=reruns,
+            )
+            if not attempts:  # cancelled before the first attempt: nothing ran
+                break
+            final = attempts[-1]
+            row = self._result_row(task, stage, candidate_sha, test_id, command, final)
             if len(attempts) > 1:
-                self._record_rerun_verdict(
-                    task, stage=stage, candidate_sha=candidate_sha, test_id=test_id, attempts=attempts, reruns=reruns
+                # The verdict (artifact + event) and the test result that lets the gate proceed commit together,
+                # so a crash can never leave one without the other.
+                recorded = self.store.atomically(
+                    lambda: self._commit_rerun(task, row, stage=stage, candidate_sha=candidate_sha, test_id=test_id,
+                                               attempts=attempts, reruns=reruns)
                 )
-            result = {
-                "id": f"test-{task['task_id']}-{stage}-{candidate_sha}-{test_id}",
-                "task_id": task["task_id"],
-                "stage": stage,
-                "candidate_sha": candidate_sha,
-                "test_id": test_id,
-                "command": list(test["command"]),
-                "status": process_result.state.value,
-                "exit_code": process_result.exit_code,
-                "duration_seconds": process_result.duration_seconds,
-                "stdout_path": str(process_result.stdout_path),
-                "stdout_sha256": self.file_sha256(process_result.stdout_path),
-                "stderr_path": str(process_result.stderr_path),
-                "stderr_sha256": self.file_sha256(process_result.stderr_path),
-            }
-            results.append(self.store.record_test_result(result))
-            if process_result.state is not ProcessState.SUCCEEDED:
+            else:
+                recorded = self.store.record_test_result(row)
+            results.append(recorded)
+            if final["status"] != ProcessState.SUCCEEDED.value:
                 break
         return results
 
-    def _run_test_once(self, test: Mapping[str, Any], worktree: Path, cancellation: CancellationToken):
+    @staticmethod
+    def _is_pytest(command: list[str]) -> bool:
+        """A pytest invocation whose own cache can select the failing cases (``--lf``): the only trusted selection."""
+
+        names = {"pytest", "py.test"}
+        if not command or any(arg in {"--cache-clear", "--lf", "--last-failed", "--ff", "--nf"} for arg in command):
+            return False
+        if any(command[i] == "-p" and command[i + 1] == "no:cacheprovider" for i in range(len(command) - 1)):
+            return False
+        head = Path(command[0]).name
+        return head in names or (
+            head.startswith("python") and len(command) > 2 and command[1] == "-m" and command[2] == "pytest"
+        )
+
+    @staticmethod
+    def _attempt_view(process_result: Any) -> dict[str, Any]:
+        return {
+            "status": process_result.state.value,
+            "exit_code": process_result.exit_code,
+            "duration_seconds": process_result.duration_seconds,
+            "stdout_path": str(process_result.stdout_path),
+            "stderr_path": str(process_result.stderr_path),
+        }
+
+    def _result_row(self, task, stage, candidate_sha, test_id, command, view: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "id": f"test-{task['task_id']}-{stage}-{candidate_sha}-{test_id}",
+            "task_id": task["task_id"],
+            "stage": stage,
+            "candidate_sha": candidate_sha,
+            "test_id": test_id,
+            "command": list(command),
+            "status": view["status"],
+            "exit_code": view["exit_code"],
+            "duration_seconds": view["duration_seconds"],
+            "stdout_path": str(view["stdout_path"]),
+            "stdout_sha256": view.get("stdout_sha256") or self.file_sha256(view["stdout_path"]),
+            "stderr_path": str(view["stderr_path"]),
+            "stderr_sha256": view.get("stderr_sha256") or self.file_sha256(view["stderr_path"]),
+        }
+
+    @staticmethod
+    def _key(test_id: str) -> str:
+        return hashlib.sha256(test_id.encode("utf-8")).hexdigest()[:16]
+
+    def _attempts_with_reruns(
+        self, task, test, *, stage, candidate_sha, worktree, cancellation, reruns
+    ) -> list[dict[str, Any]]:
+        """Run the test, then rerun only its failing cases, at most ``reruns`` times: bounded across restarts.
+
+        Every attempt is committed as it finishes (a ``test_attempt`` artifact), and the persisted attempts are the
+        budget: after a restart the count is read back, never started over. A timeout, cancellation or start failure
+        is not a flake and is not retried.
+        """
+
+        task_id, test_id = str(task["task_id"]), str(test["test_id"])
+        prefix = f"attempt-{task_id}-{stage}-{candidate_sha}-{self._key(test_id)}-"
+        attempts = sorted(
+            (
+                {**a["payload"], "attempt": a["payload"]["attempt"]}
+                for a in self.store.list_artifacts(task_id)
+                if a["kind"] == "test_attempt" and a["id"].startswith(prefix)
+            ),
+            key=lambda item: item["attempt"],
+        )
+        failed = ProcessState.FAILED.value
+        while (
+            (not attempts or (attempts[-1]["status"] == failed and len(attempts) <= reruns))
+            and not cancellation.cancelled
+        ):
+            command = list(test["command"])
+            if attempts:
+                command += ["--lf", "--lfnf=none"]  # pytest's own cache: only the cases that failed
+            view = self._attempt_view(self._run_test_once(command, test, worktree, cancellation))
+            view["stdout_sha256"] = self.file_sha256(view["stdout_path"])
+            view["stderr_sha256"] = self.file_sha256(view["stderr_path"])
+            view["attempt"] = len(attempts) + 1
+            view["test_id"] = test_id
+            content = json.dumps(view, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            self.store.record_artifact(
+                artifact_id=f"{prefix}{view['attempt']}", task_id=task_id, kind="test_attempt", stage=stage,
+                git_sha=candidate_sha, sha256=hashlib.sha256(content).hexdigest(), payload=view,
+            )
+            attempts.append(view)
+        return attempts
+
+    def _run_test_once(
+        self, command: list[str], test: Mapping[str, Any], worktree: Path, cancellation: CancellationToken
+    ):
         handle = self.runner.start(
-            tuple(test["command"]),
+            tuple(command),
             cwd=worktree,
             timeout_seconds=float(test["timeout_seconds"]),
         )
@@ -264,23 +350,24 @@ class DeterministicVerifier:
         record = PolicyStore(self.store).get(str(task["project_id"]))
         return 0 if record is None else record.policy.flaky_reruns
 
-    def _record_rerun_verdict(
+    def _commit_rerun(
         self,
         task: Mapping[str, Any],
+        row: Mapping[str, Any],
         *,
         stage: str,
         candidate_sha: str,
         test_id: str,
-        attempts: list[Any],
+        attempts: list[dict[str, Any]],
         reruns: int,
     ) -> dict[str, Any]:
-        """Persist the verdict of a rerun as evidence and announce it: ``flaky`` (a rerun passed) or ``failed``.
+        """Persist the verdict of a rerun as evidence, announce it, and record the test result: ``flaky`` or ``failed``.
 
-        A flaky pass still passes the gate, but never silently: the evidence artifact and a ``gate_result``
-        event carrying ``flaky: true`` are written before the test result that lets the gate proceed.
+        Called inside one store transaction. A flaky pass still passes the gate, but never silently: the evidence
+        artifact and a ``test_rerun_verdict`` event are committed together with the result that lets the gate proceed.
         """
 
-        verdict = "flaky" if attempts[-1].state is ProcessState.SUCCEEDED else "failed"
+        verdict = "flaky" if attempts[-1]["status"] == ProcessState.SUCCEEDED.value else "failed"
         document = {
             "test_id": test_id,
             "stage": stage,
@@ -288,24 +375,21 @@ class DeterministicVerifier:
             "verdict": verdict,
             "reruns_allowed": reruns,
             "attempts": [
-                {
-                    "attempt": number,
-                    "status": item.state.value,
-                    "exit_code": item.exit_code,
-                    "duration_seconds": item.duration_seconds,
-                    "stdout_sha256": self.file_sha256(item.stdout_path),
-                    "stderr_sha256": self.file_sha256(item.stderr_path),
-                }
+                {k: item[k] for k in ("status", "exit_code", "duration_seconds", "stdout_sha256", "stderr_sha256")}
+                | {"attempt": number}
                 for number, item in enumerate(attempts, start=1)
             ],
         }
         content = json.dumps(document, indent=2, sort_keys=True).encode("utf-8") + b"\n"
         digest = hashlib.sha256(content).hexdigest()
-        target = Path(attempts[-1].stdout_path).resolve().parent / f"{test_id}-{digest[:12]}-flaky-verdict.json"
-        target.write_bytes(content)
+        # A fixed-format name derived from digests: the ticket's test id is arbitrary text (``unit/smoke``) and never
+        # becomes a path component. The original id stays inside the report.
+        target = Path(row["stdout_path"]).resolve().parent / f"flaky-verdict-{self._key(test_id)}-{digest[:12]}.json"
+        if not target.exists():
+            target.write_bytes(content)
         task_id = str(task["task_id"])
         artifact = self.store.record_artifact(
-            artifact_id=f"flaky-{task_id}-{stage}-{candidate_sha}-{test_id}-{digest[:12]}",
+            artifact_id=f"flaky-{task_id}-{stage}-{candidate_sha}-{self._key(test_id)}-{digest[:12]}",
             task_id=task_id,
             kind="flaky_test",
             stage=stage,
@@ -323,7 +407,7 @@ class DeterministicVerifier:
             evidence=[{"kind": "test_result", "id": artifact["id"], "sha256": digest, "git_sha": candidate_sha,
                        "path": str(target)}],
         )
-        return artifact
+        return self.store.record_test_result(row)
 
     @staticmethod
     def file_sha256(path: str | Path) -> str:

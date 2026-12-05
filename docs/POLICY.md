@@ -105,7 +105,7 @@ is append-only: triggers abort any `UPDATE` or `DELETE`.
 ## `flaky_reruns`
 
 An integer 0 to 5, default 0 (off; absent from the stored document, so existing policy hashes do not change). When a
-required test fails, only that test is rerun up to this many times before the gate fails; a pass on rerun is recorded as a
+required **pytest** test fails, only its failing cases (`--lf`) are rerun up to this many times before the gate fails (other commands are never rerun; the attempt count is persisted, so it holds across restarts); a pass on rerun is recorded as a
 visible `flaky` verdict, not hidden (see [EXECUTION_API.md](EXECUTION_API.md#events)). The setting is read from the durable policy
 whenever tests run.
 
@@ -113,5 +113,5 @@ whenever tests run.
 
 `orchidctl.service.build_supervisor(ctx, project_id, repo_path, ...)` is the one place a service-managed supervisor is built.
 It reads the project's standing policy and passes `context_provider` (a `ContextOSProvider`, or none when absent or
-`enabled: false`) to the supervisor, so `orchidctl policy set` takes effect on the next supervisor built.
+`enabled: false`) to the supervisor, so `orchidctl policy set` takes effect on the next supervisor built. The supervisor is bound to that project and refuses a ticket naming another one. Disabling the provider after a dispatch does not strand a running task: the recorded packet is reused and a `context_provider_disabled` event notes it.
 See [CONTEXTOS_PROVIDER.md](CONTEXTOS_PROVIDER.md).

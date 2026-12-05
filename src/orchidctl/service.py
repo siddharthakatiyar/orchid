@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import math
 import os
 import re
 import sqlite3
@@ -179,6 +180,7 @@ def build_supervisor(
         repo_path,
         artifact_root if artifact_root is not None else ctx.root / "artifacts" / project_id,
         context_provider=context_provider_for(ctx, project_id),
+        project_id=project_id,
         **options,
     )
 
@@ -548,7 +550,7 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
     elif kind == "cost_recorded":
         usd = details.get("usd")
         provider, model = details.get("provider"), details.get("model")
-        if (isinstance(usd, bool) or not isinstance(usd, (int, float)) or usd < 0
+        if (isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd) or usd < 0
                 or not isinstance(provider, str) or not _ALIAS_RE.fullmatch(provider)
                 or not isinstance(model, str) or not _ALIAS_RE.fullmatch(model)):
             return None  # an unknown or malformed figure is not reported
@@ -558,13 +560,15 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
             if isinstance(details.get(field), int) and not isinstance(details[field], bool) and details[field] >= 0:
                 payload[field] = details[field]
     elif kind == "test_rerun_verdict":
-        # Never silent: a flaky pass is a passed gate that says it needed reruns.
-        verdict, attempts, test_id = details.get("verdict"), details.get("attempts"), details.get("test_id")
-        if verdict not in {"flaky", "failed"} or not isinstance(attempts, int) or not isinstance(test_id, str):
+        # Never silent: a rerun's outcome is its own gate, ``test_rerun:<test id>`` (a new gate name inside the
+        # existing payload shape, so strict v1 clients keep validating). ``passed`` means a rerun passed (a flaky
+        # pass); ``failed`` means every rerun failed. ``report_sha256`` is the ``test_report`` artifact listing
+        # every attempt.
+        verdict, test_id = details.get("verdict"), details.get("test_id")
+        if verdict not in {"flaky", "failed"} or not isinstance(test_id, str) or not test_id:
             return None
         contract_type = "gate_result"
-        payload = {"gate": f"test:{test_id}", "status": "passed" if verdict == "flaky" else "failed",
-                   "flaky": verdict == "flaky", "attempts": attempts}
+        payload = {"gate": f"test_rerun:{test_id}", "status": "passed" if verdict == "flaky" else "failed"}
         if isinstance(details.get("report_sha256"), str):
             payload["report_sha256"] = details["report_sha256"]
     elif kind == "review_recorded":

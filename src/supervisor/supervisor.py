@@ -7,6 +7,7 @@ from execution.candidate import CandidateError
 import hashlib
 import json
 import fcntl
+import math
 import os
 import subprocess
 import threading
@@ -109,6 +110,7 @@ class TruthSliceSupervisor:
         offline_candidate=None,
         context_max_bytes: int = 64 * 1024,
         context_provider=None,
+        project_id: str | None = None,
         provider_timeout_seconds: float | None = None,
         crash_after_state: str | None = None,
         mirror_refresh: Callable[[], object] | None = None,
@@ -132,6 +134,9 @@ class TruthSliceSupervisor:
         if configured_execution is not None and configured_execution.store is not store:
             raise ValueError("configured execution service must use the supervisor StateStore")
         self.store = store
+        # When set, this supervisor serves exactly one project (its standing policy and ContextOS provider were
+        # chosen for it): a ticket naming another project is refused before any state is written.
+        self.project_id = project_id
         # For repo_url tasks: fetch the bare mirror and re-verify base_sha before each dispatch.
         self._mirror_refresh = mirror_refresh
         self.repo_path = Path(repo_path).resolve()
@@ -253,6 +258,10 @@ class TruthSliceSupervisor:
         task = validate_task_contract(ticket)
         if Path(task["repo_path"]).resolve() != self.repo_path:
             raise ValueError("ticket repo_path does not match the supervisor repository")
+        if self.project_id is not None and task["project_id"] != self.project_id:
+            raise ValueError(
+                f"ticket project_id {task['project_id']!r} does not match the project this supervisor is bound to"
+            )
         self._create_or_load(task)
 
         while True:
@@ -486,23 +495,36 @@ class TruthSliceSupervisor:
         context_target = self._task_artifacts(task_id) / execution_id / "context.json"
         recorded = self.store.get_artifact(f"context-{execution_id}")
         reuse = False
-        if self.context_builder.provider is not None:
-            if recorded is not None and context_target.exists():
-                # Recovery re-runs dispatch with the same execution id. Reuse the packet only when its bytes are
-                # exactly the recorded ones: a swapped file must never be adopted, and a different ContextOS
-                # answer must not change what the worker already saw.
-                if (
-                    context_target.is_symlink()
-                    or hashlib.sha256(context_target.read_bytes()).hexdigest() != recorded["sha256"]
-                ):
-                    raise ContextBuildError(
-                        f"context artifact {context_target} does not match its recorded hash; refusing to reuse it"
-                    )
+        provider = self.context_builder.provider
+        if recorded is not None and context_target.exists():
+            # Recovery re-runs dispatch with the same execution id. Reuse the packet when its bytes are exactly the
+            # recorded ones (a swapped file must never be adopted, and a different ContextOS answer must not change
+            # what the worker already saw). This holds whether or not the provider is still enabled: disabling it
+            # after dispatch must not strand the task, it only stops affecting new dispatches.
+            intact = (
+                not context_target.is_symlink()
+                and hashlib.sha256(context_target.read_bytes()).hexdigest() == recorded["sha256"]
+            )
+            if intact:
                 reuse = True
-            elif recorded is None and (context_target.exists() or context_target.is_symlink()):
-                context_target.unlink()  # unrecorded: never authoritative, so rebuild it from scratch
+            elif provider is not None:
+                raise ContextBuildError(
+                    f"context artifact {context_target} does not match its recorded hash; refusing to reuse it"
+                )
+        elif provider is not None and recorded is None and (context_target.exists() or context_target.is_symlink()):
+            context_target.unlink()  # unrecorded: never authoritative, so rebuild it from scratch
         if reuse:
             packet = json.loads(context_target.read_text(encoding="utf-8"))
+            if provider is None and "contextos" in packet:
+                # Visible, not silent: the policy was disabled after this packet was built; it is reused as recorded.
+                self.store.append_event_once(
+                    task_id=task_id,
+                    event_type="context_provider_disabled",
+                    dedup_key=execution_id,
+                    details={"execution_id": execution_id,
+                             "reason": "context provider disabled after dispatch; recorded context reused"},
+                    evidence=[self._commit_evidence("base", str(task["base_sha"]))],
+                )
         else:
             packet = self.context_builder.build(
                 task,
@@ -1639,6 +1661,12 @@ class TruthSliceSupervisor:
                 finished_at=payload["finished_at"],
                 expected_state=('REVIEW' if role == 'review' else 'RUNNING') if payload['status'] == 'succeeded' else None,
             )
+        # The hashed result is the source of truth: re-announce its cost if a crash lost the event (idempotent).
+        self._announce_cost(
+            str(task["task_id"]), invocation_id=snapshot.invocation_id, role=role,
+            provider=target.provider_alias, model_alias=target.model_alias,
+            usage=payload.get("usage") or {}, artifact=artifact,
+        )
         snapshot_artifact = self.store.get_artifact(snapshot.snapshot_id)
         if snapshot_artifact is None:
             raise RuntimeError("configured recovery snapshot artifact is missing")
@@ -1679,45 +1707,38 @@ class TruthSliceSupervisor:
             / f"{request.invocation_id}-execution-result.json",
             normalized,
         )
-        artifact = self.store.record_artifact(
-            artifact_id=f"execution-result-{request.invocation_id}",
-            task_id=task_id,
-            kind="execution_result",
-            stage=request.worker.role,
-            git_sha=normalized["observed_head_sha"],
-            sha256=result_hash,
-            path=str(result_path),
-            payload={
-                "status": normalized["status"],
-                "failure_kind": normalized["failure_kind"],
-                "execution_id": request.worker.execution_id,
-                "invocation_id": request.invocation_id,
-                "snapshot_id": snapshot.snapshot_id,
-                **(
-                    {"provider": normalized["provider"], "limit_signal": normalized["limit_signal"]}
-                    if "limit_signal" in normalized
-                    else {}
-                ),
-            },
-        )
-        # A cost event only when the provider itself reported a dollar figure: never an estimate, never a zero
-        # standing in for "unknown". Mock and subscription providers report none, so they emit nothing.
-        usage = result.usage
-        if usage.provider_reported and usage.cost_usd is not None and usage.cost_usd >= 0:
-            self.store.append_event_once(
+        def commit_result() -> dict[str, Any]:
+            # The result artifact and its cost event commit in one transaction, so a crash cannot keep the reported
+            # usage in the hashed result and lose the event. Recovery also reconciles it (see _announce_cost).
+            recorded = self.store.record_artifact(
+                artifact_id=f"execution-result-{request.invocation_id}",
                 task_id=task_id,
-                event_type="cost_recorded",
-                dedup_key=request.invocation_id,
-                details={
-                    "usd": float(usage.cost_usd),
-                    "input_tokens": int(usage.input_tokens),
-                    "output_tokens": int(usage.output_tokens),
-                    "provider": target.provider_alias,
-                    "model": target.native_model_id,
-                    "role": request.worker.role,
+                kind="execution_result",
+                stage=request.worker.role,
+                git_sha=normalized["observed_head_sha"],
+                sha256=result_hash,
+                path=str(result_path),
+                payload={
+                    "status": normalized["status"],
+                    "failure_kind": normalized["failure_kind"],
+                    "execution_id": request.worker.execution_id,
+                    "invocation_id": request.invocation_id,
+                    "snapshot_id": snapshot.snapshot_id,
+                    **(
+                        {"provider": normalized["provider"], "limit_signal": normalized["limit_signal"]}
+                        if "limit_signal" in normalized
+                        else {}
+                    ),
                 },
-                evidence=[self._artifact_evidence(artifact, "execution_result")],
             )
+            self._announce_cost(
+                task_id, invocation_id=request.invocation_id, role=request.worker.role,
+                provider=target.provider_alias, model_alias=target.model_alias,
+                usage=normalized["usage"], artifact=recorded,
+            )
+            return recorded
+
+        artifact = self.store.atomically(commit_result)
         execution = self._execution_by_external_id(
             task_id, request.invocation_id, required=False
         )
@@ -1747,6 +1768,40 @@ class TruthSliceSupervisor:
             )
         service.attach_verified_snapshot(execution["id"], snapshot, snapshot_artifact)
         return normalized, artifact
+
+    def _announce_cost(
+        self, task_id: str, *, invocation_id: str, role: str, provider: str, model_alias: str,
+        usage: Mapping[str, Any], artifact: Mapping[str, Any],
+    ) -> None:
+        """Append the ``cost_recorded`` event for a provider-reported dollar figure, idempotently.
+
+        Only a figure the provider itself reported, finite and non-negative: never an estimate, never a zero standing
+        in for "unknown". The model is the configured alias (the API's ``model`` is an alias, not a native id).
+        """
+
+        usd = usage.get("cost_usd")
+        if (
+            not usage.get("provider_reported")
+            or isinstance(usd, bool)
+            or not isinstance(usd, (int, float))
+            or not math.isfinite(usd)
+            or usd < 0
+        ):
+            return
+        self.store.append_event_once(
+            task_id=task_id,
+            event_type="cost_recorded",
+            dedup_key=invocation_id,
+            details={
+                "usd": float(usd),
+                "input_tokens": int(usage.get("input_tokens") or 0),
+                "output_tokens": int(usage.get("output_tokens") or 0),
+                "provider": provider,
+                "model": model_alias,
+                "role": role,
+            },
+            evidence=[self._artifact_evidence(artifact, "execution_result")],
+        )
 
     def _configured_retry_history(
         self, task_id: str, execution_id: str

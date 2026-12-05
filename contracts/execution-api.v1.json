@@ -812,9 +812,7 @@
       "properties": {
         "gate": { "type": "string", "minLength": 1 },
         "status": { "type": "string", "enum": ["passed", "failed", "blocked", "not_run"] },
-        "report_sha256": { "$ref": "#/$defs/sha256" },
-        "flaky": { "type": "boolean", "description": "True when the gate passed only after rerunning a failing test (a flaky pass). Optional and additive; absent means no rerun happened." },
-        "attempts": { "type": "integer", "minimum": 1, "description": "How many times the test ran, including reruns." }
+        "report_sha256": { "$ref": "#/$defs/sha256" }
       },
       "additionalProperties": false
     },

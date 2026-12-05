@@ -1290,6 +1290,11 @@ class StateStore:
 
         return self._write(operation)
 
+    def atomically(self, operation: Callable[[], T]) -> T:
+        """Run ``operation`` (store writes) in one transaction: all of its writes commit together or none do."""
+
+        return self._write(lambda conn: operation())
+
     def append_event_once(
         self,
         *,
