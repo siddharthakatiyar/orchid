@@ -19,6 +19,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from config.schema import IntegrationMode
+
 from .context_provider import ContextProviderSettings, parse_context_provider
 
 POLICY_VERSION = 1
@@ -33,6 +35,7 @@ NETWORK_MODES = ("none", "allowlist", "unrestricted")
 _TOP_LEVEL = {
     "policy_version", "allowed_engines", "allowed_providers", "allowed_commands", "test_commands",
     "network", "max_runtime_seconds", "budget", "human_grant_required", "context_provider", "flaky_reruns",
+    "integration_mode",
 }
 
 
@@ -69,6 +72,8 @@ class ProjectPolicy:
     context_provider: ContextProviderSettings | None = None  # opt-in ContextOS retrieval; None = off
     flaky_reruns: int = 0  # reruns of a failing required test before the gate fails; 0 = off (the default)
 
+    integration_mode: IntegrationMode | None = None
+
     def to_document(self) -> dict[str, Any]:
         document = {
             "policy_version": POLICY_VERSION,
@@ -85,6 +90,8 @@ class ProjectPolicy:
             document["context_provider"] = self.context_provider.to_document()
         if self.flaky_reruns:  # absent when off, so existing policy hashes do not change
             document["flaky_reruns"] = self.flaky_reruns
+        if self.integration_mode is not None:
+            document["integration_mode"] = self.integration_mode.value
         return document
 
 MAX_FLAKY_RERUNS = 5  # a hard bound: a failing test is never retried without limit
@@ -202,11 +209,18 @@ def parse_policy(document: Any) -> ProjectPolicy:
     if isinstance(reruns, bool) or not isinstance(reruns, int) or not 0 <= reruns <= MAX_FLAKY_RERUNS:
         errors.append(f"flaky_reruns must be an integer in [0, {MAX_FLAKY_RERUNS}]")
         reruns = 0
+    integration_mode = None
+    if "integration_mode" in document:
+        try:
+            integration_mode = IntegrationMode(document["integration_mode"])
+        except (TypeError, ValueError):
+            errors.append("integration_mode must be local_ff or pull_request")
     if errors:
         raise PolicyError(errors)
     return ProjectPolicy(
         tuple(engines), tuple(providers), commands, tests,
         NetworkPolicy(mode, tuple(allowlist)), int(runtime), budget, frozenset(grants), context_provider, reruns,
+        integration_mode,
     )
 
 

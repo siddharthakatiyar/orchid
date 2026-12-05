@@ -17,7 +17,7 @@ Before the task selection below, every pass runs the **wait reconcile** (next se
    - it is in `DRAFT`, `READY`, `RUNNING`, `SELF_TEST`, `REVIEW` or `INTEGRATION` and is **not paused**, or
    - it has a **pending cancellation** (also when paused, as the supervisor honours cancel while paused), or
    - it is not paused and has a **pending revision** (`DONE` / `BLOCKED` / `ESCALATED` → `READY`), or
-   - it is not paused and has a **pending retry** (`BLOCKED` / `RETRYABLE` → `READY`, the `retry` action).
+   - it is not paused and has a **pending retry** (the `retry` action).
 2. Builds the ticket (`ticket_for`): the submission's `task` plus the server-owned fields (id, project, mirror path,
    branch, base sha, retry budget).
 3. Builds the project's supervisor with `service.build_supervisor(ctx, project_id, repo_path, **options)` on **every**
@@ -63,9 +63,10 @@ became RETRYABLE (15 s, 30 s, 60 s ... capped at 5 min) the loop moves it `RETRY
 `POST /v1/tasks/{id}/actions {"action": "retry"[, "reason": "..."]}` is intake, like `cancel` and `revise`. For a
 `BLOCKED` or `RETRYABLE` task it writes a `pending` row (migration `0007`, table `task_retries`) and a `retry_requested`
 event and answers `accepted: true, status: "pending"` with the task state unchanged. The supervisor reconciles it at the
-start of its next pass (`reconcile_retries`): `BLOCKED|RETRYABLE → READY` (legal edges only; an owner retry skips the
-automatic backoff), `applied`, or `refused` with a `retry_refused` event (the task moved first, or a review-only
-continuation forbids writer scheduling). Any other state is refused at intake (`accepted: false`, nothing recorded); a second
+start of its next pass (`reconcile_retries`). An applied owner retry skips automatic backoff and moves the task to
+`READY`. If [pull request publication](EXECUTION_API.md#pull-request-integration) failed, the task resumes at
+`INTEGRATION`. A retry produces a `retry_refused` event if the task moved first or a review-only continuation
+forbids writer scheduling. Any other state is refused at intake (`accepted: false`, nothing recorded); a second
 retry while one is pending is refused; the same key replays the same result, a different body under it is a 409. A paused
 task keeps its retry pending. The retry budget is **not** reset (`revise` does that); the task keeps the attempts it has.
 The action needs the loop (or any supervisor run) to take effect.
@@ -80,7 +81,7 @@ Everything below is expressed with existing `execution-api.v1` event types and o
 | resumed after the reset | `state_changed` `PROVIDER_WAIT → READY`, `reason: "provider_ready"` |
 | escalated after the bounds | `blocked` with `reason: "provider_wait_exhausted: ..."` and `reason_code: "provider_wait_exhausted"` |
 | automatic retry | `state_changed` `RETRYABLE → READY`, `reason: "automatic retry"` |
-| owner retry | `state_changed` (`retry requested: ...`), then `READY` with `reason: "operator retry"`; `retry refused: ...` when refused |
+| owner retry | `state_changed` (`retry requested: ...`), then `READY` or `INTEGRATION` with `reason: "operator retry"`; `retry refused: ...` when refused |
 
 The journal also carries the detailed `provider_wait` and `provider_ready` events (provider, account, status, limit kind,
 `retry_at`, `next_probe_at`); they have no contract form and stay internal.

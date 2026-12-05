@@ -9,7 +9,7 @@ from typing import Any, Mapping
 
 from contracts import CancellationToken
 from execution.process import LocalProcessRunner, ProcessState
-from git.worktree import WorktreeManager
+from git.worktree import WorktreeManager, WorktreeRecord
 from state import StateStore
 
 from .verification import DeterministicVerifier
@@ -59,20 +59,7 @@ class DeterministicIntegrator:
             )
         self.store.acquire_integration_lock(task_id, execution_id)
         try:
-            record = self.worktrees.create_execution_worktree(
-                task_id=task_id,
-                execution_id=execution_id,
-                role="integration",
-                base_sha=candidate_sha,
-            )
-            self.store.record_worktree(
-                execution_id=execution_id,
-                task_id=task_id,
-                role="integration",
-                branch=record.branch,
-                path=str(record.path),
-                base_sha=record.base_sha,
-            )
+            record = self.prepare_worktree(task_id, execution_id, candidate_sha)
             current_default = self._git(
                 self.worktrees.repo_path,
                 "rev-parse",
@@ -279,6 +266,23 @@ class DeterministicIntegrator:
             )
         finally:
             self.store.release_integration_lock(task_id, execution_id)
+
+    def prepare_worktree(self, task_id: str, execution_id: str, candidate_sha: str) -> WorktreeRecord:
+        record = self.worktrees.create_execution_worktree(
+            task_id=task_id,
+            execution_id=execution_id,
+            role="integration",
+            base_sha=candidate_sha,
+        )
+        self.store.record_worktree(
+            execution_id=execution_id,
+            task_id=task_id,
+            role="integration",
+            branch=record.branch,
+            path=str(record.path),
+            base_sha=record.base_sha,
+        )
+        return record
 
     def _record(
         self,

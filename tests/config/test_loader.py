@@ -60,6 +60,20 @@ def test_committed_base_loads():
     assert set(loaded.config.projects.entries) == {"truth-slice-demo"}
 
 
+def test_pull_request_mode_is_per_project(tmp_path):
+    raw = load_yaml_primitives(BASE)
+    raw["projects"]["entries"]["truth-slice-demo"]["integration_mode"] = "pull_request"
+    path = _write(tmp_path / "control-plane.yaml", json.dumps(raw))
+    projects = load_configuration(path, environment={}, runtime_override_path=None).config.projects
+    assert projects.entries["truth-slice-demo"].integration_mode.value == "pull_request"
+    assert projects.defaults.integration_mode.value == "local_ff"
+
+    raw["projects"]["defaults"]["integration_mode"] = "pull_request"
+    _write(path, json.dumps(raw))
+    with pytest.raises(ConfigError, match="pull_request must be enabled per project"):
+        load_configuration(path, environment={}, runtime_override_path=None)
+
+
 @pytest.mark.parametrize("profile", PROFILES)
 def test_every_committed_profile_loads(profile):
     loaded = load_configuration(BASE, profile_name=profile, environment={}, runtime_override_path=None)
