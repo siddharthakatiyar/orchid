@@ -17,7 +17,7 @@ from providers.t3_approvals import ApprovalVerdict, PolicyApprovalGate, build_qu
 from state.store import StateStore
 
 ALLOWED = ["git status", "git diff", "git log", "git show", "git add", "git commit", "git rev-parse", "ls", "cat",
-           "head", "grep", "rg", "find", "python3 -m pytest"]
+           "head", "grep", "rg", "find", "wc", "du", "file", "tree", "python3 -m pytest"]
 TESTS = ["pytest -q", "uv run --frozen python -m pytest"]
 
 
@@ -52,6 +52,15 @@ ACCEPTED = [
     "pytest -q tests", "uv run --frozen python -m pytest -q",
     "ls", "ls src", "ls -la src", "cat src/app.py", "head -n 5 src/app.py", "grep -rn needle src", "grep needle",
     "grep -e /pattern/ src", "rg -n needle src", "find src -name '*.py'",
+    # option values are told apart from paths per tool
+    "grep -rn pat src", "grep -r pat", "grep -A3 pat file", "grep -A 3 pat src", "grep -C 3 pat src", "grep -drecurse pat",
+    "grep -e'a/b' src", "grep -e /usr src", "grep --include='*.py' -rn pat .", "grep -ie pat src",
+    "rg -n pat", "rg -tpy pat", "rg -t py pat src", "rg -C3 pat src", "rg -g '/vendor/**' pat", "rg --glob=/x pat",
+    "rg -g '!../x' pat src", "rg -r /repl pat src", "rg --pre-glob '*.pdf' pat", "rg --files src",
+    "find . -name '*.py'", "find src -type f", "find -s . -name x", "find -H src -type f", "find -E . -regex '.*py'",
+    "find -f src -name x", "find . -newermt 2024-01-01", "find . -newer src",
+    "du -sh .", "du -d 1 src", "wc -l src/app.py", "file src/app.py", "file -b src/app.py", "tree -L 2", "tree src",
+    "ls -lR src",
 ]
 
 
@@ -92,6 +101,20 @@ REFUSED_OPTIONS = [
     "uv run --frozen python -m pytest -p evil", "pytest -q -p evil",
     # file readers' own exec/write options
     "rg --pre sh needle", "rg --pre=sh needle", "find . -exec cat {} +", "find src -delete", "find . -fprint /tmp/x",
+    "rg --hostname-bin=sh needle",
+    # pytest: argparse expands any whole argument starting with "@", option values included
+    "python3 -m pytest -q -k @args2.txt test_a.py", "python3 -m pytest -m @x", "python3 -m pytest -W @x",
+    "python3 -m pytest -r @x", "python3 -m pytest --junitxml @x", "python3 -m pytest --junitxml=@x",
+    "python3 -m pytest -- @x",
+    # options that read the list of files to open from a file
+    "wc --files0-from=list", "wc --files0-from list", "wc --files0=list", "du --files0-from=list", "file -f list",
+    "file -bf list", "file --files-from list", "file --fi=list", "tree --fromfile list",
+    # recursion that follows symbolic links out of the worktree
+    "grep -R pat .", "grep -rR pat .", "grep --dereference-recursive pat .", "grep --deref pat .", "grep -S -r pat .",
+    "rg -L pat", "rg -nL pat", "rg --follow pat", "find -L .", "find -HL .", "find . -follow", "find -follow .",
+    "du -L .", "du -sL .", "du --dereference .", "tree -l", "ls -RL", "ls --dereference -R",
+    # tree writing files or re-running itself through a shell
+    "tree -o out", "tree -oout", "tree -no out", "tree --output out", "tree -R",
 ]
 
 
@@ -113,6 +136,16 @@ REFUSED_PATHS = [
     "python3 -m pytest /tmp/tests", "python3 -m pytest ../other/tests", "python3 -m pytest ../x.py::test",
     "python3 -m pytest --basetemp=/tmp/x", "python3 -m pytest --basetemp /tmp/x", "python3 -m pytest --junitxml=/tmp/j.xml",
     "python3 -m pytest --log-file ~/log", "python3 -m pytest --debug=/tmp/d.log", "python3 -m pytest -- /etc",
+    # a value-taking grep/rg option no longer passes for -e and swallows the path after it
+    "grep root -drecurse /etc/passwd", "grep -drecurse root /etc/passwd", "grep root -mone /etc/passwd",
+    "grep root -Dskip /etc/passwd", "grep --context 3 /etc/passwd", "grep --reg root /etc/passwd",
+    "grep pat src -e x /etc", "rg root -tmake /etc/passwd", "rg -tmake root /etc/passwd",
+    "rg root -Tmake /etc", "rg -f /etc/patterns src", "rg --ignore-file /etc/ign pat", "grep --exclude-from=/etc/x pat",
+    # find: starting points after leading options (BSD -E -X -d -s -x, -f <path>; GNU -O<level>, -D <opts>)
+    "find -s /etc -maxdepth 0", "find -E /etc", "find -X /etc", "find -d /etc", "find -x /etc", "find -sx /etc",
+    "find -f /etc", "find -f/etc", "find -sf /etc .", "find -O3 /etc", "find -D tree /etc",
+    "find -H -s /etc", "find -- /etc", "find . /etc -name x", "find . -samefile /etc/passwd",
+    "find . -newermm /etc/passwd",
 ]
 
 

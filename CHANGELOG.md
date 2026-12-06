@@ -216,8 +216,13 @@ code.
   exact option spellings for `status`, `diff`, `log`, `show`, `add`, `commit` and `rev-parse` (abbreviations such as
   `--outp` are not on it) and refuses every global option except `--no-pager`/`-P` and a few pathspec/locking flags;
   pytest uses a denylist (`-p` except `-p no:<name>`, `-c`, `-o`, `--rootdir`, `--confcutdir`, `--pyargs`, `--pdbcls`,
-  `@argsfile`, module-importing `-W` categories, and file-writing options outside the worktree); file readers (`ls`,
-  `cat`, `head`, `grep`, `rg`, `find`, ...) refuse paths outside the worktree, `rg --pre` and `find -exec`/`-delete`.
+  any `@file` argument including option values such as `-k @args`, module-importing `-W` categories, and file-writing
+  options outside the worktree); file readers (`ls`, `cat`, `head`, `grep`, `rg`, `find`, ...) refuse paths outside
+  the worktree, `rg --pre`/`--hostname-bin`, `find -exec`/`-delete`, list-file options (`--files0-from`, `file -f`,
+  `tree --fromfile`), symlink-following recursion (`grep -R`, `rg -L`, `find -L`/`-follow`, `du -L`, `tree -l`,
+  `ls -L`) and `tree -o`/`-R`. grep and rg value-taking options are modelled per tool, so `-drecurse` or `-tmake` no
+  longer pass for `-e` and hide the path after them, and find's leading options (`-s`, `-E`, `-f <path>`, `-O3`, ...)
+  no longer hide the starting points.
   The T3 approval gate passes the attempt worktree, so symlink escapes are caught there; verification test commands
   are checked lexically. New reason codes: `command_option_not_allowed`, `command_path_outside_worktree`. A risky
   option written into the policy entry itself still matches as written. Other commands keep prefix matching.

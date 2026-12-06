@@ -18,13 +18,16 @@ Per command:
 * ``pytest`` (``pytest``, ``py.test``, ``python[3[.N]] -m pytest``, ``uv run ... pytest``): a **denylist**, because
   installed plugins add options an allowlist cannot know. Refused: ``-p <name>`` (``-p no:<name>`` only disables a
   plugin and stays allowed), ``-c``/``--config-file``/``--inifile``, ``-o``/``--override-ini``, ``--rootdir``,
-  ``--confcutdir``, ``--pyargs``, ``--pdbcls``, ``@argsfile``, a ``-W`` category naming a module (``mod.Warning``
+  ``--confcutdir``, ``--pyargs``, ``--pdbcls``, any ``@argsfile`` argument (option values too), a ``-W`` category naming a module (``mod.Warning``
   imports ``mod``), and file-writing options (``--basetemp``, ``--junitxml``, ``--log-file``, ...) whose path is outside
   the worktree. Long names are matched by prefix as well (``--confc``), and short clusters are expanded (``-qpfoo``).
   Positional test paths (``tests/x.py::name``) must be inside the worktree.
 * file readers (``ls``, ``cat``, ``head``, ``tail``, ``wc``, ``stat``, ``file``, ``nl``, ``du``, ``tree``, ``grep``,
   ``egrep``, ``fgrep``, ``rg``, ``find``): every path-like argument and option value must resolve inside the worktree;
-  ``rg --pre`` and ``find -exec``/``-ok``/``-delete``/``-fprint``/``-fls`` are refused.
+  value-taking options are modelled per tool (grep/rg clusters, find's leading options) so a value never hides a path.
+  Refused: ``rg --pre``/``--hostname-bin``, ``find -exec``/``-ok``/``-delete``/``-fprint``/``-fls``, options that read
+  the file list from a file (``--files0-from``, ``file -f``, ``tree --fromfile``), recursion through symbolic links
+  (``grep -R``, ``rg -L``, ``find -L``/``-follow``, ``du -L``, ``tree -l``, ``ls -L``) and ``tree -o``/``-R``.
 
 Anything else (an owner-written entry such as ``make test`` or ``ruff check``) is matched by prefix only, as before.
 
@@ -38,7 +41,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 OPTION_NOT_ALLOWED = "command_option_not_allowed"
@@ -337,15 +340,18 @@ def _long_hits(name: str, names: Sequence[str]) -> str | None:
 
 
 def _pytest_violations(argv: Sequence[str], start: int, worktree: Path | None) -> list[Violation]:
-    found: list[Violation] = []
+    # argparse expands every whole argument that starts with "@" into the lines of that file before parsing, whatever
+    # its position: an option value (-k @args), a test path, or a token after "--". "--opt=@file" is refused as well.
+    found = [Violation(j, OPTION_NOT_ALLOWED) for j in range(start, len(argv))
+             if argv[j].startswith("@") or (argv[j].startswith("-") and "=@" in argv[j])]
     j, n, options_done = start, len(argv), False
     while j < n:
         token = argv[j]
-        if options_done or token == "-" or not token.startswith(("-", "@")):
+        if token.startswith("@"):
+            pass  # refused above
+        elif options_done or token == "-" or not token.startswith("-"):
             if path_outside(token.split("::", 1)[0], worktree):
                 found.append(Violation(j, PATH_OUTSIDE_WORKTREE))
-        elif token.startswith("@"):
-            found.append(Violation(j, OPTION_NOT_ALLOWED))  # argparse reads more arguments from this file
         elif token == "--":
             options_done = True
         elif token.startswith("--"):
@@ -408,71 +414,181 @@ def _pytest_start(argv: Sequence[str]) -> int | None:
 # --- file readers -----------------------------------------------------------------------------
 
 _READERS = frozenset({"ls", "cat", "head", "tail", "wc", "stat", "file", "nl", "du", "tree"})
-_GREPS = frozenset({"grep", "egrep", "fgrep", "rg"})
-_FIND_DENY = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"})
-_FIND_PATH_ARGS = frozenset({"-files0-from", "-newer", "-anewer", "-cnewer", "-samefile"})
 
 
-def _reader_violations(argv: Sequence[str], worktree: Path | None, *, pattern_slot: bool) -> list[Violation]:
-    """Every path-like argument and option value of a reading command must be inside the worktree. For grep-like
-    commands the first positional is the pattern unless one is given by -e/-f (or rg --files lists instead), and the
-    token after ``-e``/``--regexp`` is a pattern."""
+@dataclass(frozen=True)
+class _ToolRules:
+    """How one file reader's options are spelled. A value-taking short letter takes the rest of its cluster, or the next
+    token when it is last (``-A3``, ``-A 3``, ``-drecurse``). Long options take a separate value only when listed in
+    ``long_values`` by exact name: guessing that an option takes a value when it does not would hide the next token
+    (a path) as that value, so an unknown option is read as a flag and its value, if any, is checked like a path."""
+
+    short_values: str = ""
+    long_values: frozenset[str] = frozenset()
+    refused_short: str = ""  # letters refused wherever they appear before a value-taking letter
+    refused_long: Mapping[str, int] = field(default_factory=dict)  # name -> shortest abbreviation getopt would accept
+    unchecked: frozenset[str] = frozenset()  # option values that are patterns, globs or text, never read as paths
+    pattern_options: frozenset[str] = frozenset()  # options that supply the pattern: no positional pattern then
+    pattern_slot: bool = False  # the first positional is the pattern unless a pattern option is given
+    precise: bool = False  # option grammar modelled fully; otherwise short clusters are also scanned for attached paths
+
+
+def _rules(short_values: str = "", long_values: str = "", refused_short: str = "", refused_long: Mapping[str, int] | None = None,
+           unchecked: str = "", pattern_options: str = "", **kwargs: bool) -> _ToolRules:
+    return _ToolRules(short_values, frozenset(long_values.split()), refused_short, dict(refused_long or {}),
+                      frozenset(unchecked.split()), frozenset(pattern_options.split()), **kwargs)
+
+
+# grep: the value-taking options GNU and BSD grep share (-A -B -C -D -d -e -f -m). --context takes a separate value in GNU
+# grep but only ``--context=N`` in BSD grep, so it is read as a flag. -R (GNU) and -S (BSD) make recursion follow
+# symbolic links out of the worktree; -r stays allowed.
+_GREP_RULES = _rules(
+    short_values="ABCDdefm",
+    long_values="after-context before-context devices directories regexp file max-count exclude exclude-dir "
+                "exclude-from include include-dir binary-files group-separator",
+    refused_short="RS",
+    refused_long={"dereference-recursive": 3},
+    unchecked="e regexp include exclude exclude-dir include-dir binary-files group-separator devices directories",
+    pattern_options="e f regexp file",
+    pattern_slot=True, precise=True,
+)
+# ripgrep (exact long names, no abbreviations). -L/--follow follows symbolic links; --pre and --hostname-bin run programs.
+_RG_RULES = _rules(
+    short_values="ABCdEefgjMmrtT",
+    long_values="regexp file encoding max-count threads glob iglob max-depth maxdepth type type-not after-context "
+                "before-context context max-columns replace pre pre-glob dfa-size-limit engine regex-size-limit "
+                "ignore-file max-filesize type-add type-clear color colors context-separator field-context-separator "
+                "field-match-separator hostname-bin hyperlink-format path-separator sort sortr generate",
+    refused_short="L",
+    refused_long={"follow": 6, "pre": 3, "hostname-bin": 12},
+    unchecked="e regexp g glob iglob pre-glob r replace t type T type-not type-add type-clear colors context-separator "
+              "field-context-separator field-match-separator path-separator hyperlink-format engine sort sortr color "
+              "encoding E generate",
+    pattern_options="e f regexp file files type-list",
+    pattern_slot=True, precise=True,
+)
+_READER_RULES: dict[str, _ToolRules] = {
+    # -L with -R lists directories through symbolic links out of the worktree.
+    "ls": _rules(short_values="ITw", refused_short="L", refused_long={"dereference": 11}),
+    # --files0-from reads the list of files to open from a file (or stdin), so those names are never seen here.
+    "wc": _rules(refused_long={"files0-from": 1}),
+    "du": _rules(short_values="BdItX", refused_short="L", refused_long={"files0-from": 1, "dereference": 11}),
+    "file": _rules(short_values="eFfmP", refused_short="f", refused_long={"files-from": 2}),
+    # -l follows symbolic links; -o/--output writes a file; -R re-runs tree through a shell per directory;
+    # --fromfile reads the listing from files.
+    "tree": _rules(short_values="LPIoHT", refused_short="loR", refused_long={"fromfile": 8, "output": 8}),
+}
+_GENERIC_RULES = _ToolRules()
+
+
+def _long_refused(name: str, refused: Mapping[str, int]) -> bool:
+    return any(name == full or (len(name) >= shortest and full.startswith(name)) for full, shortest in refused.items())
+
+
+def _reader_violations(argv: Sequence[str], worktree: Path | None, rules: _ToolRules) -> list[Violation]:
+    """Every path-like argument and option value of a reading command must be inside the worktree. For grep and rg the
+    first positional is the pattern unless a pattern option (-e, -f, rg --files, ...) is given anywhere: both tools
+    permute arguments, so a later option still changes how an earlier positional is read."""
 
     found: list[Violation] = []
-    name = os.path.basename(argv[0])
-    if pattern_slot:
-        for token in argv[1:]:
-            if token == "--":
-                break
-            head = token[2:].partition("=")[0] if token.startswith("--") else ""
-            if (token.startswith("--") and head in ("regexp", "file", "files", "type-list")) or (
-                token.startswith("-") and not token.startswith("--") and ("e" in token[1:] or "f" in token[1:])
-            ):
-                pattern_slot = False
-                break
-    options_done, pattern_next = False, False
-    for j in range(1, len(argv)):
+    positionals: list[int] = []
+    explicit_pattern = False
+    j, n, options_done = 1, len(argv), False
+
+    def value(origin: int, option: str, text: str) -> None:
+        if option not in rules.unchecked and path_outside(text, worktree):
+            found.append(Violation(origin, PATH_OUTSIDE_WORKTREE))
+
+    while j < n:
         token = argv[j]
-        if pattern_next:
-            pattern_next = False  # the value of -e/--regexp: a pattern, not a path
-            continue
         if options_done or token == "-" or not token.startswith("-"):
-            if pattern_slot:
-                pattern_slot = False
-                continue
-            if path_outside(token, worktree):
-                found.append(Violation(j, PATH_OUTSIDE_WORKTREE))
+            positionals.append(j)
         elif token == "--":
             options_done = True
-        elif name in _GREPS and (token == "--regexp" or (not token.startswith("--") and token.endswith("e"))):
-            pattern_next = True
-            if _cluster_outside(token, worktree):
-                found.append(Violation(j, PATH_OUTSIDE_WORKTREE))
         elif token.startswith("--"):
             option, eq, attached = token[2:].partition("=")
-            if name == "rg" and option == "pre":
-                found.append(Violation(j, OPTION_NOT_ALLOWED))  # runs a preprocessor program per file
-            elif eq and path_outside(attached, worktree):
-                found.append(Violation(j, PATH_OUTSIDE_WORKTREE))
-        elif _cluster_outside(token, worktree):
-            found.append(Violation(j, PATH_OUTSIDE_WORKTREE))
-    return found
+            if _long_refused(option, rules.refused_long):
+                found.append(Violation(j, OPTION_NOT_ALLOWED))
+            if option in rules.pattern_options or (rules is _GREP_RULES and option and (
+                    "regexp".startswith(option) or "file".startswith(option))):
+                explicit_pattern = True  # getopt also accepts --reg / --fil abbreviations
+            if eq:
+                value(j, option, attached)
+            elif option in rules.long_values and j + 1 < n:
+                j += 1
+                value(j - 1, option, argv[j])
+        else:
+            origin = j
+            for k in range(1, len(token)):
+                letter = token[k]
+                if letter in rules.refused_short:
+                    found.append(Violation(origin, OPTION_NOT_ALLOWED))
+                if letter in rules.pattern_options:
+                    explicit_pattern = True
+                if letter in rules.short_values:
+                    if not rules.precise and _cluster_outside(token, worktree):
+                        found.append(Violation(origin, PATH_OUTSIDE_WORKTREE))
+                    elif k + 1 < len(token):
+                        value(origin, letter, token[k + 1:])
+                    elif j + 1 < n:
+                        j += 1
+                        value(origin, letter, argv[j])
+                    break
+            else:
+                if _cluster_outside(token, worktree):
+                    found.append(Violation(origin, PATH_OUTSIDE_WORKTREE))
+        j += 1
+    if rules.pattern_slot and not explicit_pattern:
+        positionals = positionals[1:]
+    found.extend(Violation(p, PATH_OUTSIDE_WORKTREE) for p in positionals if path_outside(argv[p], worktree))
+    return sorted(found, key=lambda v: v.index)
+
+
+# find. Leading options before the starting points: GNU -H -P, -D <debug>, -O<level>; BSD -E -H -P -X -d -s -x (a getopt
+# cluster) and -f <path>, which names one more starting point. -L and -follow follow symbolic links out of the worktree.
+_FIND_DENY = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
+                        "-follow", "-files0-from"})
+_FIND_LEADING = re.compile(r"-[EHLPXdsx]*(?:f.*)?")
+_FIND_REFERENCE = re.compile(r"-(?:[ac]?newer|newer[aBcm][aBcmt]?|samefile)")  # the next token names a file
 
 
 def _find_violations(argv: Sequence[str], worktree: Path | None) -> list[Violation]:
     found: list[Violation] = []
-    expression = False
-    for j in range(1, len(argv)):
+    j, n = 1, len(argv)
+    while j < n:  # leading options
+        token = argv[j]
+        if token == "--":
+            j += 1
+            break
+        if token == "-D":
+            j += 2
+        elif re.fullmatch(r"-O\d*", token):
+            j += 1
+        elif len(token) > 1 and token not in _FIND_DENY and _FIND_LEADING.fullmatch(token):
+            origin = j
+            for k in range(1, len(token)):
+                if token[k] == "L":
+                    found.append(Violation(origin, OPTION_NOT_ALLOWED))
+                elif token[k] == "f":
+                    text = token[k + 1:]
+                    if not text and j + 1 < n:
+                        j += 1
+                        text = argv[j]
+                    if path_outside(text, worktree):
+                        found.append(Violation(origin, PATH_OUTSIDE_WORKTREE))
+                    break
+            j += 1
+        else:
+            break
+    while j < n and not ((argv[j].startswith("-") and argv[j] != "-") or argv[j] in ("(", "!", ")", ",")):
+        if path_outside(argv[j], worktree):  # a starting point
+            found.append(Violation(j, PATH_OUTSIDE_WORKTREE))
+        j += 1
+    for j in range(j, n):  # the expression
         token = argv[j]
         if token in _FIND_DENY:
             found.append(Violation(j, OPTION_NOT_ALLOWED))
-        elif not expression and token in ("-H", "-L", "-P"):
-            continue
-        elif expression or token.startswith(("-", "(", "!", ")")):
-            expression = True
-            if argv[j - 1] in _FIND_PATH_ARGS and path_outside(token, worktree):
-                found.append(Violation(j, PATH_OUTSIDE_WORKTREE))
-        elif path_outside(token, worktree):
+        elif _FIND_REFERENCE.fullmatch(argv[j - 1]) and path_outside(token, worktree):
             found.append(Violation(j, PATH_OUTSIDE_WORKTREE))
     return found
 
@@ -494,9 +610,11 @@ def argument_violations(argv: Sequence[str], worktree: Path | None = None) -> li
     if start is not None:
         return _pytest_violations(argv, start, worktree)
     if name in _READERS:
-        return _reader_violations(argv, worktree, pattern_slot=False)
-    if name in _GREPS:
-        return _reader_violations(argv, worktree, pattern_slot=True)
+        return _reader_violations(argv, worktree, _READER_RULES.get(name, _GENERIC_RULES))
+    if name in ("grep", "egrep", "fgrep"):
+        return _reader_violations(argv, worktree, _GREP_RULES)
+    if name == "rg":
+        return _reader_violations(argv, worktree, _RG_RULES)
     if name == "find":
         return _find_violations(argv, worktree)
     return []
