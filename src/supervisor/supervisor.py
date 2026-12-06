@@ -42,6 +42,7 @@ from contracts import (
     validate_task_contract,
     validate_task_repository,
     validate_worker_output,
+    worker_report_relative_path,
 )
 from contracts.limits import LimitKind, LimitSignal
 from execution.process import LocalProcessRunner
@@ -1449,7 +1450,7 @@ class TruthSliceSupervisor:
             f"invoke-{execution_id}",
             worker,
             provider,
-            output_path=worktree / task["required_report"]["relative_path"],
+            output_path=worktree / worker_report_relative_path(task, role),
         )
 
     def _worker_input(
@@ -1505,7 +1506,8 @@ class TruthSliceSupervisor:
         service = self.configured_execution
         assert service is not None
         task_id = str(task["task_id"])
-        output_path = worktree / task["required_report"]["relative_path"]
+        # A review checkout is read-only except ``.orchid/``: its report is written there, never at the ticket's path.
+        output_path = worktree / worker_report_relative_path(task, role)
         artifacts = self.store.list_artifacts(task_id)
         result_artifacts = [
             artifact

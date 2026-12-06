@@ -65,6 +65,26 @@ def path_matches(path: str, patterns: list[str] | tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatchcase(normalized, pattern) for pattern in patterns)
 
 
+# The one part of a review checkout that stays writable: ``WorktreeManager.make_execution_read_only`` skips it and the
+# supervisor creates it (0700) before the checkout is made read-only.
+REVIEW_WRITABLE_DIR = ".orchid"
+REVIEW_REPORT_RELATIVE_PATH = f"{REVIEW_WRITABLE_DIR}/worker-output.json"
+
+
+def worker_report_relative_path(task: Mapping[str, Any], role: str) -> str:
+    """Where, relative to the attempt worktree, the worker report of ``role`` is written.
+
+    Implementation and revision write ``required_report.relative_path``. A review checkout is read-only except
+    ``.orchid/``, so a review report goes there: the ticket's path when it already lies under ``.orchid/``, else
+    ``.orchid/worker-output.json``. A review report is never committed, so its location is the control plane's choice.
+    """
+
+    relative = str(task["required_report"]["relative_path"])
+    if role != "review" or PurePosixPath(relative).parts[:1] == (REVIEW_WRITABLE_DIR,):
+        return relative
+    return REVIEW_REPORT_RELATIVE_PATH
+
+
 def validate_task_contract(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Return a detached JSON-compatible task after validating all frozen fields."""
 

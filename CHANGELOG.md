@@ -197,6 +197,15 @@ code.
 
 ### Fixed
 
+- Review reports go to the review checkout's writable `.orchid/` (the ticket's `required_report` path when it is already
+  under `.orchid/`, else `.orchid/worker-output.json`), for every provider. A ticket whose report path is outside `.orchid/`
+  (e.g. `var/reports/<task>.json`) made the T3 reviewer fail with `t3_adapter_error`: the read-only review checkout cannot
+  create it. The T3 engine now names a report location it cannot write (`t3_output_unwritable`, `output_error=EACCES`) and
+  records an unexpected exception's type and Orchid code location (`exception_type`, `exception_at`, never its message) in
+  `failure_detail` and a warning log line. The T3 review prompt carries the control plane's required-test results
+  (`trusted_checks`), tells the reviewer not to rerun tests (T3 runs Codex in `approval-required` mode under a `readOnly`
+  sandbox that cannot write temporary files) and not to report `blocked` for that, drops the commit rules, and suggests
+  inspection commands the shell-wrapper rule accepts (`git log <base>..<candidate>`, `git show --stat`, no `%` formats).
 - Read-only review output that names the candidate's files or commit is
   rejected instead of accepted as approval
   (`docs/PHASE2D4_1_READ_ONLY_REVIEW_CONTRACT_REPORT.md`,
