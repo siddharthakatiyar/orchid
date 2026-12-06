@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -106,6 +107,15 @@ def _derived_id(base: str, suffix: str) -> str:
     if len(base) + len(suffix) <= _MAX_ID:
         return base + suffix
     return f"{base[:_MAX_ID - len(suffix) - 17]}.{_digest(base)[:16]}{suffix}"
+
+
+_SEND_COUNTER = itertools.count(1)
+
+
+def _fresh_suffix() -> str:
+    """Unique per send even when two sends share a clock tick (coarse or frozen clocks)."""
+
+    return f"{time.time_ns()}-{next(_SEND_COUNTER)}"
 
 
 def _previously_rejected(error: T3Error) -> bool:
@@ -717,7 +727,7 @@ class T3ThreadAdapter:
         """``thread.stop``: False when T3 refused it; only the thread's own later state says whether it stopped."""
 
         # A fresh commandId per send: a refused stop leaves a ``rejected`` receipt its id could never get past.
-        payload = thread_stop_payload(command_id=_derived_id(state.command_id, f"-tstop-{time.time_ns()}"), thread_id=thread_id)
+        payload = thread_stop_payload(command_id=_derived_id(state.command_id, f"-tstop-{_fresh_suffix()}"), thread_id=thread_id)
         try:
             await client.call(METHOD_DISPATCH_COMMAND, payload)
         except T3Error as error:
@@ -732,7 +742,7 @@ class T3ThreadAdapter:
         "not interruptible"); only the thread's own later state says whether it stopped."""
 
         run_id = str(run.get("id"))
-        command_id = _derived_id(state.command_id, f"-stop-{time.time_ns()}")  # fresh per send, as for ``thread.stop``
+        command_id = _derived_id(state.command_id, f"-stop-{_fresh_suffix()}")  # fresh per send, as for ``thread.stop``
         if run.get("status") == "queued":
             payload = queued_run_cancel_payload(command_id=command_id, thread_id=thread_id, run_id=run_id)
         else:

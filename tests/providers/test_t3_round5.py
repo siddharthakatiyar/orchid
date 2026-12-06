@@ -257,3 +257,24 @@ def test_idle_compaction_on_another_enabled_instance_is_refused(tmp_path):
         )
         assert server.launches == []
     assert raw.adapter_status is AdapterStatus.MISCONFIGURED and raw.safe_error_code == "t3_idle_compaction_enabled"
+
+
+def test_failure_tags_read_the_defect_name_t3_0_1_15_wraps_dispatch_errors_in():
+    """0.1.15 wraps every dispatchCommand failure in OrchestrationV2DispatchCommandError; the real error is a Defect
+    cause encoded with ``name``. Rotation keys off that name, so it must be read (shape from the bundled server)."""
+
+    from providers.t3_adapter import _previously_rejected
+    from providers.t3_client import T3Error, _failure_tags
+
+    frame = {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": {
+        "_tag": "OrchestrationV2DispatchCommandError", "commandId": "exec-1-message", "commandType": "message.dispatch",
+        "message": "Command exec-1-message was previously rejected: Previously rejected.",
+        "detail": "Command exec-1-message was previously rejected: Previously rejected.",
+        "cause": {"name": "OrchestratorCommandPreviouslyRejectedError",
+                  "message": "Command exec-1-message was previously rejected: Previously rejected."}}}]}
+    tags = _failure_tags(frame)
+    assert tags == "Failure>Fail>OrchestrationV2DispatchCommandError>OrchestratorCommandPreviouslyRejectedError"
+    assert _previously_rejected(T3Error("t3_call_failed", tags))
+    # a name that is not a safe identifier is never carried into the detail
+    frame["cause"][0]["error"]["cause"]["name"] = "bad name; rm -rf"
+    assert "bad" not in (_failure_tags(frame) or "")

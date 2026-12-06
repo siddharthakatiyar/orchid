@@ -167,6 +167,17 @@ def _takes_feedback(request: dict[str, Any] | None, payload: dict[str, Any]) -> 
 _TERMINAL = ("completed", "failed", "cancelled", "interrupted", "rolled_back")
 
 
+def dispatch_failure(request_id: str, payload: dict[str, Any], name: str) -> dict[str, Any]:
+    """The Exit frame T3 0.1.15 sends when ``orchestration.dispatchCommand`` fails: the server error is wrapped in
+    ``OrchestrationV2DispatchCommandError`` and travels as its ``cause``, a Defect encoded with ``name`` (not ``_tag``)."""
+
+    message = f"Command {payload.get('commandId')} failed: {name}"
+    return {"_tag": "Exit", "requestId": request_id, "exit": {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": {
+        "_tag": "OrchestrationV2DispatchCommandError", "commandId": payload.get("commandId"),
+        "commandType": payload.get("type"), "message": message, "detail": message,
+        "cause": {"name": name, "message": message}}}]}}
+
+
 class FakeT3Server:
     def __init__(
         self,
@@ -325,8 +336,7 @@ class FakeT3Server:
         """A command refused while it was dispatched: T3 commits a ``rejected`` receipt for its commandId first."""
 
         self.receipts.setdefault(payload["commandId"], ("rejected", None))
-        await self._send(connection, {"_tag": "Exit", "requestId": request_id, "exit": {
-            "_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"_tag": tag}}]}})
+        await self._send(connection, dispatch_failure(request_id, payload, tag))
 
     async def _command(self, connection: Any, request_id: str, payload: dict[str, Any]) -> None:
         thread = self.threads[payload["threadId"]]
@@ -336,8 +346,7 @@ class FakeT3Server:
         if receipt is not None:  # 0.1.15 ``replayCommandReceipt``: the payload is never looked at
             thread.replays.append(payload)
             if receipt[0] == "rejected":
-                await self._send(connection, {"_tag": "Exit", "requestId": request_id, "exit": {
-                    "_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"_tag": "OrchestratorCommandPreviouslyRejectedError"}}]}})
+                await self._send(connection, dispatch_failure(request_id, payload, "OrchestratorCommandPreviouslyRejectedError"))
             else:
                 await self._succeed(connection, request_id, receipt[1])
             return

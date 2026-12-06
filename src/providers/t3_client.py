@@ -219,7 +219,11 @@ class T3Stream:
 
 
 def _failure_tags(exit_value: Any) -> str | None:
-    """The ``_tag`` names inside a failed Exit (``Fail``/``Die`` and the typed error), as a short safe string."""
+    """The error names inside a failed Exit (``Fail``/``Die`` and the typed error), as a short safe string.
+
+    Typed errors carry ``_tag``. A server error wrapped as a ``Defect`` (T3 0.1.15 wraps every dispatchCommand failure in
+    ``OrchestrationV2DispatchCommandError`` whose ``cause`` is such a defect) is encoded with ``name`` instead, so
+    ``name`` counts where ``_tag`` is absent."""
 
     tags: list[str] = []
 
@@ -227,7 +231,7 @@ def _failure_tags(exit_value: Any) -> str | None:
         if depth < 0:
             return
         if isinstance(value, Mapping):
-            tag = value.get("_tag")
+            tag = value.get("_tag") if "_tag" in value else value.get("name")
             if isinstance(tag, str) and tag.replace("_", "").isalnum() and len(tag) <= 80:
                 tags.append(tag)
             for key in ("cause", "error"):
@@ -236,7 +240,7 @@ def _failure_tags(exit_value: Any) -> str | None:
             for child in value:
                 walk(child, depth - 1)
 
-    walk(exit_value, 4)
+    walk(exit_value, 6)
     return ">".join(dict.fromkeys(tags)) or None
 
 

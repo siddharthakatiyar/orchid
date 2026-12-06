@@ -685,9 +685,12 @@ class ThreadView:
         runs = [run for run in self.runs.values() if isinstance(run, Mapping)]
 
         def ordinal(run: Mapping[str, Any]) -> int:
+            raw = run.get("ordinal") or 0
+            if isinstance(raw, bool):
+                raise ProtocolError("run ordinal is not a number")
             try:
-                return int(run.get("ordinal") or 0)
-            except (TypeError, ValueError):
+                return int(raw)
+            except (TypeError, ValueError, OverflowError):
                 raise ProtocolError("run ordinal is not a number") from None
 
         return max(runs, key=ordinal, default=None)
