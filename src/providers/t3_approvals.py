@@ -59,7 +59,12 @@ def _first(source: Mapping[str, Any], *names: str) -> Any:
     return None
 
 
-def _argv(raw: Any) -> tuple[str, ...] | None:
+_WRAPPER_SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
+_WRAPPER_DIRS = ("", "/bin/", "/usr/bin/")
+_WRAPPER_FLAGS = frozenset({"-c", "-lc"})
+
+
+def _plain_argv(raw: Any) -> tuple[str, ...] | None:
     """A plain argv, ``()`` for anything unreadable or using shell syntax, ``None`` when absent."""
 
     if raw is None:
@@ -75,6 +80,38 @@ def _argv(raw: Any) -> tuple[str, ...] | None:
         joined = " ".join(raw)
         return () if any(ch in joined for ch in _SHELL_SYNTAX) else tuple(raw)
     return ()
+
+
+def _wrapper_inner(argv: tuple[str, ...]) -> str | None:
+    """The command string of a plain ``<shell> -c|-lc '<command>'`` wrapper, else None.
+
+    Codex (and other harnesses) run every command as e.g. ``/bin/bash -lc 'git status --short'``; judged as-is, the
+    argv starts with the shell, so no allowed-command prefix could ever match. Only an exact three-word wrapper with a
+    known shell (bare name or in /bin, /usr/bin) and the ``-c``/``-lc`` flag is unwrapped."""
+
+    if len(argv) != 3 or argv[1] not in _WRAPPER_FLAGS:
+        return None
+    shell = argv[0]
+    for prefix in _WRAPPER_DIRS:
+        if shell.startswith(prefix) and shell[len(prefix):] in _WRAPPER_SHELLS:
+            return argv[2]
+    return None
+
+
+def _argv(raw: Any) -> tuple[str, ...] | None:
+    """The argv a policy judges: a plain argv, a shell wrapper's inner command (unwrapped once, with the same shell-syntax
+    refusal applied to it), ``()`` for anything unreadable, using shell syntax or nesting wrappers, ``None`` when absent."""
+
+    argv = _plain_argv(raw)
+    if not argv:
+        return argv
+    inner = _wrapper_inner(argv)
+    if inner is None:
+        return argv
+    unwrapped = _plain_argv(inner)
+    if not unwrapped or _wrapper_inner(unwrapped) is not None:
+        return ()
+    return unwrapped
 
 
 def build_query(

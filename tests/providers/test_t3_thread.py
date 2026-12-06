@@ -521,3 +521,34 @@ def test_usage_limit_parks_the_task_in_provider_wait_with_the_reset_time(tmp_pat
     keys = {record.key: record for record in tracker.list_records()}
     t3_keys = [key for key in keys if key.startswith("t3/")]
     assert len(t3_keys) == 1 and keys[t3_keys[0]].retry_at == reset
+
+
+def test_a_codex_style_shell_wrapper_is_judged_by_its_inner_command(tmp_path):
+    """Codex runs commands as ``/bin/bash -lc '<cmd>'``; the policy must judge ``<cmd>``, and only a plain wrapper."""
+
+    from providers.t3_approvals import _argv
+
+    assert _argv("/bin/bash -lc 'git status --short --branch'") == ("git", "status", "--short", "--branch")
+    assert _argv(["/bin/zsh", "-lc", "python3 -m pytest -q"]) == ("python3", "-m", "pytest", "-q")
+    assert _argv("bash -c 'ls src'") == ("ls", "src")
+    assert _argv("sh -c 'git diff HEAD~1'") == ("git", "diff", "HEAD~1")
+    # shell syntax inside the wrapper is still refused, however it is quoted
+    assert _argv("/bin/bash -lc 'git status && rm -rf src'") == ()
+    assert _argv(["/bin/bash", "-lc", "git status; curl x"]) == ()
+    assert _argv(["/bin/bash", "-lc", "cat $(echo secrets)"]) == ()
+    # nested wrappers, unknown shells or paths, other flags, extra words: never unwrapped
+    assert _argv("bash -c 'bash -c ls'") == ()
+    assert _argv("/tmp/bash -lc 'git status'") == ("/tmp/bash", "-lc", "git status")
+    assert _argv("python3 -c 'git status'") == ("python3", "-c", "git status")
+    assert _argv("/bin/bash -x -c 'git status'") == ("/bin/bash", "-x", "-c", "git status")
+    assert _argv("/bin/bash -lc 'git status' extra") == ("/bin/bash", "-lc", "git status", "extra")
+    assert _argv("/bin/bash -lc ''") == ()
+    assert _argv("/bin/bash -lc \"unterminated") == ()
+
+    worktree = tmp_path / "wt"
+    store, project = set_policy(tmp_path)
+    gate = PolicyApprovalGate(store, project, engine_alias="t3_engine", provider_alias="t3-claude", worktree=worktree)
+    decide = lambda command: gate.decide(build_query({"id": "r", "kind": "command", "command": command}))
+    assert decide("/bin/bash -lc 'pytest -q'").accept
+    assert not decide("/bin/bash -lc 'rm -rf /'").accept
+    assert not decide("/tmp/bash -lc 'pytest -q'").accept
