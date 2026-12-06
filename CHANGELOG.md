@@ -40,7 +40,11 @@ code.
   work, subagents or delegated tasks left sends `thread.stop` instead of nothing. A decline carries feedback only where T3
   0.1.15 takes it (Claude approvals with `supportsFeedback`), so Codex, ACP and question declines are no longer refused
   until the approval timeout. Idle compaction "before the cache expires" (T3 dispatches `/compact` into idle Claude
-  threads by itself) is refused (`t3_idle_compaction_enabled`).
+  threads by itself) is refused (`t3_idle_compaction_enabled`). An approval answer T3 refused (or one recorded with
+  feedback T3 would refuse) is sent again under a new commandId instead of the one T3 keeps refusing as previously
+  rejected, so the answer lands instead of the run being stopped at the approval timeout; the prompt does the same only
+  when T3 proves its commandId rejected. A queued run is cancelled (not interrupted) when an attempt is aborted, derived
+  commandIds stay within 128 characters for long execution ids, and idle compaction is judged on enabled instances only.
 - `orchidctl serve --loop --t3-config FILE` selects the T3 Code engine ([docs/T3_ENGINE.md](docs/T3_ENGINE.md)): a `[t3]` config
   binds a declared instance and model to each role (`[t3.roles.implementation]`, `[t3.roles.review]`, different provider
   families required), takes the scoped session token from `$ORCHID_T3_TOKEN` (or `token_env`) or a 0600 `token_file` (never

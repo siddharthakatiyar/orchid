@@ -93,6 +93,32 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:24]
 
 
+_MAX_ID = 128  # ``safe_id``'s cap
+# The error tag T3 answers when a commandId already has a ``rejected`` receipt (0.1.15 ``replayCommandReceipt``): proof that
+# no command was ever accepted under that id. Every later dispatch with the id gets it, whatever its payload.
+_PREVIOUSLY_REJECTED = "OrchestratorCommandPreviouslyRejectedError"
+
+
+def _derived_id(base: str, suffix: str) -> str:
+    """``base + suffix`` within ``safe_id``'s 128-character cap: a base too long for the suffix is cut and tagged with its
+    digest, so the id stays deterministic and distinct per base (an execution id may itself be 128 characters)."""
+
+    if len(base) + len(suffix) <= _MAX_ID:
+        return base + suffix
+    return f"{base[:_MAX_ID - len(suffix) - 17]}.{_digest(base)[:16]}{suffix}"
+
+
+def _previously_rejected(error: T3Error) -> bool:
+    return error.code == "t3_call_failed" and _PREVIOUSLY_REJECTED in (error.detail or "").split(">")
+
+
+def _respond_command_id(base: str, request_id: str, rotation: int) -> str:
+    """One approval answer's commandId. T3 keeps a ``rejected`` receipt for an answer it refused and refuses every later
+    dispatch with that id, so an answer refused outright (or whose payload changed) is sent again under the next rotation."""
+
+    return _derived_id(base, f"-resp-{_digest(request_id)}" + (f"-r{rotation}" if rotation else ""))
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
@@ -232,6 +258,9 @@ class _AttemptState:
     # ``unsent`` until the prompt is about to go out, then ``sending`` (persisted before the call: its reply can be lost
     # while T3 still starts the run), ``sent`` once acknowledged. A thread with no run is idle only while ``unsent``.
     prompt: str = "unsent"
+    # Bumped (and persisted before the next send) only when T3 proved the prompt's commandId rejected
+    # (``OrchestratorCommandPreviouslyRejectedError``): the prompt then goes out under the next id. Never on an unknown outcome.
+    prompt_rotation: int = 0
     responded: dict[str, str] = field(default_factory=dict)
     # Each approval's decision, persisted before it is sent and replayed unchanged (same commandId, same decision) after
     # a lost acknowledgement or a reconnect: policy is never evaluated twice for one approval.
@@ -267,6 +296,8 @@ class _AttemptState:
             else:
                 # Written before prompts were tracked: once a thread existed, the prompt may have gone out.
                 state.prompt = "sent" if state.message_dispatched else ("sending" if state.thread_id else "unsent")
+            rotation = data.get("prompt_rotation")
+            state.prompt_rotation = rotation if isinstance(rotation, int) and not isinstance(rotation, bool) and rotation > 0 else 0
             state.responded = dict(data.get("responded") or {})
             state.turns = dict(data.get("turns") or {})
             final = data.get("final")
@@ -282,6 +313,7 @@ class _AttemptState:
             "sequence": self.sequence,
             "message_dispatched": self.message_dispatched,
             "prompt": self.prompt,
+            "prompt_rotation": self.prompt_rotation,
             "responded": self.responded,
             "decided": self.decided,
             "turns": self.turns,
@@ -684,7 +716,8 @@ class T3ThreadAdapter:
     async def _send_thread_stop(self, client: T3Client, state: _AttemptState, thread_id: str) -> bool:
         """``thread.stop``: False when T3 refused it; only the thread's own later state says whether it stopped."""
 
-        payload = thread_stop_payload(command_id=f"{state.command_id}-tstop-{time.time_ns()}", thread_id=thread_id)
+        # A fresh commandId per send: a refused stop leaves a ``rejected`` receipt its id could never get past.
+        payload = thread_stop_payload(command_id=_derived_id(state.command_id, f"-tstop-{time.time_ns()}"), thread_id=thread_id)
         try:
             await client.call(METHOD_DISPATCH_COMMAND, payload)
         except T3Error as error:
@@ -699,7 +732,7 @@ class T3ThreadAdapter:
         "not interruptible"); only the thread's own later state says whether it stopped."""
 
         run_id = str(run.get("id"))
-        command_id = f"{state.command_id}-stop-{time.time_ns()}"
+        command_id = _derived_id(state.command_id, f"-stop-{time.time_ns()}")  # fresh per send, as for ``thread.stop``
         if run.get("status") == "queued":
             payload = queued_run_cancel_payload(command_id=command_id, thread_id=thread_id, run_id=run_id)
         else:
@@ -776,16 +809,7 @@ class T3ThreadAdapter:
                 self._live(cancellation, deadline)
                 state.prompt = "sending"  # durable before the call: a lost reply may still start the run
                 state.save()
-                await client.call(
-                    METHOD_DISPATCH_COMMAND,
-                    message_dispatch_payload(
-                        command_id=f"{state.command_id}-message",
-                        thread_id=thread_id,
-                        message_id=f"{state.command_id}-m1",
-                        text=build_t3_prompt(request),
-                        output_schema=worker_output_json_schema(),
-                    ),
-                )
+                await self._dispatch_prompt(client, request, state, thread_id)
             state.message_dispatched = True
             state.prompt = "sent"
             state.save()
@@ -814,6 +838,35 @@ class T3ThreadAdapter:
                 lost = error
         raise lost
 
+    async def _dispatch_prompt(self, client: T3Client, request: ProviderRequest, state: _AttemptState, thread_id: str) -> None:
+        """Send the prompt, only to a thread the caller just saw (fresh ``launchThread`` projection) with no run.
+
+        The commandId is the same on every send whose outcome is unknown (a lost reply, a crash), so T3 applies the prompt
+        at most once. Only ``OrchestratorCommandPreviouslyRejectedError`` moves it on: T3 keeps a ``rejected`` receipt for
+        that id and refuses it forever, which also proves no prompt was ever accepted under it (and every earlier id was
+        proven rejected the same way). The next id is persisted before it is sent. Any other refusal is reported as is."""
+
+        for _ in range(2):
+            suffix = f"-r{state.prompt_rotation}" if state.prompt_rotation else ""
+            try:
+                await client.call(
+                    METHOD_DISPATCH_COMMAND,
+                    message_dispatch_payload(
+                        command_id=_derived_id(state.command_id, f"-message{suffix}"),
+                        thread_id=thread_id,
+                        message_id=_derived_id(state.command_id, f"-m1{suffix}"),
+                        text=build_t3_prompt(request),
+                        output_schema=worker_output_json_schema(),
+                    ),
+                )
+                return
+            except T3Error as error:
+                if not _previously_rejected(error):
+                    raise
+                state.prompt_rotation += 1
+                state.save()
+        raise T3Error("t3_call_failed", _PREVIOUSLY_REJECTED)
+
     async def _check_server(self, client: T3Client, token: Secret | None) -> None:
         """Run on every connection before it is used: refuses auto-routing and any server version the owner did not
         approve (``[t3] accepted_server_versions``)."""
@@ -828,8 +881,9 @@ class T3ThreadAdapter:
         if flags:
             raise _Stop(AdapterStatus.MISCONFIGURED, "t3_auto_routing_enabled")
         # T3 would dispatch ``/compact`` into a finished thread by itself, a run Orchid did not start, after Orchid recorded
-        # the thread finished. Every declared instance is checked, not only this adapter's.
-        if idle_compaction_instances(config, {self.instance_id, *(item.instance_id for item in self.config.instances)}):
+        # the thread finished. Every enabled declared instance is checked, not only this adapter's (a disabled one runs nothing).
+        enabled = {item.instance_id for item in self.config.instances if item.enabled}
+        if idle_compaction_instances(config, {self.instance_id, *enabled}):
             raise _Stop(AdapterStatus.MISCONFIGURED, "t3_idle_compaction_enabled")
         reported = find_key(config, "serverVersion")
         if not isinstance(reported, str):
@@ -882,10 +936,10 @@ class T3ThreadAdapter:
         return thread_id, view
 
     async def _abort_thread(self, client: T3Client, state: _AttemptState, thread_id: str, view: ThreadView) -> None:
-        """Best effort: interrupt every live run the view knows (``runId`` is required, so a thread with no run gets
-        nothing), and send ``thread.stop`` when the view shows work no live run carries (background work, subagents,
-        delegated tasks left after the runs settled). Whether the thread stopped is confirmed afterwards by
-        ``_stop_remote``."""
+        """Best effort: stop every live run the view knows (``_halt_run``: ``queued-run.cancel`` for a queued run,
+        ``run.interrupt`` otherwise; ``runId`` is required, so a thread with no run gets nothing), and send ``thread.stop``
+        when the view shows work no live run carries (background work, subagents, delegated tasks left after the runs
+        settled). Whether the thread stopped is confirmed afterwards by ``_stop_remote``."""
 
         live = sorted(_non_terminal_run_ids(view))
         if not live and view.pending_continuation():
@@ -895,13 +949,8 @@ class T3ThreadAdapter:
                 pass
         for run_id in live:
             try:
-                await client.call(
-                    METHOD_DISPATCH_COMMAND,
-                    interrupt_payload(
-                        command_id=f"{state.command_id}-abort-{_digest(run_id)[:12]}", thread_id=thread_id, run_id=run_id
-                    ),
-                )
-            except T3Error:
+                await self._halt_run(client, state, thread_id, {**view.runs[run_id], "id": run_id})
+            except (T3Error, ProtocolError):
                 pass
 
     async def _follow(
@@ -1020,10 +1069,10 @@ class T3ThreadAdapter:
             decided = state.decided.get(request_id)
             if decided is not None and decided.get("feedback") and not request_accepts_feedback(pending, str(decided.get("decision"))):
                 # Recorded by an earlier Orchid that always sent feedback: T3 refuses the whole answer with it for this
-                # request, so the same decision (same commandId) is replayed without it, and recorded as sent.
-                decided = {**decided, "feedback": None}
-                state.decided[request_id] = decided
-                state.save()
+                # request (and keeps a ``rejected`` receipt for its commandId), so the same decision goes out without it under
+                # the next commandId. The request is still pending in this current view (an accepted answer resolves it in
+                # the same commit), so no answer was ever accepted for it.
+                decided = self._rotate_answer(state, request_id, decided, feedback=None)
             if decided is None:
                 if (
                     now - first_seen[request_id] < _PROMPT_GRACE_SECONDS
@@ -1052,7 +1101,8 @@ class T3ThreadAdapter:
                 # Feedback only where T3 takes it (``request_accepts_feedback``): anywhere else it refuses the whole answer, the
                 # decline would never land, and the healthy run would be stopped at the approval timeout.
                 decided = {
-                    "command_id": f"{state.command_id}-resp-{_digest(request_id)}",
+                    "command_id": _respond_command_id(state.command_id, request_id, 0),
+                    "rotation": 0,
                     "decision": verdict.decision,
                     "reason": verdict.reason,
                     "feedback": (
@@ -1078,12 +1128,32 @@ class T3ThreadAdapter:
                 )
             except T3Error as error:
                 if error.code == "t3_connection_closed":
-                    raise  # resume on a new connection, where the same decision is replayed
+                    raise  # unknown outcome: resume on a new connection, where the same commandId and decision are replayed
+                if error.code == "t3_call_failed":
+                    # T3 refused this answer outright and keeps a ``rejected`` receipt for its commandId: every later send
+                    # with it would be refused before its payload is read. The same decision (policy is not asked again,
+                    # nothing is audited again) goes out under the next commandId, persisted now, on the next tick, and
+                    # only while the request is still pending then.
+                    self._rotate_answer(state, request_id, decided)
                 if not expired:
-                    continue  # retry the same decision on the next tick
+                    continue  # retry on the next tick (an unknown outcome, e.g. a timeout, keeps its commandId)
                 raise
             state.responded[request_id] = decided["decision"]
             state.save()
+
+    @staticmethod
+    def _rotate_answer(
+        state: _AttemptState, request_id: str, decided: Mapping[str, Any], **changes: Any
+    ) -> dict[str, Any]:
+        rotation = decided.get("rotation")
+        rotation = (rotation if isinstance(rotation, int) and not isinstance(rotation, bool) and rotation >= 0 else 0) + 1
+        rotated = {
+            **decided, **changes, "rotation": rotation,
+            "command_id": _respond_command_id(state.command_id, request_id, rotation),
+        }
+        state.decided[request_id] = rotated
+        state.save()
+        return rotated
 
     def _audit(self, state: _AttemptState, request_id: str, kind: str, verdict: ApprovalVerdict) -> None:
         line = json.dumps({"request_id": request_id, "kind": kind, "decision": verdict.decision,

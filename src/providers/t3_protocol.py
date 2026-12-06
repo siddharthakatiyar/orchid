@@ -252,7 +252,7 @@ def respond_payload(
         "requestId": request_id,
         "decision": decision,
     }
-    if feedback:
+    if isinstance(feedback, str) and feedback.strip():  # T3 refuses blank feedback like any other it does not take
         payload["feedback"] = feedback
     return payload
 
@@ -683,7 +683,14 @@ class ThreadView:
 
     def latest_run(self) -> dict[str, Any] | None:
         runs = [run for run in self.runs.values() if isinstance(run, Mapping)]
-        return max(runs, key=lambda run: int(run.get("ordinal") or 0), default=None)
+
+        def ordinal(run: Mapping[str, Any]) -> int:
+            try:
+                return int(run.get("ordinal") or 0)
+            except (TypeError, ValueError):
+                raise ProtocolError("run ordinal is not a number") from None
+
+        return max(runs, key=ordinal, default=None)
 
     def pending_requests(self) -> list[dict[str, Any]]:
         return [dict(req) for req in self.requests.values() if req.get("status") == "pending"]

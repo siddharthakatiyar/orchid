@@ -204,11 +204,21 @@ the owner can.
      whose `responseCapability` is `live` with `supportsFeedback: true` and whose kind is not `user_input`. Claude approvals
      (other than questions and MCP elicitations) advertise it; Codex, ACP and Cursor requests do not, and get a plain decline.
      The recorded decision holds exactly what is sent; a decision recorded with feedback by an earlier Orchid for a request
-     that cannot take it is replayed (same `commandId`) without it.
+     that cannot take it is sent without it under a new `commandId` (see below).
    - Each approval is decided **once**: the decision is persisted in the state file before it is sent and audited once.
      A lost acknowledgement, a reconnect or a restart replays exactly that decision with the same `commandId`; the policy
      is never asked again for an approval that already has a decision. A send on a closed connection takes the reconnect
      path, so a healthy run is resumed, not interrupted.
+   - T3 keeps a `rejected` receipt for a command it refused while dispatching it, and refuses every later dispatch with
+     that `commandId` (`OrchestratorCommandPreviouslyRejectedError`) before reading its payload. So the `commandId` is kept
+     only while the outcome of a send is unknown (a lost reply, a timeout, a crash: T3 may have applied it). An answer T3
+     refused outright, or whose payload changed, goes out again with the same decision under the next commandId
+     (`…-resp-<digest>-r<n>`, persisted before the send, only while the request is still pending: an accepted answer
+     resolves it in the same commit); the policy is not asked again and nothing is audited again. The prompt
+     (`message.dispatch`) moves to its next id (`…-message-r<n>`) only on `OrchestratorCommandPreviouslyRejectedError`,
+     which proves no prompt was accepted under the old id, and only to a thread just seen with no run. Stops
+     (`run.interrupt`, `queued-run.cancel`, `thread.stop`) use a fresh `commandId` per send. Every derived id stays within
+     128 characters (a long execution id is cut and tagged with its digest).
 6. The terminal run's `output.value` is validated with `validate_worker_output` and written to the request's output path for
    the gateway. A missing or invalid report is `INVALID_OUTPUT`.
 7. A failure is an `error` turn item with `failure {class, message, code, retryable, resetAt?}` (a run has no failure field at
@@ -360,6 +370,9 @@ never had a prompt and is idle.
 
 - `runtime-request.respond`: `feedback` only with `decline` on a `live` request with `supportsFeedback: true`, not
   `user_input` (otherwise the whole answer fails).
+- Command receipts (`dispatchCommandWithReceipt`): a command refused inside `dispatchOnce` gets a durable `rejected`
+  receipt; any later dispatch with its `commandId` fails with `OrchestratorCommandPreviouslyRejectedError` whatever its
+  payload. An accepted receipt replays the accepted result.
 - `run.interrupt` needs `runId` and refuses a `queued` run ("not interruptible"): `queued-run.cancel` for those.
   `thread.stop` (`commandId`, `threadId`) interrupts the running run, or the background work of the settled latest run, and
   stops app-owned delegated tasks; it never fails for "nothing to stop".

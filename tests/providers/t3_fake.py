@@ -45,6 +45,7 @@ class FakeThread:
         self.interrupts_refused: list[dict[str, Any]] = []
         self.thread_stops: list[dict[str, Any]] = []
         self.responds_refused: list[dict[str, Any]] = []
+        self.replays: list[dict[str, Any]] = []  # dispatches answered from a receipt (never applied again)
         self.subscriptions: list[int | None] = []  # afterSequence of every subscribe
         self.changed = asyncio.Event()
         self.connections: set[Any] = set()
@@ -188,7 +189,13 @@ class FakeT3Server:
         # Called once, right after the first full snapshot of a thread is sent (0.1.15 sends the snapshot, then streams the
         # events after it: whatever this emits reaches the subscriber only after the snapshot).
         self.after_snapshot: Callable[[FakeThread], Awaitable[None]] | None = None
-        self.drop_on_launch = False  # True: the next launchThread is not applied and its connection drops  # False: tool items stay active after their run ends (background work)
+        self.drop_on_launch = False  # True: the next launchThread is not applied and its connection drops
+        # 0.1.15 command receipts (``dispatchCommandWithReceipt``), by commandId: ``("accepted", result)`` for a command
+        # applied, ``("rejected", None)`` for one refused while it was dispatched. Any later dispatch with that commandId
+        # replays the receipt before its payload is read: the accepted result, or ``OrchestratorCommandPreviouslyRejectedError``.
+        # Schema failures (a missing key) are refused before dispatch and leave no receipt. Tests may seed it.
+        self.receipts: dict[str, tuple[str, Any]] = {}
+        self.fail_next_respond = 0  # the next N answers are refused while dispatched (``OrchestratorDispatchError``)
         # Called after a run is interrupted (0.1.15 restarts/continuations and queued runs start like this); may emit.
         self.after_interrupt: Callable[[FakeThread, dict[str, Any]], Awaitable[None]] | None = None
         self.token = token
@@ -314,16 +321,33 @@ class FakeT3Server:
             {"threadId": thread_id, "projection": thread.projection(), "resumed": resumed, "sequence": len(thread.events)},
         )
 
+    async def _reject(self, connection: Any, request_id: str, payload: dict[str, Any], tag: str = "OrchestratorDispatchError") -> None:
+        """A command refused while it was dispatched: T3 commits a ``rejected`` receipt for its commandId first."""
+
+        self.receipts.setdefault(payload["commandId"], ("rejected", None))
+        await self._send(connection, {"_tag": "Exit", "requestId": request_id, "exit": {
+            "_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"_tag": tag}}]}})
+
     async def _command(self, connection: Any, request_id: str, payload: dict[str, Any]) -> None:
         thread = self.threads[payload["threadId"]]
         kind = payload["type"]
         thread.dispatched_all.append(payload)
+        receipt = self.receipts.get(payload.get("commandId"))
+        if receipt is not None:  # 0.1.15 ``replayCommandReceipt``: the payload is never looked at
+            thread.replays.append(payload)
+            if receipt[0] == "rejected":
+                await self._send(connection, {"_tag": "Exit", "requestId": request_id, "exit": {
+                    "_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"_tag": "OrchestratorCommandPreviouslyRejectedError"}}]}})
+            else:
+                await self._succeed(connection, request_id, receipt[1])
+            return
         if kind == "message.dispatch":
             if "createdBy" not in payload or "creationSource" not in payload:  # the real server's schema rejects it
                 await self._send(connection, {"_tag": "Exit", "requestId": request_id, "exit": {
                     "_tag": "Failure", "cause": [{"_tag": "Die", "defect": 'Missing key\n  at ["createdBy"]'}]}})
                 return
             thread.dispatched.append(payload)
+            self.receipts[payload["commandId"]] = ("accepted", {"sequence": len(thread.events)})
             if self.script is not None and thread.script_task is None:
                 thread.script_task = asyncio.create_task(self.script(thread, payload))
             if self.drop_after_dispatch:
@@ -336,9 +360,14 @@ class FakeT3Server:
                 # 0.1.15 ``dispatchRuntimeRequestRespond``: "Feedback requires a live approval that supports it and a
                 # decline decision." The whole answer is refused; nothing is applied.
                 thread.responds_refused.append(payload)
-                await self._send(connection, {"_tag": "Exit", "requestId": request_id, "exit": {
-                    "_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"_tag": "OrchestratorDispatchError"}}]}})
+                await self._reject(connection, request_id, payload)
                 return
+            if self.fail_next_respond:
+                self.fail_next_respond -= 1
+                thread.responds_refused.append(payload)
+                await self._reject(connection, request_id, payload)
+                return
+            self.receipts[payload["commandId"]] = ("accepted", {"sequence": len(thread.events)})
             # Like the real server: the first answer per commandId wins; a replay with the same commandId is a no-op.
             if payload["commandId"] not in thread.answered_commands:
                 thread.answered_commands.add(payload["commandId"])
@@ -358,8 +387,7 @@ class FakeT3Server:
             if thread.runs.get(payload["runId"], {}).get("status") == "queued":
                 # 0.1.15: a queued run has no provider turn: "Run <id> is not interruptible." (use queued-run.cancel)
                 thread.interrupts_refused.append(payload)
-                await self._send(connection, {"_tag": "Exit", "requestId": request_id, "exit": {
-                    "_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"_tag": "OrchestratorDispatchError"}}]}})
+                await self._reject(connection, request_id, payload)
                 return
             thread.interrupts.append(payload)
             # Like the real server: only the named run is interrupted (any other run of the thread keeps going).
@@ -380,7 +408,9 @@ class FakeT3Server:
             run = thread.runs.get(payload["runId"])
             if run is not None and run.get("status") == "queued":
                 await thread.emit("run.updated", {"id": run["id"], "ordinal": run.get("ordinal", 1), "status": "cancelled"})
-        await self._succeed(connection, request_id, {"sequence": len(thread.events)})
+        result = {"sequence": len(thread.events)}
+        self.receipts.setdefault(payload["commandId"], ("accepted", result))
+        await self._succeed(connection, request_id, result)
 
     async def _thread_stop(self, thread: FakeThread) -> None:
         """0.1.15 ``dispatchThreadStop``: interrupt the running run; else, when background work is left after the runs

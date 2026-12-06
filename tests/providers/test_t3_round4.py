@@ -245,10 +245,13 @@ def test_a_recorded_decision_with_feedback_t3_would_refuse_is_replayed_without_i
             raise AssertionError("a recorded decision is never decided again")
 
     asyncio.run(adapter._answer_pending(client, state, "thread-1", view, Never(), {}, 0.0))
+    # The payload changed, and T3 keeps a ``rejected`` receipt for the old commandId: sent under the next one (round 5).
+    rotated = t3_adapter_module._respond_command_id("exec-1", "req-1", 1)
     assert client.sent == [proto.respond_payload(
-        command_id="exec-1-resp-x", thread_id="thread-1", request_id="req-1", decision="decline",
+        command_id=rotated, thread_id="thread-1", request_id="req-1", decision="decline",
     )]
-    assert json.loads(state.path.read_text())["decided"]["req-1"]["feedback"] is None
+    recorded = json.loads(state.path.read_text())["decided"]["req-1"]
+    assert recorded["feedback"] is None and recorded["command_id"] == rotated and recorded["rotation"] == 1
 
 
 @pytest.mark.parametrize("request_, decision, expected", [
