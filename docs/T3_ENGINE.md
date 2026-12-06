@@ -141,7 +141,22 @@ the owner can.
    `snoozeLimitedThreads`, `autoResumeLimitedThreads` or `continueThreadsAfterServerUpdate` is on anywhere in the visible
    config (a project override included). **`continueThreadsAfterServerUpdate` defaults to on in 0.1.15**: on a T3 restart it
    ends the running run and dispatches a continuation run by itself, so a thread Orchid saw stopped starts again. Turn it
-   off in T3's settings before serving. **Live:** `settings` shows
+   off in T3's settings before serving. Also refused (`t3_idle_compaction_enabled`): **idle compaction "before the cache
+   expires"** on any declared `claudeAgent` instance. 0.1.15 `IdleCompactionService` dispatches `/compact` into a thread
+   whose last `claudeAgent` run completed, a few minutes before its prompt cache expires (`message.dispatch`,
+   `createdBy: agent`, `creationSource: server`): a run Orchid did not start, after Orchid recorded the thread finished. The
+   engine mirrors `resolveIdleCompaction(settings, instanceId)`: the instance's `providerInstances[id].config.idleCompaction`
+   unless absent, `default` or not a mode, else `settings.idleCompaction`, else the legacy `settings.compactIdleThreads`
+   (`true` or `"beforeCacheExpires"` is on); only an instance whose `driver` is `claudeAgent` (or the id `claudeAgent` with no
+   entry) compacts. The defaults are off (`compactIdleThreads: false`, no `idleCompaction` → `onReturn`). Because T3 falls back
+   to the global mode whenever an instance's config fails to decode, a per-instance `off` does not lift a global
+   `beforeCacheExpires` here. **The owner must have off:** `continueThreadsAfterServerUpdate` (global and every project
+   override), `snoozeLimitedThreads`, `autoResumeLimitedThreads`, `loadBalancingEnabled` (client side, unseen), and
+   `idleCompaction`/`compactIdleThreads` = not `beforeCacheExpires` (Providers > Advanced, and each Claude instance's
+   "Compact idle threads"). Orchid never settles or archives its threads to stop such timers: `thread.settle` (which would
+   stop idle compaction, pull request wakes and limit recovery) runs the project's settle script on the worktree, closes its
+   terminals and makes the worktree eligible for settled-worktree cleanup, and the worktree is what Orchid's gates read next.
+   **Live:** `settings` shows
    `snoozeLimitedThreads` and `autoResumeLimitedThreads` (and `serverVersion` under `environment`), so those two are guarded; but
    `loadBalancingEnabled` is a *client* setting and is absent from the server config, so the guard cannot see it and the owner
    must keep it off. If the config cannot be
@@ -184,6 +199,12 @@ the owner can.
    - anything else, no policy, an unreadable request, an authorizer error, or no answer within
      `approval_timeout_seconds`: **decline**. Every decision is appended to `<execution_id>.approvals.jsonl` without
      command text.
+   - A decline carries `feedback` ("Declined by Orchid policy: <reason>.") only when the request takes it: 0.1.15
+     `dispatchRuntimeRequestRespond` refuses the whole answer when feedback comes with anything but a decline of a request
+     whose `responseCapability` is `live` with `supportsFeedback: true` and whose kind is not `user_input`. Claude approvals
+     (other than questions and MCP elicitations) advertise it; Codex, ACP and Cursor requests do not, and get a plain decline.
+     The recorded decision holds exactly what is sent; a decision recorded with feedback by an earlier Orchid for a request
+     that cannot take it is replayed (same `commandId`) without it.
    - Each approval is decided **once**: the decision is persisted in the state file before it is sent and audited once.
      A lost acknowledgement, a reconnect or a restart replays exactly that decision with the same `commandId`; the policy
      is never asked again for an approval that already has a decision. A send on a closed connection takes the reconnect
@@ -308,7 +329,21 @@ no new event; (4) opens a second subscription, after every command it sent was a
 at exactly the same sequence, quiescent, with the same runs and statuses. At that later moment the thread had no event Orchid
 had not applied. A newer snapshot means events are still coming (the engine keeps reading); anything else is unconfirmed.
 What remains outside this guarantee is a run T3 starts later by itself; the settings above that do so are refused, and the
-background work that does so keeps the thread "may still be running". Final records carry the basis
+background work that does so is never taken as settled.
+
+**Background work left after the runs settle.** Any active background work counts as pending (it can end in a wake run:
+Codex, Cursor and Claude offer one when a background command finishes, awaited or not), but the engine mirrors 0.1.15
+`backgroundWorkHoldsCompletion` to decide what to do with it. Work that holds completion (a task `awaited: true`, a
+`subagent` or `background_task` task, an unknown kind, an active subagent, a delegated completion awaiting delivery) is
+waited for: T3 itself will wake the worker. Work that does not (a plain `command` or `monitor` task or item, a pull request
+watch without pending checks), once the latest run completed **with its report submitted**, is stopped with `thread.stop`
+(0.1.15 `dispatchThreadStop` interrupts the background work of the settled latest run, whose status stays `completed`, and
+stops app-owned delegated tasks), and the thread is then judged as above. A run without a report never triggers that stop:
+the worker may be waiting for the work to wake it. A stop (timeout, cancellation, failure, recovery, retry) that finds every
+run terminal but pending work left sends `thread.stop` (a run interrupt has no run to name), again after 1 s if refused or
+3 s if accepted but the work is still seen, and still concludes only from the settled double read. `provider-thread.updated`
+replaces the record (T3 `upsertById`), so an emptied `pendingBackgroundTasks` does not linger; `thread.pullRequests` watches
+are read from snapshots and `thread.pull-request-link-updated`. Final records carry the basis
 `strict_snapshot_settled_all_runs_terminal/2`; earlier ones are read again. A queued run is cancelled (`queued-run.cancel`;
 0.1.15 refuses `run.interrupt` for it), and a refused interrupt (the run settled meanwhile) is not a failure: the thread's
 own later state decides.
@@ -320,6 +355,28 @@ record (execution id, worktree, project, instance, model, role); a record with n
 absent. The attempt record (binding, prompt `unsent`) is written before the launch intent, so a launch lost in transit leaves
 evidence that no prompt was sent; a recovery lookup answered `resumed: false` created the thread itself, so that thread
 never had a prompt and is idle.
+
+**0.1.15 compatibility notes** (read from the bundled server of `0.1.15-nightly.20261205.5786`):
+
+- `runtime-request.respond`: `feedback` only with `decline` on a `live` request with `supportsFeedback: true`, not
+  `user_input` (otherwise the whole answer fails).
+- `run.interrupt` needs `runId` and refuses a `queued` run ("not interruptible"): `queued-run.cancel` for those.
+  `thread.stop` (`commandId`, `threadId`) interrupts the running run, or the background work of the settled latest run, and
+  stops app-owned delegated tasks; it never fails for "nothing to stop".
+- `continueThreadsAfterServerUpdate` (default **true**, per-project override) dispatches a restart continuation run by
+  itself: refused unless off.
+- Idle compaction `beforeCacheExpires` (`IdleCompactionService`) dispatches `/compact` by itself: refused unless off.
+- Other server-side run starters and why they cannot reach an Orchid thread: `UsageLimitRecoveryWorker` (only with
+  `autoResumeLimitedThreads`, refused); `RestartContinuation` (only with `continueThreadsAfterServerUpdate`, refused);
+  `ProviderContinuationService` wakes and delegated-completion deliveries (only after background work or delegated tasks:
+  pending work above, stopped or waited for); `DelegatedTaskQuestionReactor` (a delegated child's question, needs an
+  app-owned subagent: pending work); the pull request watch wake (needs a watched PR on the thread: pending work);
+  `requeueUnreadSteers` / steer follow-ups (only for steers, which Orchid never sends); queued-run start (only for messages
+  queued behind a run, which Orchid never queues); `linkRequestRecord` wakes (only after a link request the worker made);
+  async `runtime-request.respond` answers for `responseCapability: message` (Orchid's own answer); thread import
+  continuation (imported threads only). Scheduled tasks bound to a thread (`schedule_task`) are not visible in the thread
+  projection: a worker that schedules one could start a later run Orchid cannot see; the prompt does not offer it, but T3's
+  MCP tools remain available to the worker.
 
 **Moving the built-in pin.** `tests/fixtures/t3/protocol-0.1.13.json` and `providers.t3_protocol.T3_PINNED_VERSION` move together, and
 `tests/providers/test_t3_contract.py` fails if they do not or if a request builder or reader changes shape. To upgrade:
@@ -339,7 +396,8 @@ Done on 2026-12-04 against the owner's T3 Code 0.1.13 with a scoped session, a s
       `full-access`. **Fixed:** `reuseExistingThread` without `threadId` fails; the same `commandId` is idempotent (`resumed: true`).
 - [x] `message.dispatch` with `outputSchema` and `start_immediately` starts a run and produces `run.output-submitted` (then
       `run.updated` with `output`). **Fixed:** `createdBy` and `creationSource` are required.
-- [x] Approvals: `runtime-request.updated` with `status: pending`; accept and decline (+ feedback) take effect (the file was created /
+- [x] Approvals: `runtime-request.updated` with `status: pending`; accept and decline (+ feedback, on a `claudeAgent` request
+      with `supportsFeedback: true`; see step 5 for 0.1.15's rule) take effect (the file was created /
       not created). **Fixed:** the command and path are on turn items (see step 5 above), not on the request. `ls` raised no request.
 - [x] Events: `subscribeThread` with `afterSequence` replays that thread's later events; a cursor beyond the head returns a snapshot.
       Restart-in-the-middle is covered by the fake-server tests; the live replay was checked by reconnecting with an older cursor.

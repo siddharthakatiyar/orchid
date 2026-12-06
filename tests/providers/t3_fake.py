@@ -43,6 +43,8 @@ class FakeThread:
         self.dispatched_all: list[dict[str, Any]] = []  # every dispatched command, whatever its type
         self.interrupts: list[dict[str, Any]] = []
         self.interrupts_refused: list[dict[str, Any]] = []
+        self.thread_stops: list[dict[str, Any]] = []
+        self.responds_refused: list[dict[str, Any]] = []
         self.subscriptions: list[int | None] = []  # afterSequence of every subscribe
         self.changed = asyncio.Event()
         self.connections: set[Any] = set()
@@ -85,7 +87,9 @@ class FakeThread:
                      "node.updated": "nodes", "run-attempt.updated": "attempts",
                      "turn-item.updated": "turnItems", "subagent.updated": "subagents",
                      "provider-thread.updated": "providerThreads"}.get(event_type)
-        if projected:
+        if projected == "providerThreads":
+            self.projected[projected][payload["id"]] = dict(payload)  # 0.1.15 ``upsertById``: the whole record
+        elif projected:
             self.projected[projected][payload["id"]] = {**self.projected[projected].get(payload["id"], {}), **payload}
         if event_type == "run.output-submitted":
             self.runs.setdefault(payload["runId"], {"id": payload["runId"]})["output"] = payload["output"]
@@ -150,6 +154,15 @@ class FakeThread:
 
 
 Script = Callable[[FakeThread, dict[str, Any]], Awaitable[None]]
+
+
+def _takes_feedback(request: dict[str, Any] | None, payload: dict[str, Any]) -> bool:
+    capability = (request or {}).get("responseCapability")
+    return (
+        isinstance(capability, dict) and capability.get("type") == "live" and capability.get("supportsFeedback") is True
+        and (request or {}).get("kind") != "user_input" and payload.get("decision") == "decline"
+        and bool(str(payload.get("feedback") or "").strip())
+    )
 _TERMINAL = ("completed", "failed", "cancelled", "interrupted", "rolled_back")
 
 
@@ -319,6 +332,13 @@ class FakeT3Server:
                 await connection.close()
                 return
         elif kind == "runtime-request.respond":
+            if "feedback" in payload and not _takes_feedback(thread.projected["runtimeRequests"].get(payload["requestId"]), payload):
+                # 0.1.15 ``dispatchRuntimeRequestRespond``: "Feedback requires a live approval that supports it and a
+                # decline decision." The whole answer is refused; nothing is applied.
+                thread.responds_refused.append(payload)
+                await self._send(connection, {"_tag": "Exit", "requestId": request_id, "exit": {
+                    "_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"_tag": "OrchestratorDispatchError"}}]}})
+                return
             # Like the real server: the first answer per commandId wins; a replay with the same commandId is a no-op.
             if payload["commandId"] not in thread.answered_commands:
                 thread.answered_commands.add(payload["commandId"])
@@ -351,12 +371,39 @@ class FakeT3Server:
                 await thread.emit("run.updated", {"id": run["id"], "ordinal": run.get("ordinal", 1), "status": "interrupted"})
                 if self.after_interrupt is not None:
                     await self.after_interrupt(thread, run)
+        elif kind == "thread.stop":
+            thread.thread_stops.append(payload)
+            if self.honor_interrupts:
+                await self._thread_stop(thread)
         elif kind == "queued-run.cancel":
             thread.interrupts.append(payload)
             run = thread.runs.get(payload["runId"])
             if run is not None and run.get("status") == "queued":
                 await thread.emit("run.updated", {"id": run["id"], "ordinal": run.get("ordinal", 1), "status": "cancelled"})
         await self._succeed(connection, request_id, {"sequence": len(thread.events)})
+
+    async def _thread_stop(self, thread: FakeThread) -> None:
+        """0.1.15 ``dispatchThreadStop``: interrupt the running run; else, when background work is left after the runs
+        settled, interrupt that work (the settled run keeps its status); app-owned delegated tasks are stopped too."""
+
+        running = [run for run in thread.runs.values() if run.get("status") in ("preparing", "starting", "running")]
+        if running:
+            run = max(running, key=lambda candidate: candidate.get("ordinal", 0))
+            if thread.script_task is not None and not thread.script_task.done():
+                thread.script_task.cancel()
+            await thread.emit("run.updated", {"id": run["id"], "ordinal": run.get("ordinal", 1), "status": "interrupted"})
+            return
+        for pt_id, pt in list(thread.projected["providerThreads"].items()):
+            if pt.get("pendingBackgroundTasks"):
+                await thread.emit("provider-thread.updated", {**pt, "id": pt_id, "pendingBackgroundTasks": []})
+        for item_id, item in list(thread.projected["turnItems"].items()):
+            if item.get("type") in ("command_execution", "dynamic_tool", "subagent") and item.get("status") in (
+                "pending", "running", "waiting",
+            ):
+                await thread.emit("turn-item.updated", {**item, "id": item_id, "status": "interrupted"})
+        for sub_id, sub in list(thread.projected["subagents"].items()):
+            if sub.get("status") in ("pending", "running", "waiting"):
+                await thread.emit("subagent.updated", {**sub, "id": sub_id, "status": "interrupted"})
 
     async def _subscribe(self, connection: Any, request_id: str, payload: dict[str, Any]) -> None:
         thread = self.threads[payload["threadId"]]

@@ -35,6 +35,12 @@ code.
   default in 0.1.15) is refused like snooze and auto-resume. Stop records written by an earlier Orchid are confirmed again;
   `confirm_stopped` ignores an attempt record bound to another attempt; a launch lost in transit no longer blocks the task
   for good; queued runs are cancelled instead of interrupted; a BLOCKED reason names `remote_run_unconfirmed`.
+  Background work a finished worker leaves behind that T3 does not wait on (a dev server) is stopped with `thread.stop`
+  once the report is in, instead of hanging the attempt; a stop or recovery that finds every run settled but background
+  work, subagents or delegated tasks left sends `thread.stop` instead of nothing. A decline carries feedback only where T3
+  0.1.15 takes it (Claude approvals with `supportsFeedback`), so Codex, ACP and question declines are no longer refused
+  until the approval timeout. Idle compaction "before the cache expires" (T3 dispatches `/compact` into idle Claude
+  threads by itself) is refused (`t3_idle_compaction_enabled`).
 - `orchidctl serve --loop --t3-config FILE` selects the T3 Code engine ([docs/T3_ENGINE.md](docs/T3_ENGINE.md)): a `[t3]` config
   binds a declared instance and model to each role (`[t3.roles.implementation]`, `[t3.roles.review]`, different provider
   families required), takes the scoped session token from `$ORCHID_T3_TOKEN` (or `token_env`) or a 0600 `token_file` (never

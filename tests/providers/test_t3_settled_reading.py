@@ -148,7 +148,9 @@ def test_t3_continuing_threads_after_its_own_restart_is_refused(tmp_path, settin
 
 def test_background_work_t3_waits_on_keeps_the_thread_running(tmp_path):
     """run-1 completed, but a background command it started is still running: when it ends T3 wakes the thread with a new
-    run (``ProviderContinuationService``, no setting). At 3958098 the attempt completed and recovery retired the checkout."""
+    run (``ProviderContinuationService``, no setting). At 3958098 the attempt completed and recovery retired the checkout.
+    Since round 4 the report being in, the leftover command is stopped (``thread.stop``) and the settled thread taken; while
+    T3 does not apply that stop, nothing is concluded."""
 
     request = request_for(tmp_path / "wt", timeout=2.0)
 
@@ -159,11 +161,12 @@ def test_background_work_t3_waits_on_keeps_the_thread_running(tmp_path):
         })
         await thread.finish(report(request))
 
-    with FakeT3Server(leaves_a_background_command) as server:
+    with FakeT3Server(leaves_a_background_command, honor_interrupts=False) as server:
         server.settle_items_on_run_end = False
         adapter = adapter_for(server, tmp_path)
         raw = adapter.invoke_raw(request, CancellationToken())
         assert state_file(tmp_path)["final"] is None
+        assert server.threads["thread-1"].thread_stops  # the leftover work was asked to stop
         assert adapter.confirm_stopped(record(tmp_path)) is False
     assert raw.adapter_status is AdapterStatus.UNCERTAIN and raw.safe_error_code == "t3_thread_may_be_running"
 

@@ -55,6 +55,10 @@ COMMAND_RUNTIME_REQUEST_RESPOND = "runtime-request.respond"
 COMMAND_RUN_INTERRUPT = "run.interrupt"
 # 0.1.15: a run still ``queued`` has no provider turn, so ``run.interrupt`` refuses it ("not interruptible"); it is cancelled.
 COMMAND_QUEUED_RUN_CANCEL = "queued-run.cancel"
+# 0.1.15 ``dispatchThreadStop``: interrupts the thread's running run, or, when every run has settled but background work is
+# left (``derivePendingBackgroundWork``), interrupts that work on the settled latest run (its status stays ``completed``),
+# and stops the thread's app-owned delegated tasks. Accepted whatever the thread's state (nothing to stop is not an error).
+COMMAND_THREAD_STOP = "thread.stop"
 
 # The one runtime mode Orchid accepts for a worker. The others (auto-accept-edits, auto,
 # full-access) either skip approvals or hand them to the provider's own policy.
@@ -66,6 +70,12 @@ RESTRICTED_RUNTIME_MODE = "approval-required"
 FORBIDDEN_SERVER_FLAGS = (
     "loadBalancingEnabled", "snoozeLimitedThreads", "autoResumeLimitedThreads", "continueThreadsAfterServerUpdate",
 )
+# 0.1.15 ``IdleCompactionService``: a few minutes before the prompt cache of a completed ``claudeAgent`` run expires, T3
+# dispatches ``/compact`` into the thread by itself (a new run, ``createdBy: agent``, ``creationSource: server``) when
+# ``resolveIdleCompaction(settings, instanceId)`` is this mode. See ``idle_compaction_instances``.
+IDLE_COMPACTION_AUTO_DISPATCH = "beforeCacheExpires"
+_IDLE_COMPACTION_MODES = frozenset({"onReturn", "beforeCacheExpires", "off"})
+_CLAUDE_DRIVER = "claudeAgent"
 
 DECISION_ACCEPT = "accept"
 DECISION_DECLINE = "decline"
@@ -76,12 +86,18 @@ TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled", "interrup
 # any other status (or none) is never judged: the thread cannot be said to be finished or stopped.
 LIVE_RUN_STATUSES = frozenset({"preparing", "queued", "starting", "running", "waiting"})
 KNOWN_RUN_STATUSES = TERMINAL_RUN_STATUSES | LIVE_RUN_STATUSES
-# Work T3 itself waits on after a run settles and that wakes the thread with a new run when it ends, whatever the settings
-# (0.1.15 ``ProviderContinuationService`` / ``derivePendingBackgroundWork``): background turn items (commands, dynamic tools,
-# subagents) still active, a provider thread's ``pendingBackgroundTasks``, an active subagent, and a delegated completion
-# waiting for delivery. ``isOrchestrationV2WorkActive``: pending, running or waiting.
+# Work left after a run settles that can wake the thread with a new run, whatever the settings (0.1.15
+# ``derivePendingBackgroundWork`` and the providers' ``ProviderContinuationRequests`` offers): background turn items
+# (commands, dynamic tools, subagents) still active, a provider thread's ``pendingBackgroundTasks``, a pull request watch, an
+# active subagent, a delegated completion waiting for delivery. A background command ends with a wake run even when nothing
+# awaited it (Codex, Cursor and Claude offer one when it finishes), so all of it counts. ``isOrchestrationV2WorkActive``:
+# pending, running or waiting.
 ACTIVE_WORK_STATUSES = frozenset({"pending", "running", "waiting"})
 BACKGROUND_TURN_ITEM_TYPES = frozenset({"command_execution", "dynamic_tool", "subagent"})
+# 0.1.15 ``backgroundWorkKindHoldsCompletion``: background tasks of these kinds hold the thread's completion only when
+# ``awaited``; every other kind (``subagent``, ``background_task``, and here any kind this version does not know) holds it.
+_NON_HOLDING_TASK_KINDS = frozenset({"command", "monitor"})
+_PULL_REQUEST_WATCH_PREFIX = "pull-request-watch:"
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
@@ -212,6 +228,18 @@ def message_dispatch_payload(
     }
 
 
+def request_accepts_feedback(request: Mapping[str, Any] | None, decision: str) -> bool:
+    """Whether T3 takes ``feedback`` with this answer: 0.1.15 ``dispatchRuntimeRequestRespond`` refuses the whole answer
+    when feedback comes with anything but a decline of a request whose ``responseCapability`` is ``live`` with
+    ``supportsFeedback: true`` and whose kind is not ``user_input`` (Claude approvals other than questions and MCP
+    elicitations advertise it; Codex, ACP and Cursor requests do not)."""
+
+    if decision != DECISION_DECLINE or not isinstance(request, Mapping) or request.get("kind") == "user_input":
+        return False
+    capability = request.get("responseCapability")
+    return isinstance(capability, Mapping) and capability.get("type") == "live" and capability.get("supportsFeedback") is True
+
+
 def respond_payload(
     *, command_id: str, thread_id: str, request_id: str, decision: str, feedback: str | None = None
 ) -> dict[str, Any]:
@@ -240,6 +268,10 @@ def interrupt_payload(*, command_id: str, thread_id: str, run_id: str) -> dict[s
         "threadId": thread_id,
         "runId": run_id,
     }
+
+
+def thread_stop_payload(*, command_id: str, thread_id: str) -> dict[str, Any]:
+    return {"type": COMMAND_THREAD_STOP, "commandId": safe_id(command_id, label="commandId"), "threadId": thread_id}
 
 
 def queued_run_cancel_payload(*, command_id: str, thread_id: str, run_id: str) -> dict[str, Any]:
@@ -340,6 +372,57 @@ def forbidden_server_flags(config: Any) -> list[str]:
 
     walk(config, 8)
     return sorted(set(seen))
+
+
+def _global_idle_compaction(settings: Mapping[str, Any]) -> Any:
+    """0.1.15 ``globalIdleCompaction``: ``idleCompaction``, else the legacy ``compactIdleThreads`` (a mode, or a switch whose
+    decoded default is ``false``: on means ``beforeCacheExpires``, off ``onReturn``)."""
+
+    mode = settings.get("idleCompaction")
+    if mode is not None:
+        return mode
+    legacy = settings.get("compactIdleThreads", False)
+    if isinstance(legacy, str):
+        return legacy
+    return IDLE_COMPACTION_AUTO_DISPATCH if legacy not in (False, None, 0) else "onReturn"
+
+
+def resolve_idle_compaction(settings: Mapping[str, Any], instance_id: str) -> Any:
+    """0.1.15 ``resolveIdleCompaction``: the instance's ``config.idleCompaction`` unless absent, ``default`` or not a mode
+    (T3 then decodes ``default``), else the environment-wide mode."""
+
+    instances = settings.get("providerInstances")
+    instance = instances.get(instance_id) if isinstance(instances, Mapping) else None
+    config = instance.get("config") if isinstance(instance, Mapping) else None
+    override = config.get("idleCompaction") if isinstance(config, Mapping) else None
+    return override if override in _IDLE_COMPACTION_MODES else _global_idle_compaction(settings)
+
+
+def idle_compaction_instances(config: Any, instance_ids: Iterable[str]) -> list[str]:
+    """The given instances on which T3 would dispatch ``/compact`` into an idle thread by itself (``IdleCompactionService``):
+    a ``claudeAgent`` instance (``providerInstances[id].driver``, or the id ``claudeAgent`` when it has no entry, as T3
+    decides it) whose ``resolve_idle_compaction`` is ``beforeCacheExpires``, or whose environment-wide mode is: T3 falls back
+    to that mode whenever the instance's whole ``config`` fails to decode, which Orchid cannot judge, so a per-instance
+    ``off`` never lifts a global ``beforeCacheExpires`` here. Read from the ``settings`` of ``server.getConfig``; a config
+    without settings shows nothing (as for ``FORBIDDEN_SERVER_FLAGS``)."""
+
+    settings = config.get("settings") if isinstance(config, Mapping) else None
+    if not isinstance(settings, Mapping):
+        return []
+    instances = settings.get("providerInstances")
+    instances = instances if isinstance(instances, Mapping) else {}
+    found = []
+    for instance_id in instance_ids:
+        if instance_id in instances:
+            entry = instances[instance_id]
+            claude = isinstance(entry, Mapping) and entry.get("driver") == _CLAUDE_DRIVER
+        else:
+            claude = instance_id == _CLAUDE_DRIVER
+        if claude and IDLE_COMPACTION_AUTO_DISPATCH in (
+            resolve_idle_compaction(settings, instance_id), _global_idle_compaction(settings),
+        ):
+            found.append(instance_id)
+    return sorted(set(found))
 
 
 def parse_time(value: Any) -> datetime | None:
@@ -477,6 +560,8 @@ class ThreadView:
     items: dict[str, dict[str, Any]] = field(default_factory=dict)
     subagents: dict[str, dict[str, Any]] = field(default_factory=dict)
     provider_threads: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # The thread's pull request links (``thread.pullRequests``); one with a ``watch`` wakes the thread on news.
+    pull_requests: list[dict[str, Any]] = field(default_factory=list)
     runtime_mode: str | None = None
     instance_id: str | None = None
     worktree_path: str | None = None
@@ -489,6 +574,7 @@ class ThreadView:
             self.instance_id = thread.get("providerInstanceId", self.instance_id)
             self.worktree_path = thread.get("worktreePath", self.worktree_path)
             self.project_id = thread.get("projectId", self.project_id)
+            self._pull_requests(thread)
         for key, store in (("runs", self.runs), ("attempts", self.attempts), ("runtimeRequests", self.requests),
                            ("requests", self.requests), ("nodes", self.nodes), ("subagents", self.subagents),
                            ("providerThreads", self.provider_threads)):
@@ -504,6 +590,20 @@ class ThreadView:
     def _item(self, item: Any) -> None:
         if isinstance(item, Mapping) and isinstance(item.get("id"), str):
             self.items[item["id"]] = dict(item)
+
+    def _pull_requests(self, thread: Mapping[str, Any]) -> None:
+        if "pullRequests" in thread:
+            links = thread.get("pullRequests")
+            self.pull_requests = [dict(link) for link in links if isinstance(link, Mapping)] if isinstance(links, list) else []
+
+    def _pull_request_link(self, link: Mapping[str, Any]) -> None:
+        """``thread.pull-request-link-updated`` carries one link (``ThreadPullRequestLink``), keyed by host, repository and
+        number."""
+
+        key = tuple(str(link.get(name, "")).lower() for name in ("host", "repository", "number"))
+        kept = [old for old in self.pull_requests
+                if tuple(str(old.get(name, "")).lower() for name in ("host", "repository", "number")) != key]
+        self.pull_requests = [*kept, dict(link)]
 
     def approval_prompt(self, request_id: str, request: Mapping[str, Any] | None = None) -> tuple[str, str] | None:
         """``(requestKind, text)`` for a request: the command, or the file path.
@@ -564,7 +664,11 @@ class ThreadView:
         elif kind == "subagent.updated" and isinstance(payload.get("id"), str):
             self.subagents[payload["id"]] = {**self.subagents.get(payload["id"], {}), **payload}
         elif kind == "provider-thread.updated" and isinstance(payload.get("id"), str):
-            self.provider_threads[payload["id"]] = {**self.provider_threads.get(payload["id"], {}), **payload}
+            # T3 writes the whole record (``upsertById``): a field left out of the update, such as an emptied
+            # ``pendingBackgroundTasks``, is gone, never kept from before.
+            self.provider_threads[payload["id"]] = dict(payload)
+        elif kind == "thread.pull-request-link-updated":
+            self._pull_request_link(payload)
         elif kind == "turn-item.updated":
             self._item(payload)
         elif kind == "provider-turn.updated":
@@ -573,6 +677,9 @@ class ThreadView:
             mode = payload.get("runtimeMode") if "runtimeMode" in payload else payload.get("mode")
             if isinstance(mode, str):
                 self.runtime_mode = mode
+        elif isinstance(kind, str) and kind.startswith("thread.") and "pullRequests" in payload:
+            # Events whose payload is the whole thread (``OrchestrationV2AppThreadJson``) carry its pull request links.
+            self._pull_requests(payload)
 
     def latest_run(self) -> dict[str, Any] | None:
         runs = [run for run in self.runs.values() if isinstance(run, Mapping)]
@@ -581,10 +688,19 @@ class ThreadView:
     def pending_requests(self) -> list[dict[str, Any]]:
         return [dict(req) for req in self.requests.values() if req.get("status") == "pending"]
 
-    def pending_continuation(self) -> bool:
-        """Whether T3 may start another run of this thread by itself once the current ones settle (see
-        ``ACTIVE_WORK_STATUSES``). Anything not clearly finished counts: a thread with pending work is never idle."""
+    def background_tasks(self) -> list[dict[str, Any]]:
+        """The background work of the thread as 0.1.15 ``derivePendingBackgroundWork`` lists it (without its settled-run
+        gate, and over every provider thread): each provider thread's ``pendingBackgroundTasks``; each background turn item
+        still active (not a persistent dynamic tool, not of a rolled-back run) as ``pendingTaskFromTurnItem`` names its kind;
+        each watched pull request as ``pullRequestWatchTasks`` does. A malformed entry is an unknown kind."""
 
+        tasks: list[dict[str, Any]] = []
+        for thread in self.provider_threads.values():
+            pending = thread.get("pendingBackgroundTasks")
+            if isinstance(pending, list):
+                tasks.extend(dict(task) if isinstance(task, Mapping) else {"kind": None} for task in pending)
+            elif pending:
+                tasks.append({"kind": None})
         rolled_back = {run_id for run_id, run in self.runs.items() if run.get("status") == "rolled_back"}
         for item in self.items.values():
             if item.get("type") not in BACKGROUND_TURN_ITEM_TYPES or item.get("status") not in ACTIVE_WORK_STATUSES:
@@ -593,16 +709,46 @@ class ThreadView:
                 continue  # T3 does not wait on a persistent dynamic tool
             if item.get("runId") is not None and item.get("runId") in rolled_back:
                 continue
-            return True
-        if any(agent.get("status") in ACTIVE_WORK_STATUSES for agent in self.subagents.values()):
-            return True
-        if any(thread.get("pendingBackgroundTasks") for thread in self.provider_threads.values()):
-            return True
+            kind = {"subagent": "subagent", "dynamic_tool": "background_task"}.get(str(item.get("type")))
+            if kind is None:
+                kind = "monitor" if item.get("monitor") is True else "command"
+            tasks.append({"taskId": str(item.get("id")), "kind": kind})
+        for link in self.pull_requests:
+            watch = link.get("watch")
+            if watch is None or link.get("source") == "stack-dismissed":
+                continue
+            watch = watch if isinstance(watch, Mapping) else {}
+            snapshot = link.get("snapshot") if isinstance(link.get("snapshot"), Mapping) else {}
+            quiet = watch.get("checksPending") is False and watch.get("until") != "merged" and snapshot.get("state") != "merged"
+            tasks.append({"taskId": f"{_PULL_REQUEST_WATCH_PREFIX}{link.get('number')}", "kind": "monitor", "awaited": not quiet})
+        return tasks
+
+    def _active_subagent(self) -> bool:
+        return any(agent.get("status") in ACTIVE_WORK_STATUSES for agent in self.subagents.values())
+
+    def _open_delegated_completion(self) -> bool:
         for run in self.runs.values():
             cohort = run.get("delegatedCompletion")
             if isinstance(cohort, Mapping) and cohort.get("disposition") == "open" and cohort.get("delivery") is not None:
                 return True
         return False
+
+    def pending_continuation(self) -> bool:
+        """Whether T3 may start another run of this thread by itself once the current ones settle (see
+        ``ACTIVE_WORK_STATUSES``). Anything not clearly finished counts: a thread with pending work is never idle."""
+
+        return bool(self.background_tasks()) or self._active_subagent() or self._open_delegated_completion()
+
+    def continuation_holds(self) -> bool:
+        """Whether T3 itself still holds the thread's work open (0.1.15 ``backgroundWorkHoldsCompletion``): a background task
+        that is ``awaited`` or of a kind other than a plain command or monitor, an active subagent, or a delegated
+        completion waiting for delivery. Work that does not hold (a dev server left running, a monitor) still counts as
+        ``pending_continuation``: it can end in a wake run."""
+
+        holding = any(
+            task.get("awaited") is True or task.get("kind") not in _NON_HOLDING_TASK_KINDS for task in self.background_tasks()
+        )
+        return holding or self._active_subagent() or self._open_delegated_completion()
 
 
 def _sequence(value: Any) -> int:
@@ -706,6 +852,20 @@ class ThreadStreamReader:
         """Every run that is not terminal (only meaningful once ``current``)."""
 
         return {run_id for run_id, run in self.view.runs.items() if run.get("status") not in TERMINAL_RUN_STATUSES}
+
+    def leftover_background_work(self) -> bool:
+        """The worker is done but left work behind that T3 does not wait on: every run terminal, the latest one completed
+        with its output submitted, and the only work left is background work that does not hold the thread's completion
+        (``continuation_holds``), such as a dev server. That work can still wake the thread with a new run when it ends, so
+        the thread is not settled until it is stopped (``thread.stop``). A run without output never counts: the worker
+        may be waiting for that work to wake it."""
+
+        if not self.current or not self.view.runs or self.live_run_ids():
+            return False
+        if not self.view.pending_continuation() or self.view.continuation_holds():
+            return False
+        latest = self.view.latest_run()
+        return latest is not None and latest.get("status") == "completed" and bool(latest.get("output"))
 
     def quiescent(self) -> bool:
         """Current, every run terminal, and nothing T3 waits on that would start another run by itself. This is what the
