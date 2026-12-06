@@ -197,6 +197,29 @@ code.
 
 ### Fixed
 
+- Review reports never go into the reviewed checkout. Each review dispatch, for every provider, writes to a fresh private
+  directory the supervisor creates outside every worktree (`<artifact_root>/review-reports/orchid-review-<random>/
+  worker-output.json`, directories `0700`, owned by the supervisor's user, never named to the worker); implementation and
+  revision keep the ticket's `required_report` path. A ticket whose report path is outside `.orchid/` (e.g.
+  `var/reports/<task>.json`) made the T3 reviewer fail with `t3_adapter_error`: the read-only review checkout cannot create
+  it; and no path in the checkout is safe anyway, because the repository can track a file, directory or symlink at any name
+  (`.orchid` included, possibly pointing outside the checkout) and a reviewer that can run commands could swap a directory on
+  the path during the write. `ProviderRequest` accepts an output path outside the worktree only for a review and only in that
+  shape (symlink-free, private directories); the T3 engine writes it one component at a time without following a symlink
+  and exclusively (`O_EXCL|O_NOFOLLOW`), so a directory swapped after the request was built makes the write fail
+  (`t3_output_unwritable`) instead of landing elsewhere. A tracked `.orchid` file or outward symlink no longer crashes or
+  strands review dispatch, restart or configured recovery: no review request resolves anything through the checkout. The
+  reserved path is persisted with the invocation and recovery reads it from there; a review result saved by an earlier
+  version under the ticket's path still recovers where its invocation was bound. Native Codex (whose
+  `codex_permissions.py` output-boundary check is part of its qualification binding) refuses a supervisor-area review
+  report before launch (`codex_output_path_escape`) instead of writing into the checkout; native Codex reviews are not
+  dispatched by the supervisor (`real_review_authorization_contract_unavailable`). The T3 engine names a report location it
+  cannot write (`t3_output_unwritable`, `output_error=EACCES`) and records an unexpected exception's type and Orchid code
+  location (`exception_type`, `exception_at`, never its message) in `failure_detail` and a warning log line. The T3 review
+  prompt carries the trusted test results recorded for the candidate (`trusted_checks`), tells the reviewer not to rerun
+  tests (T3 runs Codex in `approval-required` mode under a `readOnly` sandbox that cannot write temporary files) and not to
+  report `blocked` for that, drops the commit rules, and suggests inspection commands the shell-wrapper rule accepts
+  (`git log <base>..<candidate>`, `git show --stat`, no `%` formats).
 - Read-only review output that names the candidate's files or commit is
   rejected instead of accepted as approval
   (`docs/PHASE2D4_1_READ_ONLY_REVIEW_CONTRACT_REPORT.md`,

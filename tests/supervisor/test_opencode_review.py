@@ -11,6 +11,7 @@ from config import (AdapterCapabilityView, build_ready_availability_view, build_
                     load_configuration, resolve_execution_target, RouteExhaustedDecision)
 from config.schema import ContributorIdentity, LogicalRole, LifecycleRole, ExecutionRoutingRequest
 from contracts import WorkerInput
+from contracts.review_report import reserve_review_report
 from execution.candidate import CandidateError
 from execution.process.managed import write_record
 from providers.opencode_review_runtime import CANDIDATE, TASK, EXECUTION
@@ -69,7 +70,10 @@ def setup_selection(tmp_path,monkeypatch):
     snapshot=NS(snapshot_id='review-snapshot')
     service=NS(load_verified_snapshot=lambda sid:snapshot,contributor_from_execution=lambda e:contributor,
                composition=NS(registry=ProviderRegistry()))
-    supervisor=NS(configured_execution=service,_latest_execution=lambda *a,**kw:{})
+    (tmp_path/'artifacts').mkdir(mode=0o700)
+    reserved=reserve_review_report(tmp_path/'artifacts'/'review-reports')
+    supervisor=NS(configured_execution=service,_latest_execution=lambda *a,**kw:{},
+                  review_report_path={EXECUTION:reserved}.__getitem__)
     prepared=NS(selected_target=target,snapshot=snapshot,snapshot_artifact={'sha256':'snapshot-hash'})
     return route,supervisor,task,prepared,worker,grants
 
@@ -78,6 +82,10 @@ def test_prepared_grant_binds_source_prompt_snapshot_and_account(tmp_path,monkey
     route,supervisor,task,prepared,worker,grants=setup_selection(tmp_path,monkeypatch)
     route.validate_selection(supervisor,task,prepared,worker)
     assert len(grants)==1 and grants[0]['snapshot_sha256']=='snapshot-hash'
+    # the binding names the private destination the supervisor reserved for this dispatch, outside the checkout
+    reserved=Path(grants[0]['output_path'])
+    assert reserved.parent.parent==(tmp_path/'artifacts'/'review-reports').resolve() and reserved.parent.is_dir()
+    assert worker.worktree_path not in reserved.parents
     assert grants[0]['account']=={'synthetic':True}
     assert set(grants[0]['view'])=={'greeting.py','test_greeting.py','README.md'}
     prompt=json.loads((route.review_root/'prompt.txt').read_text())

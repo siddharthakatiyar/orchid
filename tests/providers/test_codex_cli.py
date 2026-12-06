@@ -1291,7 +1291,8 @@ def test_frozen_request_cannot_place_read_smoke_translation_outside_repository(t
     from contracts import ContractValidationError
 
     adapter, request, _, capture, _ = _adapter(tmp_path, role="review")
-    with pytest.raises(ContractValidationError, match="output_path must stay inside"):
+    # a review report may leave the worktree only for a supervisor-owned review report directory
+    with pytest.raises(ContractValidationError, match="supervisor-owned review report path"):
         replace(request, output_path=adapter.engine_config.artifact_base_path / "worker-output.json")
     assert not capture.exists()
 

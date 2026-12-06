@@ -17,6 +17,7 @@ from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from .limits import LimitSignal
+from .review_report import ReviewReportPathError, validate_review_report_path
 
 CONTRACT_VERSION = "1"
 WORKER_OUTPUT_SCHEMA = "worker_output/v1"
@@ -130,7 +131,16 @@ class ProviderRequest:
         resolved_output = Path(output).resolve()
         worktree = self.worker.worktree_path
         if resolved_output == worktree or worktree not in resolved_output.parents:
-            raise ContractValidationError("provider output_path must stay inside the assigned worktree")
+            # A review report may (and when the supervisor dispatches one, does) go to a supervisor-owned directory
+            # outside every worktree (``contracts.review_report``); nothing else may leave the worktree.
+            if self.worker.role != "review" or self.output_path is None:
+                raise ContractValidationError("provider output_path must stay inside the assigned worktree")
+            try:
+                resolved_output = validate_review_report_path(Path(self.output_path))
+            except (ReviewReportPathError, OSError):
+                raise ContractValidationError(
+                    "a review output_path outside the worktree must be a supervisor-owned review report path"
+                ) from None
         object.__setattr__(self, "output_path", resolved_output)
 
 
