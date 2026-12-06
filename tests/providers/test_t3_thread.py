@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import shlex
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -523,32 +524,45 @@ def test_usage_limit_parks_the_task_in_provider_wait_with_the_reset_time(tmp_pat
     assert len(t3_keys) == 1 and keys[t3_keys[0]].retry_at == reset
 
 
+
 def test_a_codex_style_shell_wrapper_is_judged_by_its_inner_command(tmp_path):
-    """Codex runs commands as ``/bin/bash -lc '<cmd>'``; the policy must judge ``<cmd>``, and only a plain wrapper."""
+    """Codex runs commands as ``/bin/bash -lc '<cmd>'``. A plain wrapper whose command is literal words is judged by those
+    words; anything the shell could expand or split differently is never unwrapped."""
 
-    from providers.t3_approvals import _argv
+    from providers.t3_approvals import wrapped_inner
 
-    assert _argv("/bin/bash -lc 'git status --short --branch'") == ("git", "status", "--short", "--branch")
-    assert _argv(["/bin/zsh", "-lc", "python3 -m pytest -q"]) == ("python3", "-m", "pytest", "-q")
-    assert _argv("bash -c 'ls src'") == ("ls", "src")
-    assert _argv("sh -c 'git diff HEAD~1'") == ("git", "diff", "HEAD~1")
-    # shell syntax inside the wrapper is still refused, however it is quoted
-    assert _argv("/bin/bash -lc 'git status && rm -rf src'") == ()
-    assert _argv(["/bin/bash", "-lc", "git status; curl x"]) == ()
-    assert _argv(["/bin/bash", "-lc", "cat $(echo secrets)"]) == ()
-    # nested wrappers, unknown shells or paths, other flags, extra words: never unwrapped
-    assert _argv("bash -c 'bash -c ls'") == ()
-    assert _argv("/tmp/bash -lc 'git status'") == ("/tmp/bash", "-lc", "git status")
-    assert _argv("python3 -c 'git status'") == ("python3", "-c", "git status")
-    assert _argv("/bin/bash -x -c 'git status'") == ("/bin/bash", "-x", "-c", "git status")
-    assert _argv("/bin/bash -lc 'git status' extra") == ("/bin/bash", "-lc", "git status", "extra")
-    assert _argv("/bin/bash -lc ''") == ()
-    assert _argv("/bin/bash -lc \"unterminated") == ()
+    w = lambda text: wrapped_inner(tuple(shlex.split(text)))
+    assert w("/bin/bash -lc 'git status --short --branch'") == ("git", "status", "--short", "--branch")
+    assert wrapped_inner(("/bin/zsh", "-lc", "python3 -m pytest -q")) == ("python3", "-m", "pytest", "-q")
+    assert w("bash -c 'ls src/app.py'") == ("ls", "src/app.py")
+    assert w("sh -c 'git diff HEAD~1'") is None  # ~ is shell syntax
+    for expands in ("ls *.py", "ls src/?", "ls [ab]", "echo {a,b}", "cat ~/x", "git status # x", "git status\r",
+                    "git  status", " git status", "git status ", "git 'status'", 'git "status"', "git\\ status",
+                    "git status\tx", "echo !1", "echo $HOME", ""):
+        assert wrapped_inner(("/bin/bash", "-lc", expands)) is None, repr(expands)
+    for not_wrapper in (("/tmp/bash", "-lc", "git status"), ("python3", "-c", "git status"),
+                        ("/bin/bash", "-x", "-c", "git status"), ("/bin/bash", "-lc", "git status", "extra"),
+                        ("/bin/bash", "-i", "git status"), ("bash", "-lc", "bash -c ls")):
+        assert wrapped_inner(not_wrapper) is None, not_wrapper
 
     worktree = tmp_path / "wt"
-    store, project = set_policy(tmp_path)
+    store, project = set_policy(tmp_path, allowed_commands=["git status", "show-args a.txt"])
     gate = PolicyApprovalGate(store, project, engine_alias="t3_engine", provider_alias="t3-claude", worktree=worktree)
-    decide = lambda command: gate.decide(build_query({"id": "r", "kind": "command", "command": command}))
-    assert decide("/bin/bash -lc 'pytest -q'").accept
-    assert not decide("/bin/bash -lc 'rm -rf /'").accept
-    assert not decide("/tmp/bash -lc 'pytest -q'").accept
+    # the shape Codex requests arrive in: the command on the command_execution item's input, the prompt carrying a cwd line
+    codex = lambda command: gate.decide(build_query(
+        {"id": "r", "kind": "command"}, {"type": "command_execution", "input": {"command": command}},
+        ("command", f"{command}\ncwd {worktree}")))
+    assert codex("/bin/bash -lc 'git status --short --branch'") == ApprovalVerdict(True, "standing_policy")
+    assert codex("/bin/bash -lc 'pytest -q'").accept
+    assert not codex("/bin/bash -lc 'rm -rf src'").accept
+    assert not codex("/bin/bash -lc 'show-args *.txt'").accept  # bash would expand it to arguments not judged
+    assert not codex("/bin/bash -lc 'git status && rm -rf src'").accept
+    assert not codex("/tmp/bash -lc 'git status'").accept
+    # the prompt alone (cwd line included) is still unreadable, as before
+    prompt_only = gate.decide(build_query({"id": "r", "kind": "command"}, None,
+                                          ("command", f"/bin/bash -lc 'git status'\ncwd {worktree}")))
+    assert prompt_only == ApprovalVerdict(False, "command_unreadable")
+    # a rule that names the wrapper itself keeps working
+    store2, project2 = set_policy(tmp_path / "p2", allowed_commands=["/bin/bash -c 'git status'"])
+    gate2 = PolicyApprovalGate(store2, project2, engine_alias="t3_engine", provider_alias="t3-claude", worktree=worktree)
+    assert gate2.decide(build_query({"id": "r", "kind": "command", "command": "/bin/bash -c 'git status'"})).accept
