@@ -2,8 +2,9 @@
 
 1. The review checkout is read-only except ``.orchid/``; the ticket's report path (``var/reports/<task>.json``) cannot be
    created there, and the adapter's ``PermissionError`` surfaced as an opaque ``t3_adapter_error``. A review report now goes
-   to a directory the supervisor reserves under ``.orchid/`` for each dispatch (``reserve_review_report``), a location that
-   cannot be written is named, and any unexpected exception records its type and code location (never its message).
+   to a private directory the supervisor reserves outside every worktree for each dispatch (``reserve_review_report``), a
+   location that cannot be written is named, and any unexpected exception records its type and code location (never its
+   message).
 2. In ``approval-required`` mode T3 runs Codex with a ``readOnly`` sandbox, which cannot write temporary files, so the
    reviewer cannot run the required tests. The review prompt carries the control plane's own test results instead and
    tells the reviewer not to run tests and not to report ``blocked`` for it.
@@ -29,7 +30,7 @@ from providers.t3_adapter import T3ThreadAdapter, build_t3_prompt
 from providers.t3_approvals import policy_authorizer_factory, wrapped_inner
 from state import StateStore
 from supervisor.demo import create_demo_fixture
-from supervisor.review_report import reserve_review_report
+from contracts.review_report import reserve_review_report
 from tests.providers.t3_fake import FakeT3Server
 from tests.providers.test_t3_thread import (
     HEAD,
@@ -75,13 +76,21 @@ def review_worktree(tmp_path):
             path.chmod(path.stat().st_mode | stat.S_IWUSR)
 
 
+def report_root(worktree: Path) -> Path:
+    """A supervisor artifact root's review report directory, beside (not inside) the checkout."""
+
+    root = worktree.parent / "artifacts"
+    root.mkdir(mode=0o700, exist_ok=True)
+    return root / "review-reports"
+
+
 def review_request(worktree: Path, *, output_path: Path | None = None) -> ProviderRequest:
     worker = WorkerInput(
         execution_id="T-24-r3-review-T-24-r3-6", task=TICKET, repository_path=worktree, worktree_path=worktree,
         context_packet={"review_request": {"verification": VERIFICATION}}, permitted_tools=(), timeout_seconds=30.0,
         maximum_attempts=1, role="review", input_sha=HEAD, candidate_sha=HEAD,
     )
-    path = output_path or reserve_review_report(worktree)
+    path = output_path or reserve_review_report(report_root(worktree))
     return ProviderRequest("invoke-review", worker, "t3-codex", output_path=path)
 
 
@@ -105,12 +114,14 @@ def finishes_with(report):
 # -- 1: the report of a read-only review checkout ------------------------------------------------
 
 
-def test_a_review_report_goes_to_a_fresh_reserved_directory_under_orchid_not_the_tickets_path(review_worktree):
-    first, second = reserve_review_report(review_worktree), reserve_review_report(review_worktree)
-    orchid = (review_worktree / ".orchid").resolve()
+def test_a_review_report_goes_to_a_fresh_private_directory_outside_the_checkout(review_worktree):
+    root = report_root(review_worktree)
+    first, second = reserve_review_report(root), reserve_review_report(root)
     for path in (first, second):
-        assert path.parent.parent == orchid and path.name == "worker-output.json"
+        assert path.parent.parent == root.resolve() and path.name == "worker-output.json"
+        assert review_worktree.resolve() not in path.parents
         assert path.parent.is_dir() and not path.parent.is_symlink() and not any(path.parent.iterdir())
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700 and stat.S_IMODE(root.stat().st_mode) == 0o700
     assert first.parent != second.parent  # one per dispatch
 
 
@@ -120,7 +131,7 @@ def test_a_read_only_review_worktree_produces_a_written_report(tmp_path, review_
         raw = adapter_for(server, tmp_path).invoke_raw(request, CancellationToken())
     assert raw.adapter_status is AdapterStatus.COMPLETED, raw.safe_error_code
     written = request.output_path
-    assert written.parent.parent == (review_worktree / ".orchid").resolve()
+    assert written.parent.parent == report_root(review_worktree).resolve()
     assert raw.structured_output_artifact.path == written
     assert json.loads(written.read_text())["role"] == "review"
     # the reviewed tree itself stays read-only and untouched
@@ -129,7 +140,7 @@ def test_a_read_only_review_worktree_produces_a_written_report(tmp_path, review_
 
 def test_an_unwritable_report_location_is_named_instead_of_an_opaque_adapter_error(tmp_path, review_worktree):
     request = review_request(review_worktree)
-    request.output_path.parent.chmod(0o500)  # the reserved directory, made unwritable
+    request.output_path.parent.chmod(0o500)  # the reserved directory, made unwritable (still private)
     with FakeT3Server(finishes_with(review_report(request))) as server:
         raw = adapter_for(server, tmp_path).invoke_raw(request, CancellationToken())
     assert raw.adapter_status is AdapterStatus.MISCONFIGURED
@@ -173,7 +184,7 @@ def test_the_review_prompt_carries_the_control_planes_test_results_and_forbids_r
     rules = text[text.index("\n\nRules:"):]
     assert "Do not run the required tests" in rules
     # the verifier runs in the implementation worktree, not a sandbox on the candidate: name the results for what they are
-    assert "SELF_TEST results recorded for this candidate SHA" in rules and "sandbox on" not in rules
+    assert "trusted test results for this candidate" in rules and "SELF_TEST" not in rules and "sandbox on" not in rules
     assert "exact candidate in its own" not in rules
     assert "never report `blocked` only because you could not run a test or write a file" in rules
     assert "Commit your work" not in rules and "Run each required test" not in rules
@@ -252,8 +263,8 @@ def test_a_t3_reviewer_completes_a_task_whose_report_path_is_outside_orchid(tmp_
         assert len(server.launches) == 2
     assert seen["writable"] is False  # the reviewer ran on the read-only checkout
     assert [check["status"] for check in seen["checks"]] == ["succeeded"]
-    [report] = (seen["worktree"] / ".orchid").glob("report-*/worker-output.json")
+    [report] = (fixture.artifacts / "review-reports").glob("orchid-review-*/worker-output.json")
     assert json.loads(report.read_text())["role"] == "review"
-    assert not (seen["worktree"] / ".orchid" / "worker-output.json").exists()
+    assert not list((seen["worktree"] / ".orchid").iterdir())  # nothing was written into the checkout
     assert not (seen["worktree"] / "var").exists()
     assert outcome.state == "DONE"

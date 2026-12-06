@@ -45,6 +45,13 @@ from contracts import (
     validate_worker_output,
 )
 from contracts.limits import LimitKind, LimitSignal
+from contracts.review_report import (
+    ReviewReportDestinationError,
+    is_review_report_path,
+    reserve_review_report,
+    review_report_root,
+    unreserved_review_report_path,
+)
 from execution.process import LocalProcessRunner
 from git.worktree import WorktreeManager
 from policy import gate as policy_gate
@@ -63,12 +70,6 @@ from .configured_execution import (
 from .integration import DeterministicIntegrator
 from .provider_wait import build_live_availability_view
 from .pull_request import PullRequestError, publish, worker_environment
-from .review_report import (
-    REVIEW_WRITABLE_DIR,
-    ReviewReportDestinationError,
-    reserve_review_report,
-    unreserved_review_report_path,
-)
 from .verification import DeterministicVerifier
 
 
@@ -187,6 +188,9 @@ class TruthSliceSupervisor:
         self.repo_path = Path(repo_path).resolve()
         self.artifact_root = Path(artifact_root).resolve()
         self.artifact_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Review reports go here, outside every worktree (``contracts.review_report``): one fresh private directory per
+        # review dispatch, written only by Orchid's adapters and never named to a worker as a writable path.
+        self.review_report_root = review_report_root(self.artifact_root)
         runtime_limits = (
             configured_execution.runtime_limits if configured_execution is not None else None
         )
@@ -937,10 +941,10 @@ class TruthSliceSupervisor:
             role="review",
             base_sha=candidate_sha,
         )
-        # The checkout's one writable place. A repository entry already there is left alone: each review dispatch
-        # reserves its report directory under ``.orchid`` only when it is a real directory (``reserve_review_report``).
-        if not os.path.lexists(record.path / REVIEW_WRITABLE_DIR):
-            (record.path / REVIEW_WRITABLE_DIR).mkdir(mode=0o700)
+        # The checkout's one writable place (never the review report's: that is outside the checkout). A repository
+        # entry already at ``.orchid`` (a file, or a symlink to anywhere) is left alone and never followed.
+        if not os.path.lexists(record.path / ".orchid"):
+            (record.path / ".orchid").mkdir(mode=0o700)
         diff_text = self._git(
             self.repo_path, "diff", "--binary", str(task["base_sha"]), candidate_sha
         )
@@ -1455,10 +1459,37 @@ class TruthSliceSupervisor:
         self._after_transition(TaskState.DONE)
         return "done"
 
-    def _reserve_review_report(self, execution_id: str, worktree: Path) -> Path:
-        path = reserve_review_report(worktree)
+    def _reserve_review_report(self, execution_id: str) -> Path:
+        path = reserve_review_report(self.review_report_root)
         self._review_reports[execution_id] = path
         return path
+
+    def _is_review_report(self, path: Path | str | None) -> bool:
+        """``path`` is a review report destination under this supervisor's own report root."""
+
+        if not is_review_report_path(path):
+            return False
+        root = self.review_report_root.resolve()
+        return Path(os.path.normpath(str(path))).parent.parent == root
+
+    def _review_request_path(self, bound: Path | str | None) -> Path:
+        """The ``output_path`` of a review request rebuilt during recovery: the destination bound to the original
+        invocation when it is one of this supervisor's report directories, otherwise (an earlier version's path inside
+        the checkout, or no recorded invocation) a placeholder that is never written. Nothing in the checkout is resolved,
+        so a repository entry at ``.orchid`` cannot make the request invalid."""
+
+        if self._is_review_report(bound):
+            return Path(os.path.normpath(str(bound)))
+        return unreserved_review_report_path(self.review_report_root)
+
+    def _check_review_report_path(self, report_path: str, bound: Path | None) -> None:
+        """A persisted review result names either one of this supervisor's report directories or exactly the path its
+        invocation was bound to (a result an earlier version wrote under the ticket's path)."""
+
+        if self._is_review_report(report_path):
+            return
+        if bound is None or os.path.realpath(report_path) != os.path.realpath(bound):
+            raise RuntimeError("persisted review report path does not match its invocation")
 
     def review_report_path(self, execution_id: str) -> Path:
         """The report destination reserved for the dispatch of review ``execution_id`` now in progress."""
@@ -1508,10 +1539,10 @@ class TruthSliceSupervisor:
             f"invoke-{execution_id}",
             worker,
             provider,
-            # A review dispatch binds its own reserved destination (``_invoke_or_recover``); until then the request
-            # names a placeholder that is never created.
+            # A review dispatch binds its own reserved destination outside the checkout (``_invoke_or_recover``); until
+            # then the request names a placeholder there that is never created.
             output_path=(
-                unreserved_review_report_path(worktree)
+                unreserved_review_report_path(self.review_report_root)
                 if role == "review"
                 else worktree / task["required_report"]["relative_path"]
             ),
@@ -1570,8 +1601,8 @@ class TruthSliceSupervisor:
         service = self.configured_execution
         assert service is not None
         task_id = str(task["task_id"])
-        # Implementation and revision write the ticket's report path. A review report goes to a directory reserved per
-        # dispatch (``reserve_review_report``); recovery reads the path persisted with the invocation, never recomputes it.
+        # Implementation and revision write the ticket's report path. A review report goes to a private directory the
+        # supervisor reserves per dispatch outside every worktree; recovery reads the path persisted with the invocation.
         output_path: Path | None = (
             None if role == "review" else worktree / task["required_report"]["relative_path"]
         )
@@ -1647,7 +1678,9 @@ class TruthSliceSupervisor:
                 else None
             )
             request = service.provider_request_from_snapshot(
-                snapshot, worker, output_path=bound or output_path or unreserved_review_report_path(worktree)
+                snapshot,
+                worker,
+                output_path=self._review_request_path(bound) if role == "review" else bound or output_path,
             )
             target = selected_target_from_snapshot(snapshot)
             raw = ProviderExecutionResult(
@@ -1728,7 +1761,7 @@ class TruthSliceSupervisor:
                 return _ConfiguredCallOutcome(None, None, None, budget_stop=budget_stop)
             if role == "review":
                 # A fresh destination per dispatch, before anything of this invocation is persisted.
-                output_path = self._reserve_review_report(execution_id, worktree)
+                output_path = self._reserve_review_report(execution_id)
             assert output_path is not None
             routing_request = service.routing_request(
                 execution_id=execution_id,
@@ -1883,11 +1916,14 @@ class TruthSliceSupervisor:
         report = payload["worker_report"]
         # The report path bound to the original invocation (persisted before dispatch), so a result written by an earlier
         # version, or for a review dispatched to a reserved directory, is read where it was written.
-        output_path = (
-            self._bound_report_path(f"invocation-{snapshot.invocation_id}")
-            or output_path
-            or Path(report["path"])
-        )
+        bound = self._bound_report_path(f"invocation-{snapshot.invocation_id}")
+        if role == "review":
+            self._check_review_report_path(report["path"], bound)
+            output_path = self._review_request_path(report["path"])
+        else:
+            output_path = bound or output_path or Path(report["path"])
+            if Path(report["path"]).resolve() != output_path.resolve():
+                raise RuntimeError("persisted configured worker report path mismatch")
         worker = self._worker_input(
             task,
             execution_id=execution_id,
@@ -1916,8 +1952,6 @@ class TruthSliceSupervisor:
         ):
             raise RuntimeError("persisted configured execution result identity mismatch")
         output = None
-        if Path(report["path"]).resolve() != output_path.resolve():
-            raise RuntimeError("persisted configured worker report path mismatch")
         if report["schema_valid"]:
             output = validate_worker_output(
                 self._read_json_hashed(Path(report["path"]), report["sha256"]),
@@ -2418,12 +2452,14 @@ class TruthSliceSupervisor:
             report_path = payload["worker_report"]["path"]
             # Read the report where the original invocation was told to write it (an earlier version's path, or this
             # review's reserved directory), not where this request would put a new one.
-            request = _replace(
-                request,
-                output_path=self._bound_report_path(f"invocation-{request.worker.execution_id}") or Path(report_path),
-            )
-            if Path(report_path).resolve() != Path(request.output_path):
-                raise RuntimeError("persisted worker report path does not match recovery request")
+            bound = self._bound_report_path(f"invocation-{request.worker.execution_id}")
+            if request.worker.role == "review":
+                self._check_review_report_path(report_path, bound)
+                request = _replace(request, output_path=self._review_request_path(report_path))
+            else:
+                request = _replace(request, output_path=bound or Path(report_path))
+                if Path(report_path).resolve() != Path(request.output_path):
+                    raise RuntimeError("persisted worker report path does not match recovery request")
             if payload["worker_report"]["schema_valid"]:
                 report_payload = self._read_json_hashed(
                     Path(report_path), payload["worker_report"]["sha256"]
@@ -2439,8 +2475,11 @@ class TruthSliceSupervisor:
             )
             if invocation_payload.get("invocation_id") != request.invocation_id:
                 raise RuntimeError("persisted invocation identity does not match recovery request")
-            if isinstance(invocation_payload.get("output_path"), str):
-                request = _replace(request, output_path=Path(invocation_payload["output_path"]))
+            bound_output = invocation_payload.get("output_path")
+            if request.worker.role == "review":
+                request = _replace(request, output_path=self._review_request_path(bound_output))
+            elif isinstance(bound_output, str):
+                request = _replace(request, output_path=Path(bound_output))
             identity = self.gateway.identity(request.provider_name)
             audit = (
                 AuditMetadata.for_request(request, identity)
@@ -2474,7 +2513,7 @@ class TruthSliceSupervisor:
             if request.worker.role == "review":
                 request = _replace(
                     request,
-                    output_path=self._reserve_review_report(request.worker.execution_id, request.worker.worktree_path),
+                    output_path=self._reserve_review_report(request.worker.execution_id),
                 )
             invocation_path, invocation_hash = self._write_json_immutable(
                 self._task_artifacts(task_id) / request.worker.execution_id / "invocation.json",

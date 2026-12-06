@@ -35,6 +35,7 @@ from contracts import (
     validate_worker_output,
 )
 from contracts.limits import MAX_RESET_HORIZON
+from contracts.review_report import ReviewReportPathError, write_review_report
 
 from .base import PreflightResult
 from .outcome import AdapterArtifact, AdapterStatus, RawAdapterOutcome
@@ -243,18 +244,17 @@ class _ThreadStopper:
 def _write_report(path: Path, value: Mapping[str, Any], *, role: str) -> None:
     """Write the validated report exactly where the supervisor reads it (``request.output_path``).
 
-    A review report goes into the directory the supervisor reserved for this dispatch: it is never created here, and the
-    report is created exclusively without following a symlink, so a review never writes through, over or into an entry of
-    the checkout. Implementation and revision keep the ticket's path."""
+    A review report goes only to the private directory the supervisor reserved for this dispatch outside every worktree
+    (``contracts.review_report``): it is reached without following a symlink on any component and created exclusively, so
+    neither the checkout's contents nor a directory swapped after the request was built can redirect it. A review request
+    naming any other place (inside the checkout) is refused. Implementation and revision keep the ticket's path."""
 
     data = (json.dumps(dict(value), indent=2, sort_keys=True) + "\n").encode("utf-8")
     if role != "review":
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "wb") as stream:
-        stream.write(data)
+    write_review_report(path, data)
 
 
 def _same_path(reported: Any, expected: str) -> bool:
@@ -292,9 +292,10 @@ _REVIEW_RULES = (
     "checkout of the candidate: do not edit or create files and do not commit. A write that fails there is expected, "
     "not a blocker.",
     *_SHARED_RULES,
-    "Do not run the required tests. `trusted_checks` holds the control plane's SELF_TEST results recorded for this "
-    "candidate SHA; the sandbox you run in cannot write temporary files, so test runners fail there. Judge the change from the diff, the source and those results, and never report `blocked` "
-    "only because you could not run a test or write a file. Report `blocked` only when you cannot read the change at all.",
+    "Do not run the required tests. `trusted_checks` holds the trusted test results for this candidate, recorded by "
+    "the control plane; the sandbox you run in cannot write temporary files, so test runners fail there. Judge the "
+    "change from the diff, the source and those results, and never report `blocked` only because you could not run a "
+    "test or write a file. Report `blocked` only when you cannot read the change at all.",
     _COMMAND_RULE + " Read the change with plain commands such as `git diff <base_sha> <candidate_sha>`, "
     "`git diff --stat <base_sha> <candidate_sha>`, `git log <base_sha>..<candidate_sha>` (full messages), "
     "`git show --stat <candidate_sha>` and `git show <candidate_sha>:<path>`, using the full SHAs given here. A warning "
@@ -1302,10 +1303,13 @@ class T3ThreadAdapter:
                 return AdapterStatus.INVALID_OUTPUT, "t3_output_invalid", extra
             try:
                 _write_report(request.output_path, value, role=request.worker.role)
+            except ReviewReportPathError:
+                extra["output_error"] = "review_report_path_refused"
+                return AdapterStatus.MISCONFIGURED, "t3_output_unwritable", extra
             except OSError as error:
-                # The report goes exactly where the supervisor reads it (for a review, the directory it reserved for this
-                # dispatch). A location that cannot be written is the checkout's configuration, not the run's: the run
-                # itself completed, so it is not retried as a worker failure.
+                # The report goes exactly where the supervisor reads it (for a review, the private directory it reserved
+                # for this dispatch). A location that cannot be written is configuration, not the run's: the run itself
+                # completed, so it is not retried as a worker failure.
                 extra["output_error"] = _detail_value(errno.errorcode.get(error.errno or 0, type(error).__name__))
                 return AdapterStatus.MISCONFIGURED, "t3_output_unwritable", extra
             extra["output_path"] = request.output_path
