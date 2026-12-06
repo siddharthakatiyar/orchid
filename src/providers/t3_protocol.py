@@ -23,13 +23,15 @@ T3_THREAD_ADAPTER_VERSION = "t3_thread_v1/1"
 # The T3 Code release this engine was written and fixture-tested against.
 T3_PINNED_VERSION = "0.1.13"
 T3_PINNED_COMMIT = "bc0f04da94f64b5e487c598761a43b4cf06b2ac9"
-# One exact T3 version (``[t3] accepted_server_versions``, and a reported ``serverVersion`` before it is recorded): numeric
-# ``MAJOR.MINOR.PATCH``, then optional dot-separated ``-prerelease`` and ``+build`` identifiers of bounded length. Wildcards
-# (``0.1.x``, ``0.1.*``), ranges (``>=0.1``, ``0.1.13 - 0.1.15``) and anything else are refused.
+# One exact T3 version (``[t3] accepted_server_versions``, and a reported ``serverVersion`` before it is recorded), as semver
+# spells it: numeric ``MAJOR.MINOR.PATCH`` without leading zeros, then optional dot-separated ``-prerelease`` identifiers (a
+# numeric one without leading zeros) and ``+build`` identifiers, each of bounded length. Wildcards (``0.1.x``, ``0.1.*``),
+# ranges (``>=0.1``, ``0.1.13 - 0.1.15``), ``01.2.3`` and anything else are refused.
+_VERSION_NUMBER = r"(?:0|[1-9][0-9]{0,5})"
 _VERSION_IDENTIFIER = r"[0-9A-Za-z-]{1,20}"
 _SERVER_VERSION = re.compile(
-    rf"^[0-9]{{1,6}}\.[0-9]{{1,6}}\.[0-9]{{1,6}}"
-    rf"(?:-{_VERSION_IDENTIFIER}(?:\.{_VERSION_IDENTIFIER})*)?"
+    rf"^{_VERSION_NUMBER}\.{_VERSION_NUMBER}\.{_VERSION_NUMBER}"
+    rf"(?:-(?P<pre>{_VERSION_IDENTIFIER}(?:\.{_VERSION_IDENTIFIER})*))?"
     rf"(?:\+{_VERSION_IDENTIFIER}(?:\.{_VERSION_IDENTIFIER})*)?$"
 )
 MAX_SERVER_VERSION_LENGTH = 64
@@ -64,6 +66,10 @@ DECISION_DECLINE = "decline"
 DECISIONS = ("accept", "acceptForSession", "acceptAlways", "decline", "cancel")
 
 TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted", "rolled_back"})
+# ``OrchestrationV2RunStatus`` as read from the 0.1.15 nightly's server code: every status that is not terminal. A run with
+# any other status (or none) is never judged: the thread cannot be said to be finished or stopped.
+LIVE_RUN_STATUSES = frozenset({"preparing", "queued", "starting", "running", "waiting"})
+KNOWN_RUN_STATUSES = TERMINAL_RUN_STATUSES | LIVE_RUN_STATUSES
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
@@ -90,11 +96,14 @@ def is_exact_server_version(value: str) -> bool:
     ``+build`` identifiers (``0.1.15-nightly.20261205.5786``). ``0.1.x``, ``0.1.*``, ``>=0.1``, ranges and spaces are
     refused."""
 
-    return (
-        isinstance(value, str)
-        and len(value) <= MAX_SERVER_VERSION_LENGTH
-        and _SERVER_VERSION.fullmatch(value) is not None
-    )
+    if not isinstance(value, str) or len(value) > MAX_SERVER_VERSION_LENGTH:
+        return False
+    match = _SERVER_VERSION.fullmatch(value)
+    if match is None:
+        return False
+    # A numeric prerelease identifier has no leading zero (``-01`` is not semver); build identifiers may.
+    prerelease = match.group("pre")
+    return not any(part.isdigit() and len(part) > 1 and part[0] == "0" for part in (prerelease or "").split("."))
 
 
 # -- RPC framing (Effect RPC, JSON serialization) ---------------------------------------------
@@ -208,15 +217,17 @@ def respond_payload(
     return payload
 
 
-def interrupt_payload(*, command_id: str, thread_id: str, run_id: str | None) -> dict[str, Any]:
-    payload: dict[str, Any] = {
+def interrupt_payload(*, command_id: str, thread_id: str, run_id: str) -> dict[str, Any]:
+    """``run.interrupt`` names the one run it stops: ``runId`` is required by 0.1.15's command schema."""
+
+    if not isinstance(run_id, str) or not run_id:
+        raise ProtocolError("run.interrupt needs a runId")
+    return {
         "type": COMMAND_RUN_INTERRUPT,
         "commandId": safe_id(command_id, label="commandId"),
         "threadId": thread_id,
+        "runId": run_id,
     }
-    if run_id:
-        payload["runId"] = run_id
-    return payload
 
 
 def subscribe_payload(thread_id: str, after_sequence: int | None) -> dict[str, Any]:
@@ -539,6 +550,120 @@ class ThreadView:
 
     def pending_requests(self) -> list[dict[str, Any]]:
         return [dict(req) for req in self.requests.values() if req.get("status") == "pending"]
+
+
+def _sequence(value: Any) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ProtocolError("stream item without a sequence")
+    return value
+
+
+def _run_id_of(value: Any) -> str:
+    if not isinstance(value, Mapping) or not isinstance(value.get("id"), str) or not value["id"]:
+        raise ProtocolError("a run without an id")
+    return value["id"]
+
+
+def _known_status(value: Any) -> None:
+    if value not in KNOWN_RUN_STATUSES:
+        raise ProtocolError("a run with an unknown status")
+
+
+class ThreadStreamReader:
+    """The one strict reading of a ``subscribeThread`` stream that every judgment of a thread uses: whether its work is
+    finished (follow), whether it stopped (an interrupt, recovery, a retry).
+
+    The stream is always opened without ``afterSequence``, so it starts with a full snapshot of the thread (a replay from a
+    cursor is only part of the thread, and T3 may answer it with any mix of replayed events and live ones). Nothing is judged
+    before that snapshot (``current``); from then on ``view`` holds every run of the thread as of the last item read, because
+    every later event is applied in order. Anything that could hide or misstate a run raises ``ProtocolError`` instead of
+    being skipped: an item before the snapshot, another thread's data, a run without an id, two entries for one run, a
+    status outside the pinned set (or none), an event out of sequence or without one, output for a run never seen, an item
+    kind this version does not know. A caller treats that as "unknown": never finished, never stopped."""
+
+    def __init__(self, thread_id: str, view: ThreadView | None = None) -> None:
+        self.thread_id = thread_id
+        self.view = view if view is not None else ThreadView()
+        self.position: int | None = None
+        self.current = False
+
+    def read(self, item: Any) -> None:
+        if not isinstance(item, Mapping):
+            raise ProtocolError("stream item is not an object")
+        kind = item.get("kind")
+        if kind == "snapshot":
+            self._snapshot(item)
+        elif kind == "event":
+            self._event(item)
+        elif kind == "synchronized":
+            if not self.current:
+                raise ProtocolError("synchronized before a snapshot")
+        else:
+            raise ProtocolError("unknown stream item")
+
+    def _snapshot(self, item: Mapping[str, Any]) -> None:
+        if self.current:
+            raise ProtocolError("a second snapshot on one subscription")
+        sequence = _sequence(item.get("snapshotSequence"))
+        projection = item.get("projection")
+        if not isinstance(projection, Mapping):
+            raise ProtocolError("snapshot without a projection")
+        thread = projection.get("thread")
+        if not isinstance(thread, Mapping) or thread.get("id") != self.thread_id:
+            raise ProtocolError("snapshot of another thread")
+        runs = projection.get("runs")
+        if not isinstance(runs, list):
+            raise ProtocolError("snapshot without a run list")
+        seen: set[str] = set()
+        for run in runs:
+            run_id = _run_id_of(run)
+            if run_id in seen:
+                raise ProtocolError("two entries for one run")
+            _known_status(run.get("status"))
+            seen.add(run_id)
+        self.view.runs.clear()  # the snapshot is the whole run set: nothing older survives it
+        self.view.ingest_projection(projection)
+        self.position = sequence
+        self.current = True
+
+    def _event(self, item: Mapping[str, Any]) -> None:
+        if not self.current:
+            raise ProtocolError("event before a snapshot")
+        sequence = _sequence(item.get("sequence"))
+        if self.position is not None and sequence <= self.position:
+            raise ProtocolError("event out of sequence")
+        event = item.get("event")
+        if not isinstance(event, Mapping):
+            raise ProtocolError("event item without an event")
+        if "threadId" in event and event["threadId"] != self.thread_id:
+            raise ProtocolError("event of another thread")
+        kind = event.get("type")
+        payload = event.get("payload")
+        if kind in ("run.created", "run.updated"):
+            run_id = _run_id_of(payload)
+            if kind == "run.created" or run_id not in self.view.runs or "status" in payload:
+                _known_status(payload.get("status"))
+        elif kind == "run.output-submitted":
+            if not isinstance(payload, Mapping) or payload.get("runId") not in self.view.runs:
+                raise ProtocolError("output for a run never seen")
+        self.view.ingest_event(event)
+        self.position = sequence
+
+    def live_run_ids(self) -> set[str]:
+        """Every run that is not terminal (only meaningful once ``current``)."""
+
+        return {run_id for run_id, run in self.view.runs.items() if run.get("status") not in TERMINAL_RUN_STATUSES}
+
+    def final_run(self) -> dict[str, Any] | None:
+        """The latest run, once the stream is current and every run of the thread is terminal; else ``None``. Run ordinals
+        must be distinct positive integers, or which run is the latest is unknown (``ProtocolError``)."""
+
+        if not self.current or not self.view.runs or self.live_run_ids():
+            return None
+        ordinals = [run.get("ordinal") for run in self.view.runs.values()]
+        if any(not isinstance(o, int) or isinstance(o, bool) or o < 1 for o in ordinals) or len(set(ordinals)) != len(ordinals):
+            raise ProtocolError("run ordinals do not order the runs")
+        return dict(max(self.view.runs.values(), key=lambda run: run["ordinal"]))
 
 
 def _items(value: Any) -> list[Any]:

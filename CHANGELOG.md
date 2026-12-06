@@ -23,7 +23,13 @@ code.
   `provider_provider_failed:needs_human:t3_version_not_pinned server_version=0.1.15-nightly.20261205.5786` (a reported
   version that is not an exact version, or overlaps the bearer token, is recorded as `unrecognized`). Other providers'
   results and reasons are unchanged. The T3 engine names the run in every `run.interrupt` (`runId` is required by T3
-  0.1.15), interrupts every live run of the thread, and confirms a stop only when all runs are terminal.
+  0.1.15), interrupts every live run of the thread, and confirms a stop only when all runs are terminal. Finishing and
+  stopping are judged by one strict reading of the thread: every subscription (reconnects included) starts from a full
+  snapshot instead of a replay from the stored cursor, and a run without an id, two entries for one run, an unknown status
+  or an out-of-sequence event make the thread "may still be running" instead of being skipped. A missing attempt record,
+  or a final record written by an earlier version, is never taken as proof that a thread stopped. A BLOCKED reason after
+  the last retry (`retry_exhausted:...`) also carries the T3 code. Accepted versions follow semver numbering (`01.2.3` is
+  refused).
 - `orchidctl serve --loop --t3-config FILE` selects the T3 Code engine ([docs/T3_ENGINE.md](docs/T3_ENGINE.md)): a `[t3]` config
   binds a declared instance and model to each role (`[t3.roles.implementation]`, `[t3.roles.review]`, different provider
   families required), takes the scoped session token from `$ORCHID_T3_TOKEN` (or `token_env`) or a 0600 `token_file` (never

@@ -32,7 +32,7 @@ Code: `src/providers/t3_adapter.py` (engine), `t3_client.py` (WebSocket client),
    url = "ws://127.0.0.1:3773/ws"     # the orchestrationProtocol=2 query parameter is added for you
    token_env = "ORCHID_T3_TOKEN"      # default; or: token_file = "/home/orchid/.config/orchid/t3-token" (0600)
    project_id = "<T3 project id>"
-   state_dir = "~/.orchid/t3"         # durable replay cursors, audit and usage ledgers (mode 0700);
+   state_dir = "~/.orchid/t3"         # durable attempt records, audit and usage ledgers (mode 0700);
                                       # under `orchidctl serve` the default is <ORCHID_HOME>/t3
    approval_timeout_seconds = 120
    provider_timeout_seconds = 1800    # per attempt, used by `orchidctl serve`
@@ -162,10 +162,11 @@ the owner can.
    (`t3_worktree_mismatch`, `t3_project_mismatch`).
 3. `message.dispatch` (`start_immediately`, `createdBy: "user"`, `creationSource: "mcp"`, both required) with the prompt and `outputSchema` = Orchid's `worker_output/v1` schema. At 0.1.13
    `launchThread`'s `initialMessage` has no `outputSchema`, so the engine launches empty and dispatches the message.
-4. `orchestration.subscribeThread` with `afterSequence` from the persisted cursor (`<state_dir>/<execution_id>.json`),
-   written after each processed event. A restart resumes from the cursor, does not relaunch (same `commandId`), does not
-   re-send the prompt, and keeps per-turn usage. A dropped subscription is resumed the same way within the attempt (up to
-   five reconnects, before its deadline). The state file is bound to its attempt (execution id, worktree path, T3 project,
+4. `orchestration.subscribeThread` **without** `afterSequence`: every subscription (the first, each reconnect, a restart,
+   a stop confirmation) starts from a full snapshot of the thread, never from a replay of what was missed, which is only
+   part of the thread. The attempt record (`<state_dir>/<execution_id>.json`) is written after each processed item. A
+   restart does not relaunch (same `commandId`), does not re-send the prompt, and keeps per-turn usage. A dropped
+   subscription is followed again the same way within the attempt (up to five reconnects, before its deadline). The state file is bound to its attempt (execution id, worktree path, T3 project,
    instance, model, role): a state file of the same execution id with any other binding, or with none, is never resumed
    and its final report is never reused (`t3_attempt_binding_mismatch`, no T3 call, nothing written to the checkout).
 5. Each pending runtime request (`runtime-request.updated`, `status: pending`; it carries only its `kind`) goes through the project's standing policy (`policy.gate.authorize`, never a per-call grant):
@@ -274,12 +275,20 @@ the four methods, `orchestrationProtocol=2`, the launch, `message.dispatch` and 
 `environment.serverVersion` and the two guarded settings are as at 0.1.13. One difference: `run.interrupt` requires `runId`
 there, so the engine now always names the run it interrupts (and sends no interrupt for a thread with no run).
 
-**Stopping a thread.** The engine interrupts every run of the thread that is not terminal, each by its `runId`, and reports
-the thread stopped only when a well-formed snapshot (this thread's projection, a `runs` list whose entries all have ids)
-and the events after it show every run terminal. A thread with no run counts as idle only when the prompt was never sent:
-once `message.dispatch` has gone out (even if its acknowledgement was lost) a run may still appear, so an empty thread is
-"may still be running". A malformed snapshot, a failed thread read or a server that fails the version check is never read
-as idle.
+**Judging a thread: one strict reading.** Whether a run finished (following an attempt) and whether a thread stopped (after
+an interrupt, at recovery, before an owner retry) are both judged by `t3_protocol.ThreadStreamReader`, from a subscription
+opened without `afterSequence`: nothing is answered or concluded before its full snapshot, and from then on the view is
+that snapshot plus every later event in order, so it holds every run of the thread. The reader refuses (the thread is then
+"may still be running", a human decides) anything that could hide or misstate a run: an item before the snapshot, another
+thread's data, a run without an id, two entries for one run, a status outside the pinned set (`preparing`, `queued`,
+`starting`, `running`, `waiting` and the five terminal ones) or none, an event out of sequence, output for a run never
+seen, an unknown item kind, run ordinals that do not order the runs. An attempt is final only when every run is terminal
+(its result is the latest run); a stop is confirmed only when every run is terminal after each live one was interrupted by
+its `runId`. A thread with no run counts as idle only when the attempt's own record shows the prompt was never sent: once
+`message.dispatch` has gone out (even if its acknowledgement was lost), or when that record is missing or unreadable, a run
+may still appear, so an empty thread is "may still be running". A final record carries the basis it was taken from; one
+written by an earlier Orchid (judged from partial replays) is never trusted as proof of a stop: the thread is read again,
+and if T3 cannot be reached or fails its version check the run stays unconfirmed.
 
 **Moving the built-in pin.** `tests/fixtures/t3/protocol-0.1.13.json` and `providers.t3_protocol.T3_PINNED_VERSION` move together, and
 `tests/providers/test_t3_contract.py` fails if they do not or if a request builder or reader changes shape. To upgrade:

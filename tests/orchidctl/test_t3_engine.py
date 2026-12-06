@@ -411,3 +411,28 @@ def test_the_accepted_version_list_lets_a_vetted_nightly_through_the_served_engi
         supervisor = TruthSliceSupervisor(store, fixture.repo, fixture.artifacts, **engine.options_for(ctx, "truth-slice-demo"))
         outcome = supervisor.run(fixture.ticket)
     assert outcome.state == "DONE", outcome
+
+
+def test_retry_exhaustion_keeps_the_t3_failure_code_in_the_blocked_reason(tmp_path):
+    """Review of PR #25: with no retry left, the BLOCKED reason was ``retry_exhausted:provider_provider_failed`` although the
+    execution result named ``t3_run_failed``. The opted-in code now reaches that reason too."""
+
+    fixture = create_demo_fixture(tmp_path / "fixture")
+    store = StateStore(fixture.database)
+    PolicyStore(store).set("truth-slice-demo", demo_policy(fixture), actor="owner", reason="test")
+
+    async def failing(thread, _message):
+        await thread.run_started()
+        await thread.emit("run.updated", {"id": "run-1", "ordinal": 1, "status": "failed"})
+
+    with FakeT3Server(failing) as server:
+        engine = T3Engine(parse_t3_config(table(url=server.url, provider_timeout_seconds=30)), Secret(TOKEN))
+        ctx = SimpleNamespace(root=tmp_path / "home", store=store)
+        supervisor = TruthSliceSupervisor(store, fixture.repo, fixture.artifacts, **engine.options_for(ctx, "truth-slice-demo"))
+        outcome = supervisor.run({**fixture.ticket, "max_retries": 0})
+    task_id = fixture.ticket["task_id"]
+    result_artifact = next(a for a in store.list_artifacts(task_id) if a["kind"] == "execution_result")
+    assert json.loads(Path(result_artifact["path"]).read_text())["failure_reason"] == "t3_run_failed"
+    assert outcome.state == "BLOCKED", outcome
+    assert outcome.reason == "retry_exhausted:provider_provider_failed:t3_run_failed", outcome
+    assert store.get_task(task_id)["state_reason"] == outcome.reason

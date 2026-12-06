@@ -58,7 +58,7 @@ def crashed_mid_run(tmp_path, monkeypatch, server):
     ctx = SimpleNamespace(root=tmp_path / "home", store=store)
     original = t3_adapter_module.T3ThreadAdapter._follow
 
-    async def follow_then_die(self, client, request, cancellation, state, thread_id, view, deadline):
+    async def follow_then_die(self, client, request, cancellation, state, thread_id, deadline):
         for _ in range(50):  # until the worker's run is visible
             if server.threads.get(thread_id) and server.threads[thread_id].runs:
                 break

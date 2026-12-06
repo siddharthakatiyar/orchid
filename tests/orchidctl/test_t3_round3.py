@@ -96,7 +96,7 @@ def test_a_thread_id_lost_in_a_crash_is_found_again_by_its_launch_command_id(tmp
     with FakeT3Server(stuck) as server:
         fixture, store, engine, ctx = setup(tmp_path, server)
 
-        async def die_forgetting_the_thread(self, client, request, cancellation, state, thread_id, view, deadline):
+        async def die_forgetting_the_thread(self, client, request, cancellation, state, thread_id, deadline):
             for _ in range(50):
                 if server.threads.get(thread_id) and server.threads[thread_id].runs:
                     break
@@ -188,9 +188,9 @@ def crashed_in_review(tmp_path, monkeypatch, server):
     server.script = script
     original = t3_adapter_module.T3ThreadAdapter._follow
 
-    async def die_in_review(self, client, request, cancellation, state, thread_id, view, deadline):
+    async def die_in_review(self, client, request, cancellation, state, thread_id, deadline):
         if request.worker.role != "review":
-            return await original(self, client, request, cancellation, state, thread_id, view, deadline)
+            return await original(self, client, request, cancellation, state, thread_id, deadline)
         for _ in range(50):
             if server.threads.get(thread_id) and server.threads[thread_id].runs:
                 break

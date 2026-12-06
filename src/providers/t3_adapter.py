@@ -46,6 +46,7 @@ from .t3_protocol import (
     T3_THREAD_ADAPTER_VERSION,
     TERMINAL_RUN_STATUSES,
     ProtocolError,
+    ThreadStreamReader,
     ThreadView,
     TurnUsage,
     forbidden_server_flags,
@@ -103,38 +104,17 @@ def _safe_version(value: str, token: Secret | None) -> str:
     return text
 
 
-def _live_run_ids(view: ThreadView) -> set[str]:
-    """Every run of the thread that is not known terminal (a missing or unknown status counts as live)."""
+def _non_terminal_run_ids(view: ThreadView) -> set[str]:
+    """Runs of a (possibly partial) view not known terminal: what a best-effort interrupt names. Never used to conclude
+    that a thread stopped; only ``ThreadStreamReader`` judges that."""
 
     return {run_id for run_id, run in view.runs.items() if run.get("status") not in TERMINAL_RUN_STATUSES}
 
 
-def _well_formed_snapshot(item: Mapping[str, Any], thread_id: str) -> bool:
-    """A snapshot the stop check may judge: this thread's projection with a ``runs`` list whose every entry has an id.
-    Anything else (another thread, no run list, a run without an id) says nothing about what runs."""
-
-    projection = item.get("projection")
-    if not isinstance(projection, Mapping):
-        return False
-    thread = projection.get("thread")
-    if not isinstance(thread, Mapping) or thread.get("id") != thread_id:
-        return False
-    runs = projection.get("runs")
-    return isinstance(runs, list) and all(
-        isinstance(run, Mapping) and isinstance(run.get("id"), str) and run["id"] for run in runs
-    )
-
-
-def _well_formed_event(item: Mapping[str, Any]) -> bool:
-    """A run event names its run; one that does not could hide a live run from the stop check."""
-
-    event = item.get("event")
-    if not isinstance(event, Mapping):
-        return False
-    if event.get("type") in ("run.created", "run.updated"):
-        payload = event.get("payload")
-        return isinstance(payload, Mapping) and isinstance(payload.get("id"), str) and bool(payload["id"])
-    return True
+# Written into every final record: the run set it was taken from was a full, current, strictly read view of the thread
+# (``ThreadStreamReader``) with every run terminal. A final record without it (written by an earlier Orchid, which judged
+# partial replays and lenient snapshots) is never trusted: the thread is read again.
+FINAL_BASIS = "strict_snapshot_all_runs_terminal/1"
 
 
 def _same_path(reported: Any, expected: str) -> bool:
@@ -193,6 +173,7 @@ class _AttemptState:
     path: Path
     command_id: str
     thread_id: str | None = None
+    # The last stream sequence read (diagnostic only: every subscription starts from a full snapshot, never from here).
     sequence: int | None = None
     message_dispatched: bool = False
     # ``unsent`` until the prompt is about to go out, then ``sending`` (persisted before the call: its reply can be lost
@@ -208,6 +189,9 @@ class _AttemptState:
     # file of the same execution id with another binding is never resumed, and its final report never reused.
     binding: dict[str, Any] | None = None
     existed: bool = False
+    # True only when this attempt's own record was read (the file exists and names this ``command_id``). Without it, what
+    # happened to the prompt is unknown.
+    loaded: bool = False
 
     @classmethod
     def load(cls, path: Path, command_id: str) -> "_AttemptState":
@@ -218,6 +202,7 @@ class _AttemptState:
             return state
         state.existed = True
         if isinstance(data, dict) and data.get("command_id") == command_id:
+            state.loaded = True
             state.binding = data.get("binding") if isinstance(data.get("binding"), dict) else None
             state.decided = dict(data.get("decided") or {})
             state.thread_id = data.get("thread_id")
@@ -231,7 +216,9 @@ class _AttemptState:
                 state.prompt = "sent" if state.message_dispatched else ("sending" if state.thread_id else "unsent")
             state.responded = dict(data.get("responded") or {})
             state.turns = dict(data.get("turns") or {})
-            state.final = data.get("final")
+            final = data.get("final")
+            # Only a final record taken from a strict, complete view is evidence; an earlier format is read again from T3.
+            state.final = final if isinstance(final, dict) and final.get("basis") == FINAL_BASIS else None
         return state
 
     def save(self) -> None:
@@ -505,6 +492,10 @@ class T3ThreadAdapter:
         state_path = record.get("state_path")
         path = Path(state_path) if isinstance(state_path, str) else Path(self.config.state_dir or ".") / f"{execution_id}.json"
         state = _AttemptState.load(path, safe_id(execution_id, label="execution_id"))
+        if not state.loaded:
+            # This attempt's own record is missing or unreadable: nothing shows the prompt was never sent (its reply may
+            # have been lost while T3 still starts the run), so a thread found without a run is not idle.
+            state.prompt = "sending"
         recorded = record.get("thread_id")
         if isinstance(recorded, str) and recorded:
             if state.thread_id not in (None, recorded):
@@ -566,27 +557,17 @@ class T3ThreadAdapter:
         async def confirm() -> bool:
             async with T3Client(self.config.url, token) as client:
                 await self._check_server(client, token)
-                view = ThreadView()
-                synchronized = False
+                reader = ThreadStreamReader(thread_id)
                 interrupted: set[str] = set()
                 stream = client.stream(METHOD_SUBSCRIBE_THREAD, subscribe_payload(thread_id, None))
                 try:
                     async for item in stream:
                         if item is None:
                             continue  # a poll tick of silence (``T3Client.stream``), not a server value
-                        if not isinstance(item, Mapping):
-                            return False
-                        kind = item.get("kind")
-                        if kind == "snapshot":
-                            if not _well_formed_snapshot(item, thread_id):
-                                return False
-                            synchronized = True
-                        elif kind == "event" and not _well_formed_event(item):
-                            return False
-                        self._ingest(item, view, state)
-                        if not synchronized:
+                        reader.read(item)  # anything malformed or inconsistent raises: unconfirmed
+                        if not reader.current:
                             continue  # nothing is judged before a full snapshot of the thread
-                        live = _live_run_ids(view)
+                        live = reader.live_run_ids()
                         for run_id in sorted(live - interrupted):
                             # ``run.interrupt`` names one run (``runId`` is required by 0.1.15's command schema): every
                             # live run is interrupted, not only the latest, and a run that appears while waiting too.
@@ -597,7 +578,7 @@ class T3ThreadAdapter:
                                 ),
                             )
                             interrupted.add(run_id)
-                        if not live and (view.runs or not prompt_may_be_sent):
+                        if not live and (reader.view.runs or not prompt_may_be_sent):
                             return True  # every run terminal, or launched and never prompted: nothing runs
                 finally:
                     await stream.aclose()
@@ -648,13 +629,14 @@ class T3ThreadAdapter:
             state.prompt = "sent"
             state.save()
             try:
-                return await self._follow(client, request, cancellation, state, thread_id, view, deadline)
+                return await self._follow(client, request, cancellation, state, thread_id, deadline)
             except T3Error as error:
                 if error.code != "t3_connection_closed":
                     raise
                 lost = error
-        # The subscription dropped while the run may still be going: resume it from the persisted cursor (the prompt is
-        # never re-sent) instead of reporting a clean failure a retry would run beside.
+        # The subscription dropped while the run may still be going: follow it again on a new connection (the prompt is
+        # never re-sent) instead of reporting a clean failure a retry would run beside. The new subscription starts from a
+        # full snapshot: a replay of what was missed is only part of the thread and is never judged.
         for attempt in range(_MAX_RECONNECTS):
             self._live(cancellation, deadline)
             await asyncio.sleep(min(0.25 * 2**attempt, max(0.0, deadline - time.monotonic())))
@@ -664,7 +646,7 @@ class T3ThreadAdapter:
                     # Every connection is checked before anything is read or answered on it: the server may have been
                     # replaced (another version) while the connection was down.
                     await self._check_server(client, token)
-                    return await self._follow(client, request, cancellation, state, thread_id, view, deadline)
+                    return await self._follow(client, request, cancellation, state, thread_id, deadline)
             except T3Error as error:
                 if error.code == "t3_auth_rejected":
                     raise
@@ -738,7 +720,7 @@ class T3ThreadAdapter:
         """Best effort: interrupt every live run the view knows (``runId`` is required, so a thread with no run gets
         nothing). Whether the thread stopped is confirmed afterwards by ``_stop_remote``."""
 
-        for run_id in sorted(_live_run_ids(view)):
+        for run_id in sorted(_non_terminal_run_ids(view)):
             try:
                 await client.call(
                     METHOD_DISPATCH_COMMAND,
@@ -756,15 +738,21 @@ class T3ThreadAdapter:
         cancellation: CancellationToken,
         state: _AttemptState,
         thread_id: str,
-        view: ThreadView,
         deadline: float,
     ) -> tuple[AdapterStatus, str | None, dict[str, Any]]:
+        """Follow the thread on one subscription until every run is terminal. The stream is read by ``ThreadStreamReader``:
+        nothing is answered or concluded before its full snapshot, and the final run is taken from the whole run set at
+        that point (a newer finished run never hides an older live one). A malformed or inconsistent item raises
+        ``ProtocolError``; the attempt then confirms the stop on its own, strictly, or reports the thread may be running."""
+
+        reader = ThreadStreamReader(thread_id)
+        view = reader.view
         for turn_id, record in state.turns.items():
             view.turns.setdefault(turn_id, TurnUsage.from_dict(record))
         authorizer = self._authorizer_for(request)
         first_seen: dict[str, float] = {}
         terminal_at: float | None = None
-        stream = client.stream(METHOD_SUBSCRIBE_THREAD, subscribe_payload(thread_id, state.sequence))
+        stream = client.stream(METHOD_SUBSCRIBE_THREAD, subscribe_payload(thread_id, None))
         try:
             async for item in stream:
                 now = time.monotonic()
@@ -774,20 +762,24 @@ class T3ThreadAdapter:
                 if now > deadline:
                     await self._abort_thread(client, state, thread_id, view)
                     return AdapterStatus.TIMED_OUT, "timeout", self._extra(thread_id, view)
-                if isinstance(item, Mapping):
-                    self._ingest(item, view, state)
+                if item is not None:  # ``None`` is a poll tick of silence, not a server value
+                    reader.read(item)
+                    self._track_sequence(item, state)
+                if not reader.current:
+                    continue  # nothing is answered or judged before a full snapshot of the thread
                 await self._answer_pending(
                     client, state, thread_id, view, authorizer, first_seen, now, cancellation, deadline
                 )
                 self._persist(state, view)
-                run = view.latest_run()
-                # Final only when every run of the thread is terminal: a newer finished run never hides an older live one.
-                if run is not None and run.get("status") in TERMINAL_RUN_STATUSES and not _live_run_ids(view):
+                run = reader.final_run()  # None while any run of the thread is not terminal
+                if run is not None:
                     if run.get("status") == "completed" and not run.get("output"):
                         terminal_at = terminal_at or now
                         if now - terminal_at < _OUTPUT_GRACE_SECONDS:
                             continue
-                    state.final = {"run": run, "attempts": list(view.attempts.values()), "failures": view.failures()}
+                    state.final = {
+                        "basis": FINAL_BASIS, "run": run, "attempts": list(view.attempts.values()), "failures": view.failures(),
+                    }
                     state.save()
                     return await self._finish(request, client, state, view, cancelled=False, terminal=state.final)
         finally:
@@ -806,16 +798,9 @@ class T3ThreadAdapter:
     def _extra(self, thread_id: str, view: ThreadView) -> dict[str, Any]:
         return {"thread_id": _printable_id(thread_id), "run_id": _printable_id(self._run_id(view))}
 
-    def _ingest(self, item: Mapping[str, Any], view: ThreadView, state: _AttemptState) -> None:
-        kind = item.get("kind")
-        if kind == "snapshot" and isinstance(item.get("projection"), Mapping):
-            view.ingest_projection(item["projection"])
-            sequence = item.get("snapshotSequence")
-        elif kind == "event" and isinstance(item.get("event"), Mapping):
-            view.ingest_event(item["event"])
-            sequence = item.get("sequence")
-        else:
-            return
+    @staticmethod
+    def _track_sequence(item: Mapping[str, Any], state: _AttemptState) -> None:
+        sequence = item.get("snapshotSequence") if item.get("kind") == "snapshot" else item.get("sequence")
         if isinstance(sequence, int) and (state.sequence is None or sequence > state.sequence):
             state.sequence = sequence
 

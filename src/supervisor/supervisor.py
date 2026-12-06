@@ -772,6 +772,7 @@ class TruthSliceSupervisor:
                 task,
                 evidence=[self._artifact_evidence(artifact, "execution_result")],
                 reason=f"provider_{normalized['status']}",
+                block_note=_failure_note(normalized),
             )
         candidate_sha = str(worker_output.head_sha)
         action = self._plan_action(
@@ -1121,6 +1122,7 @@ class TruthSliceSupervisor:
                 task,
                 evidence=[self._artifact_evidence(result_artifact, "execution_result")],
                 reason=f"review_provider_{normalized['status']}",
+                block_note=_failure_note(normalized),
             )
         findings = self._validate_findings(task, execution_id, str(candidate), worker_output.findings)
         implementation_orgs = {
@@ -2628,12 +2630,16 @@ class TruthSliceSupervisor:
         *,
         evidence: list[dict[str, Any]],
         reason: str,
+        block_note: str = "",
     ) -> str:
+        """``block_note`` (``_failure_note``: the opted-in adapter's safe code, else empty) is appended to the reason only
+        when the task is blocked, so the owner sees why; a RETRYABLE reason stays as it was."""
+
         durable = self.store.get_task(str(task["task_id"]))
         if durable["state"] == TaskState.CANCELLED.value:
             return "STOP_ALL"
         if self.store.review_continuation(str(task['task_id'])) is not None:
-            return self._block(task, evidence=evidence, reason='review_continuation:' + reason)
+            return self._block(task, evidence=evidence, reason='review_continuation:' + reason + block_note)
         if durable["retry_count"] < durable["max_retries"]:
             transitioned = self.store.transition_task(
                 str(task["task_id"]),
@@ -2646,7 +2652,7 @@ class TruthSliceSupervisor:
                 return "STOP_ALL"
             self._after_transition(TaskState.RETRYABLE)
             return reason
-        return self._block(task, evidence=evidence, reason=f"retry_exhausted:{reason}")
+        return self._block(task, evidence=evidence, reason=f"retry_exhausted:{reason}{block_note}")
 
     def _block(
         self,
