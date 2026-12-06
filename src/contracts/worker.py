@@ -284,6 +284,11 @@ class ProviderExecutionResult:
     stderr_path: Path | None = None
     usage: ProviderUsage = field(default_factory=ProviderUsage)
     limit_signal: LimitSignal | None = None
+    # The adapter's safe failure code and its bounded ``(key, value)`` facts (``RawAdapterOutcome.safe_error_detail``), set
+    # only when the adapter opts in (``surface_safe_error``): the execution result and the BLOCKED reason then carry them.
+    # ``None`` for every other result, whose records and reasons stay exactly as before.
+    failure_code: str | None = None
+    failure_detail: tuple[tuple[str, str], ...] = ()
 
     @property
     def succeeded(self) -> bool:

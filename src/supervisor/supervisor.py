@@ -9,6 +9,7 @@ import json
 import fcntl
 import math
 import os
+import re
 import subprocess
 import threading
 import time
@@ -73,6 +74,24 @@ def _org_key(value: Any) -> str:
 # A legacy-path provider result that needs a human (authentication, misconfiguration, a policy refusal, or an outcome the
 # adapter could not confirm, such as a remote run that may still be going) is blocked, never retried automatically.
 _NEEDS_HUMAN_FAILURE = "provider_unavailable"
+_NOTE_TEXT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{0,127}$")
+
+
+def _failure_note(normalized: Mapping[str, Any]) -> str:
+    """``:<adapter code>`` plus ``key=value`` detail for a BLOCKED reason, so ``orchidctl events`` says why a provider
+    attempt needs a human (``provider_provider_failed:needs_human:t3_version_not_pinned server_version=0.1.15``).
+    Only identifier-like values recorded in the execution result are used; anything else is left out."""
+
+    code = normalized.get("failure_reason")
+    if not isinstance(code, str) or not _NOTE_TEXT.fullmatch(code) or code == normalized.get("failure_kind"):
+        return ""
+    detail = normalized.get("failure_detail")
+    facts = [
+        f"{key}={value}"
+        for key, value in (detail.items() if isinstance(detail, Mapping) else ())
+        if isinstance(key, str) and isinstance(value, str) and _NOTE_TEXT.fullmatch(key) and _NOTE_TEXT.fullmatch(value)
+    ]
+    return ":" + " ".join([code, *facts])
 
 
 class SupervisorCrash(RuntimeError):
@@ -741,18 +760,19 @@ class TruthSliceSupervisor:
                 return self._block(
                     task,
                     evidence=[self._artifact_evidence(artifact, "execution_result")],
-                    reason=f"configured_provider_{normalized['status']}",
+                    reason=f"configured_provider_{normalized['status']}{_failure_note(normalized)}",
                 )
             if normalized.get("failure_kind") == _NEEDS_HUMAN_FAILURE:
                 return self._block(
                     task,
                     evidence=[self._artifact_evidence(artifact, "execution_result")],
-                    reason=f"provider_{normalized['status']}:needs_human",
+                    reason=f"provider_{normalized['status']}:needs_human{_failure_note(normalized)}",
                 )
             return self._retry_or_block(
                 task,
                 evidence=[self._artifact_evidence(artifact, "execution_result")],
                 reason=f"provider_{normalized['status']}",
+                block_note=_failure_note(normalized),
             )
         candidate_sha = str(worker_output.head_sha)
         action = self._plan_action(
@@ -1090,18 +1110,19 @@ class TruthSliceSupervisor:
                 return self._block(
                     task,
                     evidence=[self._artifact_evidence(result_artifact, "execution_result")],
-                    reason=f"configured_review_provider_{normalized['status']}",
+                    reason=f"configured_review_provider_{normalized['status']}{_failure_note(normalized)}",
                 )
             if normalized.get("failure_kind") == _NEEDS_HUMAN_FAILURE:
                 return self._block(
                     task,
                     evidence=[self._artifact_evidence(result_artifact, "execution_result")],
-                    reason=f"review_provider_{normalized['status']}:needs_human",
+                    reason=f"review_provider_{normalized['status']}:needs_human{_failure_note(normalized)}",
                 )
             return self._retry_or_block(
                 task,
                 evidence=[self._artifact_evidence(result_artifact, "execution_result")],
                 reason=f"review_provider_{normalized['status']}",
+                block_note=_failure_note(normalized),
             )
         findings = self._validate_findings(task, execution_id, str(candidate), worker_output.findings)
         implementation_orgs = {
@@ -2351,6 +2372,8 @@ class TruthSliceSupervisor:
                 NormalizedOutcome.FAILED if stopped else NormalizedOutcome.NEEDS_HUMAN,
                 audit,
                 failure_reason="invocation_outcome_missing_after_restart" if stopped else "remote_run_unconfirmed",
+                # Surfaced (execution result, BLOCKED reason) only when a human is needed: why the attempt is held.
+                failure_code=None if stopped else "remote_run_unconfirmed",
             )
             output = None
             normalized = self._normalized_payload(task, request, raw, output)
@@ -2394,6 +2417,7 @@ class TruthSliceSupervisor:
                         "unconfigured", "unconfigured", request.model_class, "none",
                     ),
                     failure_reason="remote_run_unconfirmed",
+                    failure_code="remote_run_unconfirmed",
                 )
             else:
                 token = CancellationToken()
@@ -2499,6 +2523,15 @@ class TruthSliceSupervisor:
                 None,
                 "adapter_status",
             )
+        failure_facts: dict[str, Any] = {}
+        if status != "succeeded" and result is not None and result.failure_code:
+            # The adapter's safe code (``t3_version_not_pinned``, ``t3_thread_may_be_running``...) and its bounded detail:
+            # the owner's answer to "why", which ``failure_kind`` (a routing class) does not carry. Never native text. Only
+            # adapters that opt in set ``failure_code``; every other result (and one rebuilt from an older record during
+            # recovery) keeps the exact bytes earlier versions wrote, which the immutable writer compares.
+            failure_facts["failure_reason"] = result.failure_code
+            if result.failure_detail:
+                failure_facts["failure_detail"] = dict(result.failure_detail)
         started_at = audit.started_at if audit else datetime.now(UTC).isoformat().replace("+00:00", "Z")
         finished_at = audit.finished_at if audit and audit.finished_at else datetime.now(UTC).isoformat().replace("+00:00", "Z")
         return {
@@ -2511,6 +2544,7 @@ class TruthSliceSupervisor:
             "attempt": request.worker.attempt,
             "status": status,
             "failure_kind": failure_kind,
+            **failure_facts,
             "provider": provider or audit.provider,
             "provider_org": provider_org or audit.provider_org,
             "model": model or audit.model,
@@ -2599,12 +2633,16 @@ class TruthSliceSupervisor:
         *,
         evidence: list[dict[str, Any]],
         reason: str,
+        block_note: str = "",
     ) -> str:
+        """``block_note`` (``_failure_note``: the opted-in adapter's safe code, else empty) is appended to the reason only
+        when the task is blocked, so the owner sees why; a RETRYABLE reason stays as it was."""
+
         durable = self.store.get_task(str(task["task_id"]))
         if durable["state"] == TaskState.CANCELLED.value:
             return "STOP_ALL"
         if self.store.review_continuation(str(task['task_id'])) is not None:
-            return self._block(task, evidence=evidence, reason='review_continuation:' + reason)
+            return self._block(task, evidence=evidence, reason='review_continuation:' + reason + block_note)
         if durable["retry_count"] < durable["max_retries"]:
             transitioned = self.store.transition_task(
                 str(task["task_id"]),
@@ -2617,7 +2655,7 @@ class TruthSliceSupervisor:
                 return "STOP_ALL"
             self._after_transition(TaskState.RETRYABLE)
             return reason
-        return self._block(task, evidence=evidence, reason=f"retry_exhausted:{reason}")
+        return self._block(task, evidence=evidence, reason=f"retry_exhausted:{reason}{block_note}")
 
     def _block(
         self,

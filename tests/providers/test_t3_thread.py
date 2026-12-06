@@ -173,7 +173,9 @@ def test_runtime_mode_mismatch_aborts_before_any_work(tmp_path, mode):
         raw = adapter_for(server, tmp_path).invoke_raw(request, CancellationToken())
         thread = server.threads["thread-1"]
         assert thread.dispatched == []  # the prompt was never sent
-        assert len(thread.interrupts) >= 1  # and the thread was told to stop (then the stop is confirmed)
+        # Nothing runs on the thread, so there is no run an interrupt could name (``runId`` is required since 0.1.15):
+        # the stop is confirmed from a fresh snapshot instead, and no malformed interrupt is ever sent.
+        assert thread.interrupts_refused == [] and None in thread.subscriptions
     assert raw.adapter_status is AdapterStatus.MISCONFIGURED and raw.safe_error_code == "t3_runtime_mode_mismatch"
 
 
@@ -325,22 +327,24 @@ def _drop_once_script(request):
     return script
 
 
-def test_a_dropped_subscription_resumes_the_same_attempt_from_the_cursor(tmp_path):
+def test_a_dropped_subscription_resumes_the_same_attempt_from_a_fresh_snapshot(tmp_path):
     request = request_for(tmp_path / "wt")
     store, project = set_policy(tmp_path)
     with FakeT3Server(_drop_once_script(request)) as server:
         raw = adapter_for(server, tmp_path, authorizer=gate_factory(store, project)).invoke_raw(request, CancellationToken())
         thread = server.threads["thread-1"]
         assert raw.adapter_status is AdapterStatus.COMPLETED
-        assert thread.subscriptions[0] is None and thread.subscriptions[1] >= 2
+        # Every subscription starts from a full snapshot (a replay from a cursor is only part of the thread: PR #25 review).
+        assert thread.subscriptions == [None, None, None]  # before the drop, after it, and the second read confirming the end
         assert len(thread.dispatched) == 1 and thread.interrupts == []
         assert thread.decisions == {"req-1": "accept"}
     assert raw.native_usage.input_tokens == 150
 
 
-def test_restart_mid_thread_resumes_from_the_stored_sequence(tmp_path, monkeypatch):
+def test_restart_mid_thread_resumes_the_same_thread(tmp_path, monkeypatch):
     """The connection is lost and cannot be re-established: the attempt is UNCERTAIN (the thread may still run), not a
-    clean failure; a later attempt with the same id resumes from the stored cursor without re-sending the prompt."""
+    clean failure; a later attempt with the same id follows the same thread again (from a full snapshot) without re-sending
+    the prompt."""
 
     import providers.t3_adapter as t3_adapter_module
     from providers.t3_client import T3Client, T3Error
@@ -369,7 +373,7 @@ def test_restart_mid_thread_resumes_from_the_stored_sequence(tmp_path, monkeypat
         second = adapter_for(server, tmp_path, authorizer=gate_factory(store, project)).invoke_raw(request, CancellationToken())
         thread = server.threads["thread-1"]
         assert second.adapter_status is AdapterStatus.COMPLETED
-        assert thread.subscriptions[0] is None and thread.subscriptions[1] == saved["sequence"]
+        assert all(after is None for after in thread.subscriptions)  # never a partial replay from the stored cursor
         assert len(thread.dispatched) == 1  # the prompt is never re-sent
         assert thread.decisions == {"req-1": "accept"}
     assert second.native_usage.input_tokens == 150  # turn-1 usage survived the restart

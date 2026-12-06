@@ -15,6 +15,36 @@ code.
 
 ### Added
 
+- `[t3] accepted_server_versions`: the exact T3 Code versions the owner approved (default: the built-in pin `0.1.13`;
+  `MAJOR.MINOR.PATCH[-pre][+build]` only, no wildcards such as `0.1.x` or ranges; an empty list is refused), so an
+  auto-updated T3 Nightly can be approved without a code change. The version is checked on every connection, reconnects
+  included. A T3 engine failure now records its safe code and bounded detail in `execution-result.json` (`failure_reason`,
+  `failure_detail`) and in the BLOCKED reason `orchidctl events` prints, e.g.
+  `provider_provider_failed:needs_human:t3_version_not_pinned server_version=0.1.15-nightly.20261205.5786` (a reported
+  version that is not an exact version, or overlaps the bearer token, is recorded as `unrecognized`). Other providers'
+  results and reasons are unchanged. The T3 engine names the run in every `run.interrupt` (`runId` is required by T3
+  0.1.15), interrupts every live run of the thread, and confirms a stop only when all runs are terminal. Finishing and
+  stopping are judged by one strict reading of the thread: every subscription (reconnects included) starts from a full
+  snapshot instead of a replay from the stored cursor, and a run without an id, two entries for one run, an unknown status
+  or an out-of-sequence event make the thread "may still be running" instead of being skipped. A missing attempt record,
+  or a final record written by an earlier version, is never taken as proof that a thread stopped. A BLOCKED reason after
+  the last retry (`retry_exhausted:...`) also carries the T3 code. Accepted versions follow semver numbering (`01.2.3` is
+  refused). A thread is taken as finished or stopped only once it is settled: every run terminal, no background work T3
+  waits on, nothing received left unread, quiet for a moment, and confirmed by a second full snapshot at the same sequence
+  (0.1.15 sends events created right after a snapshot only after it). T3's `continueThreadsAfterServerUpdate` (on by
+  default in 0.1.15) is refused like snooze and auto-resume. Stop records written by an earlier Orchid are confirmed again;
+  `confirm_stopped` ignores an attempt record bound to another attempt; a launch lost in transit no longer blocks the task
+  for good; queued runs are cancelled instead of interrupted; a BLOCKED reason names `remote_run_unconfirmed`.
+  Background work a finished worker leaves behind that T3 does not wait on (a dev server) is stopped with `thread.stop`
+  once the report is in, instead of hanging the attempt; a stop or recovery that finds every run settled but background
+  work, subagents or delegated tasks left sends `thread.stop` instead of nothing. A decline carries feedback only where T3
+  0.1.15 takes it (Claude approvals with `supportsFeedback`), so Codex, ACP and question declines are no longer refused
+  until the approval timeout. Idle compaction "before the cache expires" (T3 dispatches `/compact` into idle Claude
+  threads by itself) is refused (`t3_idle_compaction_enabled`). An approval answer T3 refused (or one recorded with
+  feedback T3 would refuse) is sent again under a new commandId instead of the one T3 keeps refusing as previously
+  rejected, so the answer lands instead of the run being stopped at the approval timeout; the prompt does the same only
+  when T3 proves its commandId rejected. A queued run is cancelled (not interrupted) when an attempt is aborted, derived
+  commandIds stay within 128 characters for long execution ids, and idle compaction is judged on enabled instances only.
 - `orchidctl serve --loop --t3-config FILE` selects the T3 Code engine ([docs/T3_ENGINE.md](docs/T3_ENGINE.md)): a `[t3]` config
   binds a declared instance and model to each role (`[t3.roles.implementation]`, `[t3.roles.review]`, different provider
   families required), takes the scoped session token from `$ORCHID_T3_TOKEN` (or `token_env`) or a 0600 `token_file` (never
