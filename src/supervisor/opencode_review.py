@@ -6,7 +6,7 @@ import difflib
 from pathlib import Path
 
 from config import canonical_json_bytes, contributor_identity_from_snapshot
-from contracts import ProviderRequest, WorkerInput, WorkerOutput, validate_worker_output, worker_report_relative_path
+from contracts import ProviderRequest, WorkerInput, WorkerOutput, validate_worker_output
 from execution.candidate import CandidateError
 from execution.candidate_test_completion import load_stage
 from execution.process.managed import digest, read_record, validate_completion, write_record
@@ -116,7 +116,7 @@ class IndependentReviewContinuation(RestrictedCandidateExecution):
             'account':account,'account_status_sha256':digest(status),'view':view_identity(source),
             'prompt_sha256':sha256(prompt_bytes).hexdigest(),'qualification_path':str(self.qualification),
             'qualification_sha256':qualification_sha,'worktree':str(worker.worktree_path),'branch':worker.branch,
-            'output_path':str(worker.worktree_path/worker_report_relative_path(task,'review')),
+            'output_path':str(supervisor.review_report_path(execution_id)),
             'owner_authority_sha256':sha256(self.owner_authority.read_bytes()).hexdigest()}
         if continuation is not None:
             binding['continuation_id'] = continuation['idempotency_key']

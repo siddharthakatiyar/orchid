@@ -240,11 +240,21 @@ class _ThreadStopper:
         self.next_at = now + (_THREAD_STOP_RESEND_SECONDS if accepted else _INTERRUPT_RETRY_SECONDS)
 
 
-def _write_report(path: Path, value: Mapping[str, Any]) -> None:
-    """Write the validated report exactly where the supervisor reads it (``request.output_path``)."""
+def _write_report(path: Path, value: Mapping[str, Any], *, role: str) -> None:
+    """Write the validated report exactly where the supervisor reads it (``request.output_path``).
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(dict(value), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    A review report goes into the directory the supervisor reserved for this dispatch: it is never created here, and the
+    report is created exclusively without following a symlink, so a review never writes through, over or into an entry of
+    the checkout. Implementation and revision keep the ticket's path."""
+
+    data = (json.dumps(dict(value), indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if role != "review":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(data)
 
 
 def _same_path(reported: Any, expected: str) -> bool:
@@ -282,9 +292,8 @@ _REVIEW_RULES = (
     "checkout of the candidate: do not edit or create files and do not commit. A write that fails there is expected, "
     "not a blocker.",
     *_SHARED_RULES,
-    "Do not run the required tests. The control plane already ran every one of them on this exact candidate in its own "
-    "sandbox and recorded the results under `trusted_checks`; the sandbox you run in cannot write temporary files, so "
-    "test runners fail there. Judge the change from the diff, the source and those results, and never report `blocked` "
+    "Do not run the required tests. `trusted_checks` holds the control plane's SELF_TEST results recorded for this "
+    "candidate SHA; the sandbox you run in cannot write temporary files, so test runners fail there. Judge the change from the diff, the source and those results, and never report `blocked` "
     "only because you could not run a test or write a file. Report `blocked` only when you cannot read the change at all.",
     _COMMAND_RULE + " Read the change with plain commands such as `git diff <base_sha> <candidate_sha>`, "
     "`git diff --stat <base_sha> <candidate_sha>`, `git log <base_sha>..<candidate_sha>` (full messages), "
@@ -1292,11 +1301,11 @@ class T3ThreadAdapter:
             except Exception:
                 return AdapterStatus.INVALID_OUTPUT, "t3_output_invalid", extra
             try:
-                _write_report(request.output_path, value)
+                _write_report(request.output_path, value, role=request.worker.role)
             except OSError as error:
-                # The report goes exactly where the supervisor reads it (for a review, the checkout's writable
-                # ``.orchid/``). A location that cannot be written is the checkout's configuration, not the run's: the
-                # run itself completed, so it is not retried as a worker failure.
+                # The report goes exactly where the supervisor reads it (for a review, the directory it reserved for this
+                # dispatch). A location that cannot be written is the checkout's configuration, not the run's: the run
+                # itself completed, so it is not retried as a worker failure.
                 extra["output_error"] = _detail_value(errno.errorcode.get(error.errno or 0, type(error).__name__))
                 return AdapterStatus.MISCONFIGURED, "t3_output_unwritable", extra
             extra["output_path"] = request.output_path

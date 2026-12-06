@@ -69,7 +69,9 @@ def setup_selection(tmp_path,monkeypatch):
     snapshot=NS(snapshot_id='review-snapshot')
     service=NS(load_verified_snapshot=lambda sid:snapshot,contributor_from_execution=lambda e:contributor,
                composition=NS(registry=ProviderRegistry()))
-    supervisor=NS(configured_execution=service,_latest_execution=lambda *a,**kw:{})
+    reserved=source/'.orchid'/'report-fixture'/'worker-output.json'
+    supervisor=NS(configured_execution=service,_latest_execution=lambda *a,**kw:{},
+                  review_report_path={EXECUTION:reserved}.__getitem__)
     prepared=NS(selected_target=target,snapshot=snapshot,snapshot_artifact={'sha256':'snapshot-hash'})
     return route,supervisor,task,prepared,worker,grants
 
@@ -78,6 +80,8 @@ def test_prepared_grant_binds_source_prompt_snapshot_and_account(tmp_path,monkey
     route,supervisor,task,prepared,worker,grants=setup_selection(tmp_path,monkeypatch)
     route.validate_selection(supervisor,task,prepared,worker)
     assert len(grants)==1 and grants[0]['snapshot_sha256']=='snapshot-hash'
+    # the binding names the destination the supervisor reserved for this dispatch, never a path from the ticket
+    assert grants[0]['output_path']==str(worker.worktree_path/'.orchid'/'report-fixture'/'worker-output.json')
     assert grants[0]['account']=={'synthetic':True}
     assert set(grants[0]['view'])=={'greeting.py','test_greeting.py','README.md'}
     prompt=json.loads((route.review_root/'prompt.txt').read_text())
