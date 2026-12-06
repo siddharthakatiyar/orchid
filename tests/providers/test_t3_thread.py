@@ -533,12 +533,14 @@ def test_a_codex_style_shell_wrapper_is_judged_by_its_inner_command(tmp_path):
 
     w = lambda text: wrapped_inner(tuple(shlex.split(text)))
     assert w("/bin/bash -lc 'git status --short --branch'") == ("git", "status", "--short", "--branch")
-    assert wrapped_inner(("/bin/zsh", "-lc", "python3 -m pytest -q")) == ("python3", "-m", "pytest", "-q")
+    assert wrapped_inner(("/bin/sh", "-lc", "python3 -m pytest -q")) == ("python3", "-m", "pytest", "-q")
+    assert wrapped_inner(("/bin/zsh", "-lc", "git status")) is None  # zsh: =word expansion, aliases under -lc
     assert w("bash -c 'ls src/app.py'") == ("ls", "src/app.py")
     assert w("sh -c 'git diff HEAD~1'") is None  # ~ is shell syntax
     for expands in ("ls *.py", "ls src/?", "ls [ab]", "echo {a,b}", "cat ~/x", "git status # x", "git status\r",
                     "git  status", " git status", "git status ", "git 'status'", 'git "status"', "git\\ status",
-                    "git status\tx", "echo !1", "echo $HOME", ""):
+                    "git status\tx", "echo !1", "echo $HOME", "", "printf %s x", "kill %1",
+                    "FOO=1 git status", "git status =echo", "=git status", "-x git", "+x git"):
         assert wrapped_inner(("/bin/bash", "-lc", expands)) is None, repr(expands)
     for not_wrapper in (("/tmp/bash", "-lc", "git status"), ("python3", "-c", "git status"),
                         ("/bin/bash", "-x", "-c", "git status"), ("/bin/bash", "-lc", "git status", "extra"),
@@ -548,10 +550,9 @@ def test_a_codex_style_shell_wrapper_is_judged_by_its_inner_command(tmp_path):
     worktree = tmp_path / "wt"
     store, project = set_policy(tmp_path, allowed_commands=["git status", "show-args a.txt"])
     gate = PolicyApprovalGate(store, project, engine_alias="t3_engine", provider_alias="t3-claude", worktree=worktree)
-    # the shape Codex requests arrive in: the command on the command_execution item's input, the prompt carrying a cwd line
-    codex = lambda command: gate.decide(build_query(
-        {"id": "r", "kind": "command"}, {"type": "command_execution", "input": {"command": command}},
-        ("command", f"{command}\ncwd {worktree}")))
+    # the shape Codex requests arrive in: the command is the command_execution item's input string, which approval_prompt
+    # returns as the prompt; the request itself carries no command
+    codex = lambda command: gate.decide(build_query({"id": "r", "kind": "command"}, None, ("command", command)))
     assert codex("/bin/bash -lc 'git status --short --branch'") == ApprovalVerdict(True, "standing_policy")
     assert codex("/bin/bash -lc 'pytest -q'").accept
     assert not codex("/bin/bash -lc 'rm -rf src'").accept

@@ -81,19 +81,20 @@ def _argv(raw: Any) -> tuple[str, ...] | None:
     return ()
 
 
-_WRAPPER_SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
+_WRAPPER_SHELLS = frozenset({"bash", "sh", "dash"})  # not zsh: it expands =word, and loads aliases in -lc
 _WRAPPER_DIRS = ("", "/bin/", "/usr/bin/")
 _WRAPPER_FLAGS = frozenset({"-c", "-lc"})
 # Words a shell passes through unchanged: no globs (* ? [), braces, tilde, comments, quotes, backslashes, history (!),
-# variables, whitespace other than single spaces. For such a string, shlex.split and the shell yield the same argv.
-_LITERAL_COMMAND = re.compile(r"[A-Za-z0-9_./:@%+,=-]+(?: [A-Za-z0-9_./:@%+,=-]+)*")
+# variables, job specs (%), whitespace other than single spaces. For such a string, shlex.split and the shell yield the
+# same argv, given the first-word rules in ``wrapped_inner``.
+_LITERAL_COMMAND = re.compile(r"[A-Za-z0-9_./:@+,=-]+(?: [A-Za-z0-9_./:@+,=-]+)*")
 
 
 def wrapped_inner(argv: tuple[str, ...] | None) -> tuple[str, ...] | None:
     """The argv of a plain ``<shell> -c|-lc '<command>'`` wrapper's command, or None.
 
     Codex runs every command as ``/bin/bash -lc '<command>'``, so a policy prefix like ``git status`` never matches the
-    wrapper itself. Unwrapped only when: exactly three words; a known shell, bare or in /bin or /usr/bin; flag ``-c`` or
+    wrapper itself. Unwrapped only when: exactly three words; a known shell (bash, sh, dash), bare or in /bin or /usr/bin; flag ``-c`` or
     ``-lc``; and the command is literal words (``_LITERAL_COMMAND``), so the shell runs exactly the argv judged. ``-lc``
     makes a login shell, which first reads the system and the worker user's profile files; those are the host's own
     configuration (outside any worktree, so never writable through a file-change approval) and are accepted as such."""
@@ -105,7 +106,12 @@ def wrapped_inner(argv: tuple[str, ...] | None) -> tuple[str, ...] | None:
     if not _LITERAL_COMMAND.fullmatch(argv[2]):
         return None
     inner = tuple(argv[2].split(" "))
-    if any(inner[0] == d + shell for d in _WRAPPER_DIRS for shell in _WRAPPER_SHELLS):
+    first = inner[0]
+    if "=" in first or first[0] in "-+":
+        return None  # a leading NAME=value is an environment assignment, a leading -/+ a shell option: not the argv judged
+    if any(word.startswith("=") for word in inner):
+        return None
+    if any(first == d + shell for d in _WRAPPER_DIRS for shell in _WRAPPER_SHELLS | {"zsh"}):
         return None  # one level only: a shell inside the wrapper is not unwrapped again
     return inner
 
