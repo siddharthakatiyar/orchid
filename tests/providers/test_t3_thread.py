@@ -540,7 +540,9 @@ def test_a_codex_style_shell_wrapper_is_judged_by_its_inner_command(tmp_path):
     for expands in ("ls *.py", "ls src/?", "ls [ab]", "echo {a,b}", "cat ~/x", "git status # x", "git status\r",
                     "git  status", " git status", "git status ", "git 'status'", 'git "status"', "git\\ status",
                     "git status\tx", "echo !1", "echo $HOME", "", "printf %s x", "kill %1",
-                    "FOO=1 git status", "git status =echo", "=git status", "-x git", "+x git"):
+                    "FOO=1 git status", "git status =echo", "=git status", "-x git", "+x git",
+                    "time -p exec /bin/echo marker", "exec git status", "eval git status", "command git status",
+                    "builtin echo x", "coproc git status", "source x", ". x", "echo hi"):
         assert wrapped_inner(("/bin/bash", "-lc", expands)) is None, repr(expands)
     for not_wrapper in (("/tmp/bash", "-lc", "git status"), ("python3", "-c", "git status"),
                         ("/bin/bash", "-x", "-c", "git status"), ("/bin/bash", "-lc", "git status", "extra"),

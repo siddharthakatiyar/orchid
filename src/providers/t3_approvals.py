@@ -87,6 +87,14 @@ _WRAPPER_FLAGS = frozenset({"-c", "-lc"})
 # Words a shell passes through unchanged: no globs (* ? [), braces, tilde, comments, quotes, backslashes, history (!),
 # variables, job specs (%), whitespace other than single spaces. For such a string, shlex.split and the shell yield the
 # same argv, given the first-word rules in ``wrapped_inner``.
+# Shell reserved words and builtins (bash 5 and dash): as the first word inside a wrapper they run with shell
+# semantics (``time -p exec ...`` runs the exec builtin), unlike the same words as a plain argv. Never unwrapped.
+_SHELL_WORDS = frozenset("""
+    ! . : [ [[ ]] { } alias bg bind break builtin caller case cd command compgen complete compopt continue coproc declare
+    dirs disown do done echo elif else enable esac eval exec exit export false fc fg fi for function getopts hash help
+    history if in jobs kill let local logout mapfile popd printf pushd pwd read readarray readonly return select set shift
+    shopt source suspend test then time times trap true type typeset ulimit umask unalias unset until wait while
+""".split())
 _LITERAL_COMMAND = re.compile(r"[A-Za-z0-9_./:@+,=-]+(?: [A-Za-z0-9_./:@+,=-]+)*")
 
 
@@ -111,6 +119,8 @@ def wrapped_inner(argv: tuple[str, ...] | None) -> tuple[str, ...] | None:
         return None  # a leading NAME=value is an environment assignment, a leading -/+ a shell option: not the argv judged
     if any(word.startswith("=") for word in inner):
         return None
+    if first in _SHELL_WORDS:
+        return None  # a reserved word or builtin runs with shell semantics, not as the argv judged
     if any(first == d + shell for d in _WRAPPER_DIRS for shell in _WRAPPER_SHELLS | {"zsh"}):
         return None  # one level only: a shell inside the wrapper is not unwrapped again
     return inner
