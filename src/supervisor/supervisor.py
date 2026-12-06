@@ -2372,6 +2372,8 @@ class TruthSliceSupervisor:
                 NormalizedOutcome.FAILED if stopped else NormalizedOutcome.NEEDS_HUMAN,
                 audit,
                 failure_reason="invocation_outcome_missing_after_restart" if stopped else "remote_run_unconfirmed",
+                # Surfaced (execution result, BLOCKED reason) only when a human is needed: why the attempt is held.
+                failure_code=None if stopped else "remote_run_unconfirmed",
             )
             output = None
             normalized = self._normalized_payload(task, request, raw, output)
@@ -2415,6 +2417,7 @@ class TruthSliceSupervisor:
                         "unconfigured", "unconfigured", request.model_class, "none",
                     ),
                     failure_reason="remote_run_unconfirmed",
+                    failure_code="remote_run_unconfirmed",
                 )
             else:
                 token = CancellationToken()

@@ -54,6 +54,7 @@ from .t3_protocol import (
     interrupt_payload,
     is_exact_server_version,
     launch_payload,
+    queued_run_cancel_payload,
     message_dispatch_payload,
     normalize_server_version,
     read_provider_failure,
@@ -68,6 +69,13 @@ _PROMPT_GRACE_SECONDS = 3.0
 # After a timeout, cancellation or failure that may leave the remote run going: how long to wait for an interrupt to be
 # confirmed (the run reaches a terminal status) before the attempt is reported as uncertain instead.
 STOP_CONFIRM_SECONDS = 10.0
+# A thread seen quiescent (every run terminal, nothing T3 waits on) must stay so, with no new event on the subscription, this
+# long before it is read again on a second subscription (``_confirm_settled``); only that second read concludes anything.
+SETTLE_SECONDS = 0.5
+# How long the second read may take to deliver its snapshot.
+SECOND_READ_SECONDS = 5.0
+# A refused interrupt (the run just settled, or is not interruptible yet) is sent again at most this often.
+_INTERRUPT_RETRY_SECONDS = 1.0
 _MAX_RECONNECTS = 5
 _SAFE_TEXT = re.compile(r"[^A-Za-z0-9._:-]")
 
@@ -111,10 +119,31 @@ def _non_terminal_run_ids(view: ThreadView) -> set[str]:
     return {run_id for run_id, run in view.runs.items() if run.get("status") not in TERMINAL_RUN_STATUSES}
 
 
-# Written into every final record: the run set it was taken from was a full, current, strictly read view of the thread
-# (``ThreadStreamReader``) with every run terminal. A final record without it (written by an earlier Orchid, which judged
-# partial replays and lenient snapshots) is never trusted: the thread is read again.
-FINAL_BASIS = "strict_snapshot_all_runs_terminal/1"
+# Written into every final record: the run set it was taken from was a full, strictly read view of the thread
+# (``ThreadStreamReader``) with every run terminal and nothing pending, confirmed unchanged by a second full snapshot taken
+# after a quiet interval (``_confirm_settled``). A final record without it (written by an earlier Orchid, which judged
+# partial replays, lenient snapshots or a first snapshot alone) is never trusted: the thread is read again.
+FINAL_BASIS = "strict_snapshot_settled_all_runs_terminal/2"
+_BINDING_KEYS = ("execution_id", "worktree_path", "project_id", "instance_id", "model", "role")
+
+
+class _Settle:
+    """Tracks how long a reader has been quiescent at one position (no new event read meanwhile)."""
+
+    def __init__(self) -> None:
+        self.since: float | None = None
+        self.position: int | None = None
+
+    def reset(self) -> None:
+        self.since = self.position = None
+
+    def quiet(self, reader: ThreadStreamReader, now: float) -> bool:
+        if not reader.quiescent():
+            self.reset()
+            return False
+        if self.since is None or self.position != reader.position:
+            self.since, self.position = now, reader.position
+        return now - self.since >= SETTLE_SECONDS
 
 
 def _same_path(reported: Any, expected: str) -> bool:
@@ -413,8 +442,9 @@ class T3ThreadAdapter:
             except Exception:
                 refusal = "policy_check_failed"
             if refusal:
-                if state.thread_id and state.final is None and not await self._stop_remote(token, state):
-                    return AdapterStatus.UNCERTAIN, "t3_thread_may_be_running", {"thread_id": _printable_id(state.thread_id)}
+                detail: dict[str, Any] = {}
+                if state.thread_id and state.final is None and not await self._stop_remote(token, state, detail):
+                    return AdapterStatus.UNCERTAIN, "t3_thread_may_be_running", {**detail, "thread_id": _printable_id(state.thread_id)}
                 return AdapterStatus.MISCONFIGURED, "t3_policy_blocked", {}
         try:
             outcome = await self._attempt(request, cancellation, token, state)
@@ -432,8 +462,12 @@ class T3ThreadAdapter:
             outcome = (AdapterStatus.UNCERTAIN, "t3_adapter_error", {})
         status, code, extra = outcome
         if status is not AdapterStatus.COMPLETED and state.thread_id and state.final is None:
-            if not await self._stop_remote(token, state):
-                return AdapterStatus.UNCERTAIN, "t3_thread_may_be_running", {**extra, "thread_id": _printable_id(state.thread_id)}
+            detail: dict[str, Any] = {}
+            if not await self._stop_remote(token, state, detail):
+                # A refusal met while stopping (a server version not accepted) keeps its detail, so the owner sees it.
+                return AdapterStatus.UNCERTAIN, "t3_thread_may_be_running", {
+                    **extra, **detail, "thread_id": _printable_id(state.thread_id),
+                }
         if state.thread_id:
             self._notify_stopped(request, state)  # finished, or confirmed stopped
         return status, code, extra
@@ -491,10 +525,17 @@ class T3ThreadAdapter:
             return False
         state_path = record.get("state_path")
         path = Path(state_path) if isinstance(state_path, str) else Path(self.config.state_dir or ".") / f"{execution_id}.json"
-        state = _AttemptState.load(path, safe_id(execution_id, label="execution_id"))
+        command_id = safe_id(execution_id, label="execution_id")
+        state = _AttemptState.load(path, command_id)
+        expected = {key: record.get(key) for key in _BINDING_KEYS}
+        if state.loaded and state.binding != expected:
+            # Not this run's record (no binding, or another checkout / project / instance / model / role under the same
+            # execution id, e.g. a state directory shared across projects): neither its thread nor its final report is
+            # evidence here. It is read as if absent, and never written.
+            state = _AttemptState(path, command_id)
         if not state.loaded:
-            # This attempt's own record is missing or unreadable: nothing shows the prompt was never sent (its reply may
-            # have been lost while T3 still starts the run), so a thread found without a run is not idle.
+            # This attempt's own record is missing, unreadable or foreign: nothing shows the prompt was never sent (its
+            # reply may have been lost while T3 still starts the run), so a thread found without a run is not idle.
             state.prompt = "sending"
         recorded = record.get("thread_id")
         if isinstance(recorded, str) and recorded:
@@ -519,6 +560,10 @@ class T3ThreadAdapter:
         return await self._stop_remote(token, state)
 
     async def _lookup_thread(self, token: Secret, state: _AttemptState, record: Mapping[str, Any]) -> str | None:
+        """The recorded launch, resolved again by its ``commandId``. ``resumed: false`` means this call created the
+        thread: the launch never reached T3 before, so no prompt was ever sent to it and a thread with no run is idle.
+        ``resumed: true`` (or no answer) keeps what the local record says, which is "may have been sent" without one."""
+
         worktree, project = record.get("worktree_path"), record.get("project_id")
         if not isinstance(worktree, str) or project != self.config.project_id:
             return None
@@ -541,13 +586,17 @@ class T3ThreadAdapter:
         view.ingest_projection(result.get("projection") if isinstance(result.get("projection"), Mapping) else {})
         if not _same_path(view.worktree_path, worktree) or view.project_id != self.config.project_id:
             return None
+        if result.get("resumed") is False:
+            state.prompt = "unsent"  # created just now: Orchid's prompt only ever goes to a thread it already launched
         return result["threadId"]
 
-    async def _stop_remote(self, token: Secret, state: _AttemptState) -> bool:
-        """Interrupt every live run of the attempt's thread on a fresh connection and wait until all are terminal. True only
-        when that is positively confirmed within ``STOP_CONFIRM_SECONDS``: a server that fails its check, a malformed
-        snapshot or event, or a thread with no run while the prompt may have been sent (its reply lost, the run not
-        visible yet) all leave the run possibly going (False)."""
+    async def _stop_remote(self, token: Secret, state: _AttemptState, detail: dict[str, Any] | None = None) -> bool:
+        """Interrupt every live run of the attempt's thread on a fresh connection and wait until the thread is settled.
+        True only when that is positively confirmed within ``STOP_CONFIRM_SECONDS``: every run terminal and nothing T3
+        waits on (``ThreadStreamReader.quiescent``), unchanged for ``SETTLE_SECONDS`` with everything already received
+        read, and confirmed by a second full snapshot at the same position (``_confirm_settled``). A server that fails its
+        check (its detail lands in ``detail``), a malformed snapshot or event, or a thread with no run while the prompt may
+        have been sent (its reply lost, the run not visible yet) all leave the run possibly going (False)."""
 
         thread_id = state.thread_id
         if not thread_id:
@@ -556,30 +605,41 @@ class T3ThreadAdapter:
 
         async def confirm() -> bool:
             async with T3Client(self.config.url, token) as client:
-                await self._check_server(client, token)
+                try:
+                    await self._check_server(client, token)
+                except _Stop as stop:
+                    if detail is not None:
+                        detail.update({k: v for k, v in stop.extra.items() if k == "server_version"})
+                    raise
                 reader = ThreadStreamReader(thread_id)
-                interrupted: set[str] = set()
+                # What was asked of each run, by kind: a run cancelled while queued that starts anyway is interrupted too.
+                sent: set[tuple[str, bool]] = set()
+                refused: dict[tuple[str, bool], float] = {}
+                settle = _Settle()
                 stream = client.stream(METHOD_SUBSCRIBE_THREAD, subscribe_payload(thread_id, None))
                 try:
                     async for item in stream:
-                        if item is None:
-                            continue  # a poll tick of silence (``T3Client.stream``), not a server value
-                        reader.read(item)  # anything malformed or inconsistent raises: unconfirmed
-                        if not reader.current:
-                            continue  # nothing is judged before a full snapshot of the thread
+                        if item is not None:  # ``None`` is a poll tick of silence (``T3Client.stream``), not a server value
+                            reader.read(item)  # anything malformed or inconsistent raises: unconfirmed
+                        if not reader.current or stream.backlog():
+                            continue  # nothing is judged before a full snapshot, or while received items wait unread
+                        now = time.monotonic()
                         live = reader.live_run_ids()
-                        for run_id in sorted(live - interrupted):
-                            # ``run.interrupt`` names one run (``runId`` is required by 0.1.15's command schema): every
-                            # live run is interrupted, not only the latest, and a run that appears while waiting too.
-                            await client.call(
-                                METHOD_DISPATCH_COMMAND,
-                                interrupt_payload(
-                                    command_id=f"{state.command_id}-stop-{time.time_ns()}", thread_id=thread_id, run_id=run_id
-                                ),
-                            )
-                            interrupted.add(run_id)
-                        if not live and (reader.view.runs or not prompt_may_be_sent):
-                            return True  # every run terminal, or launched and never prompted: nothing runs
+                        for run_id in sorted(live):
+                            asked = (run_id, reader.view.runs[run_id].get("status") == "queued")
+                            if asked in sent or now - refused.get(asked, -_INTERRUPT_RETRY_SECONDS) < _INTERRUPT_RETRY_SECONDS:
+                                continue
+                            if await self._halt_run(client, state, thread_id, reader.view.runs[run_id]):
+                                sent.add(asked)
+                            else:
+                                refused[asked] = now  # read on: it may have settled meanwhile; else asked again
+                        if live or not (reader.view.runs or not prompt_may_be_sent):
+                            settle.reset()
+                            continue
+                        if settle.quiet(reader, now):
+                            if await self._confirm_settled(client, thread_id, reader, SECOND_READ_SECONDS):
+                                return True
+                            settle.reset()
                 finally:
                     await stream.aclose()
             return False
@@ -588,6 +648,59 @@ class T3ThreadAdapter:
             return await asyncio.wait_for(confirm(), STOP_CONFIRM_SECONDS)
         except Exception:
             return False
+
+    async def _halt_run(self, client: T3Client, state: _AttemptState, thread_id: str, run: Mapping[str, Any]) -> bool:
+        """Ask T3 to stop one live run: ``queued-run.cancel`` for a queued run (0.1.15 refuses ``run.interrupt`` for a run
+        with no provider turn yet), ``run.interrupt`` otherwise. False when T3 refused (a run that settled meanwhile is
+        "not interruptible"); only the thread's own later state says whether it stopped."""
+
+        run_id = str(run.get("id"))
+        command_id = f"{state.command_id}-stop-{time.time_ns()}"
+        if run.get("status") == "queued":
+            payload = queued_run_cancel_payload(command_id=command_id, thread_id=thread_id, run_id=run_id)
+        else:
+            payload = interrupt_payload(command_id=command_id, thread_id=thread_id, run_id=run_id)
+        try:
+            await client.call(METHOD_DISPATCH_COMMAND, payload)
+        except T3Error as error:
+            if error.code == "t3_call_failed":
+                return False
+            raise
+        return True
+
+    async def _confirm_settled(
+        self, client: T3Client, thread_id: str, reader: ThreadStreamReader, timeout: float
+    ) -> bool:
+        """The second read behind every conclusion that a thread is finished or stopped.
+
+        T3 (0.1.15 ``subscribeThread`` without ``afterSequence``) sends one snapshot read in a single transaction, whose
+        ``snapshotSequence`` is the thread's highest event sequence at that moment, then streams the events after it. The
+        optional ``synchronized`` marker is sent right after the snapshot, before those events, so it says nothing about
+        being current, and items the client already holds may not have been read. So a view seen quiescent at position P
+        is only taken as the thread's state once a new subscription, opened after a quiet interval and after every command
+        Orchid sent was acknowledged, returns a snapshot at exactly P that is quiescent with the same runs: at that later
+        moment the thread had no event Orchid had not applied. A newer snapshot means events are still on their way (keep
+        reading); anything else is not a confirmation."""
+
+        second = ThreadStreamReader(thread_id)
+
+        async def read() -> None:
+            stream = client.stream(METHOD_SUBSCRIBE_THREAD, subscribe_payload(thread_id, None))
+            try:
+                async for item in stream:
+                    if item is None:
+                        continue
+                    second.read(item)
+                    if second.current:
+                        return
+            finally:
+                await stream.aclose()
+
+        try:
+            await asyncio.wait_for(read(), max(0.001, timeout))
+        except asyncio.TimeoutError:
+            return False
+        return reader.settled_against(second)
 
     @staticmethod
     def _live(cancellation: CancellationToken, deadline: float) -> None:
@@ -609,7 +722,11 @@ class T3ThreadAdapter:
         async with T3Client(self.config.url, token) as client:
             await self._check_server(client, token)
             self._live(cancellation, deadline)
-            self._record_intent(request, state)  # durable before the thread can exist
+            if state.thread_id is None:
+                # Durable before the thread can exist: this attempt's own record (binding, prompt ``unsent``), so a launch
+                # that fails or is lost leaves evidence that no prompt was sent, and recovery can conclude the thread idle.
+                state.save()
+            self._record_intent(request, state)
             thread_id, view = await self._launch(client, request, state)
             if state.final is None and not state.message_dispatched and not view.runs:
                 self._live(cancellation, deadline)
@@ -740,10 +857,12 @@ class T3ThreadAdapter:
         thread_id: str,
         deadline: float,
     ) -> tuple[AdapterStatus, str | None, dict[str, Any]]:
-        """Follow the thread on one subscription until every run is terminal. The stream is read by ``ThreadStreamReader``:
-        nothing is answered or concluded before its full snapshot, and the final run is taken from the whole run set at
-        that point (a newer finished run never hides an older live one). A malformed or inconsistent item raises
-        ``ProtocolError``; the attempt then confirms the stop on its own, strictly, or reports the thread may be running."""
+        """Follow the thread on one subscription until it is settled. The stream is read by ``ThreadStreamReader``: nothing is
+        answered or concluded before its full snapshot, nor while items already received wait unread; the final run is
+        taken from the whole run set (a newer finished run never hides an older live one), only once the thread has been
+        quiescent for ``SETTLE_SECONDS`` and a second full snapshot confirms it (``_confirm_settled``). A malformed or
+        inconsistent item raises ``ProtocolError``; the attempt then confirms the stop on its own, strictly, or reports the
+        thread may be running."""
 
         reader = ThreadStreamReader(thread_id)
         view = reader.view
@@ -752,6 +871,7 @@ class T3ThreadAdapter:
         authorizer = self._authorizer_for(request)
         first_seen: dict[str, float] = {}
         terminal_at: float | None = None
+        settle = _Settle()
         stream = client.stream(METHOD_SUBSCRIBE_THREAD, subscribe_payload(thread_id, None))
         try:
             async for item in stream:
@@ -765,23 +885,31 @@ class T3ThreadAdapter:
                 if item is not None:  # ``None`` is a poll tick of silence, not a server value
                     reader.read(item)
                     self._track_sequence(item, state)
-                if not reader.current:
-                    continue  # nothing is answered or judged before a full snapshot of the thread
+                if not reader.current or stream.backlog():
+                    continue  # nothing is answered or judged before a full snapshot, or while received items wait unread
                 await self._answer_pending(
                     client, state, thread_id, view, authorizer, first_seen, now, cancellation, deadline
                 )
                 self._persist(state, view)
-                run = reader.final_run()  # None while any run of the thread is not terminal
-                if run is not None:
-                    if run.get("status") == "completed" and not run.get("output"):
-                        terminal_at = terminal_at or now
-                        if now - terminal_at < _OUTPUT_GRACE_SECONDS:
-                            continue
-                    state.final = {
-                        "basis": FINAL_BASIS, "run": run, "attempts": list(view.attempts.values()), "failures": view.failures(),
-                    }
-                    state.save()
-                    return await self._finish(request, client, state, view, cancelled=False, terminal=state.final)
+                run = reader.final_run()  # None while any run is not terminal or T3 still waits on work of the thread
+                if run is None:
+                    settle.reset()
+                    continue
+                if run.get("status") == "completed" and not run.get("output"):
+                    terminal_at = terminal_at or now
+                    if now - terminal_at < _OUTPUT_GRACE_SECONDS:
+                        continue
+                if not settle.quiet(reader, now):
+                    continue
+                budget = min(SECOND_READ_SECONDS, deadline - time.monotonic())
+                if not await self._confirm_settled(client, thread_id, reader, budget):
+                    settle.reset()
+                    continue
+                state.final = {
+                    "basis": FINAL_BASIS, "run": run, "attempts": list(view.attempts.values()), "failures": view.failures(),
+                }
+                state.save()
+                return await self._finish(request, client, state, view, cancelled=False, terminal=state.final)
         finally:
             await stream.aclose()
         raise T3Error("t3_connection_closed")

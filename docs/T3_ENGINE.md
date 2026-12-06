@@ -138,7 +138,10 @@ the owner can.
    `"subscription"`; `"api"` is refused when the config is loaded, because this check has no per-call cost estimate and
    an API-billed call could never satisfy a standing policy's budget rule.
 1. `server.getConfig`: refuse (`MISCONFIGURED`, `t3_auto_routing_enabled`) if `loadBalancingEnabled`,
-   `snoozeLimitedThreads` or `autoResumeLimitedThreads` is on anywhere in the visible config. **Live:** `settings` shows
+   `snoozeLimitedThreads`, `autoResumeLimitedThreads` or `continueThreadsAfterServerUpdate` is on anywhere in the visible
+   config (a project override included). **`continueThreadsAfterServerUpdate` defaults to on in 0.1.15**: on a T3 restart it
+   ends the running run and dispatches a continuation run by itself, so a thread Orchid saw stopped starts again. Turn it
+   off in T3's settings before serving. **Live:** `settings` shows
    `snoozeLimitedThreads` and `autoResumeLimitedThreads` (and `serverVersion` under `environment`), so those two are guarded; but
    `loadBalancingEnabled` is a *client* setting and is absent from the server config, so the guard cannot see it and the owner
    must keep it off. If the config cannot be
@@ -254,7 +257,8 @@ independence is decided.
   the `orchidctl` service environment. Never export it into the T3 server's environment: every T3 worker would inherit it.
 - **`~/.t3/userdata` holds credentials** (`secrets/`, `apiKey` in `settings.json`): mode 700, never mounted into a sandbox,
   never in a backup that leaves the host.
-- **Auto-routing and auto-resume stay off** (`loadBalancingEnabled`, `snoozeLimitedThreads`, `autoResumeLimitedThreads`);
+- **Auto-routing, auto-resume and auto-continuation stay off** (`loadBalancingEnabled`, `snoozeLimitedThreads`,
+  `autoResumeLimitedThreads`, `continueThreadsAfterServerUpdate`, the last on by default in 0.1.15);
   routing and the independence rule belong to Orchid. The engine refuses to run otherwise when the flags are visible.
 - **Unversioned API.** Pin the version, avoid auto-update on the host, and move the pin only together with a new recorded
   fixture and a re-run of the live checklist.
@@ -289,6 +293,33 @@ its `runId`. A thread with no run counts as idle only when the attempt's own rec
 may still appear, so an empty thread is "may still be running". A final record carries the basis it was taken from; one
 written by an earlier Orchid (judged from partial replays) is never trusted as proof of a stop: the thread is read again,
 and if T3 cannot be reached or fails its version check the run stays unconfirmed.
+
+**Judging a thread: settled, read twice.** What 0.1.15 guarantees (`ws.orchestrationV2.subscribeThread`, bundled server):
+without `afterSequence` it reads the thread's projection and `snapshotSequence` (the thread's highest event sequence) in one
+SQL transaction, sends that snapshot, then the optional `synchronized` marker (`requestCompletionMarker`), then every event
+after the snapshot sequence. The marker comes *before* those events, so it does not mean "caught up", and a snapshot may be
+followed at once by events the client already holds but has not read (another run created right after it, for instance).
+So nothing is concluded from a snapshot alone. The engine (1) never answers an approval or judges the thread while items
+already received wait unread; (2) takes a thread as finished or stopped only when it is *quiescent*: every run terminal and
+nothing T3 itself waits on that would start a new run once it ends (a background command, dynamic tool or subagent turn
+item still pending/running/waiting, an active subagent, a provider thread's `pendingBackgroundTasks`, a delegated
+completion awaiting delivery: `ProviderContinuationService`, which no setting turns off); (3) waits `SETTLE_SECONDS` with
+no new event; (4) opens a second subscription, after every command it sent was acknowledged, and requires its snapshot to be
+at exactly the same sequence, quiescent, with the same runs and statuses. At that later moment the thread had no event Orchid
+had not applied. A newer snapshot means events are still coming (the engine keeps reading); anything else is unconfirmed.
+What remains outside this guarantee is a run T3 starts later by itself; the settings above that do so are refused, and the
+background work that does so keeps the thread "may still be running". Final records carry the basis
+`strict_snapshot_settled_all_runs_terminal/2`; earlier ones are read again. A queued run is cancelled (`queued-run.cancel`;
+0.1.15 refuses `run.interrupt` for it), and a refused interrupt (the run settled meanwhile) is not a failure: the thread's
+own later state decides.
+
+**Stop records.** A `remote_run_stopped` record carries `basis` (`engine_strict_settled_stop/2`) under its own artifact id
+(`remote-run-stopped-v2-<execution_id>`); a T3 stop record without it, written by an earlier Orchid, does not resolve the run:
+recovery and retries confirm it again. `confirm_stopped` uses the attempt record only when its binding matches the remote-run
+record (execution id, worktree, project, instance, model, role); a record with no binding or another one is treated as
+absent. The attempt record (binding, prompt `unsent`) is written before the launch intent, so a launch lost in transit leaves
+evidence that no prompt was sent; a recovery lookup answered `resumed: false` created the thread itself, so that thread
+never had a prompt and is idle.
 
 **Moving the built-in pin.** `tests/fixtures/t3/protocol-0.1.13.json` and `providers.t3_protocol.T3_PINNED_VERSION` move together, and
 `tests/providers/test_t3_contract.py` fails if they do not or if a request builder or reader changes shape. To upgrade:

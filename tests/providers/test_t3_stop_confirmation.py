@@ -32,10 +32,22 @@ def served(version: str) -> dict:
     return {"settings": {"snoozeLimitedThreads": False}, "environment": {"serverVersion": version}}
 
 
-def record(tmp_path, execution_id="exec-1"):
-    """What ``supervisor.remote_runs`` hands ``confirm_stopped`` for the attempt (recovery or an operator retry)."""
+def record(tmp_path, execution_id="exec-1", **overrides):
+    """What ``supervisor.remote_runs`` hands ``confirm_stopped`` for the attempt (recovery or an operator retry): the
+    remote-run record of the default attempt (``request_for(tmp_path / "wt")`` on ``adapter_for``), binding included."""
 
-    return {"execution_id": execution_id, "state_path": str(tmp_path / "t3-state" / f"{execution_id}.json")}
+    from types import SimpleNamespace
+
+    from tests.providers.test_t3_thread import INSTANCE, TARGET, config
+
+    request = request_for(tmp_path / "wt", execution_id=execution_id)
+    adapter = t3_adapter_module.T3ThreadAdapter(
+        selected_target=TARGET, config=config(SimpleNamespace(url="ws://127.0.0.1:9/ws"), tmp_path), instance_id=INSTANCE,
+    )
+    path = tmp_path / "t3-state" / f"{execution_id}.json"
+    value = adapter.remote_run_record(request, t3_adapter_module._AttemptState(path, execution_id))
+    value.update(overrides)
+    return value
 
 
 def state_file(tmp_path, execution_id="exec-1"):

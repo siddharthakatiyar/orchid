@@ -29,7 +29,12 @@ code.
   or an out-of-sequence event make the thread "may still be running" instead of being skipped. A missing attempt record,
   or a final record written by an earlier version, is never taken as proof that a thread stopped. A BLOCKED reason after
   the last retry (`retry_exhausted:...`) also carries the T3 code. Accepted versions follow semver numbering (`01.2.3` is
-  refused).
+  refused). A thread is taken as finished or stopped only once it is settled: every run terminal, no background work T3
+  waits on, nothing received left unread, quiet for a moment, and confirmed by a second full snapshot at the same sequence
+  (0.1.15 sends events created right after a snapshot only after it). T3's `continueThreadsAfterServerUpdate` (on by
+  default in 0.1.15) is refused like snooze and auto-resume. Stop records written by an earlier Orchid are confirmed again;
+  `confirm_stopped` ignores an attempt record bound to another attempt; a launch lost in transit no longer blocks the task
+  for good; queued runs are cancelled instead of interrupted; a BLOCKED reason names `remote_run_unconfirmed`.
 - `orchidctl serve --loop --t3-config FILE` selects the T3 Code engine ([docs/T3_ENGINE.md](docs/T3_ENGINE.md)): a `[t3]` config
   binds a declared instance and model to each role (`[t3.roles.implementation]`, `[t3.roles.review]`, different provider
   families required), takes the scoped session token from `$ORCHID_T3_TOKEN` (or `token_env`) or a 0600 `token_file` (never

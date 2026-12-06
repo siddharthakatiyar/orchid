@@ -335,7 +335,7 @@ def test_a_dropped_subscription_resumes_the_same_attempt_from_a_fresh_snapshot(t
         thread = server.threads["thread-1"]
         assert raw.adapter_status is AdapterStatus.COMPLETED
         # Every subscription starts from a full snapshot (a replay from a cursor is only part of the thread: PR #25 review).
-        assert thread.subscriptions == [None, None]
+        assert thread.subscriptions == [None, None, None]  # before the drop, after it, and the second read confirming the end
         assert len(thread.dispatched) == 1 and thread.interrupts == []
         assert thread.decisions == {"req-1": "accept"}
     assert raw.native_usage.input_tokens == 150

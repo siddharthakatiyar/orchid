@@ -254,6 +254,13 @@ class T3EngineConfig:
                 raise ContractValidationError("t3 project_ids entries need an Orchid and a T3 project id")
         if not isinstance(self.accepted_server_versions, tuple) or not self.accepted_server_versions:
             raise ContractValidationError("t3 accepted_server_versions must list at least one exact T3 version")
+        if not all(isinstance(version, str) for version in self.accepted_server_versions):
+            raise ContractValidationError("t3 accepted_server_versions must list exact T3 versions as strings")
+        # Normalized like the TOML parser does (``v0.1.15`` is ``0.1.15``), so a config built in code compares the same way.
+        object.__setattr__(
+            self, "accepted_server_versions",
+            tuple(dict.fromkeys(normalize_server_version(version) for version in self.accepted_server_versions)),
+        )
         for version in self.accepted_server_versions:
             if not isinstance(version, str) or not is_exact_server_version(version):
                 raise ContractValidationError(

@@ -53,13 +53,19 @@ USED_METHODS = (
 COMMAND_MESSAGE_DISPATCH = "message.dispatch"
 COMMAND_RUNTIME_REQUEST_RESPOND = "runtime-request.respond"
 COMMAND_RUN_INTERRUPT = "run.interrupt"
+# 0.1.15: a run still ``queued`` has no provider turn, so ``run.interrupt`` refuses it ("not interruptible"); it is cancelled.
+COMMAND_QUEUED_RUN_CANCEL = "queued-run.cancel"
 
 # The one runtime mode Orchid accepts for a worker. The others (auto-accept-edits, auto,
 # full-access) either skip approvals or hand them to the provider's own policy.
 RESTRICTED_RUNTIME_MODE = "approval-required"
 
-# Settings that let T3 move or resume work by itself. Routing belongs to Orchid.
-FORBIDDEN_SERVER_FLAGS = ("loadBalancingEnabled", "snoozeLimitedThreads", "autoResumeLimitedThreads")
+# Settings that let T3 move, resume or continue work by itself. Routing belongs to Orchid. ``continueThreadsAfterServerUpdate``
+# (0.1.15 ``ServerSettings``, default **true**, also a per-project override): on a T3 restart it ends the running run and
+# dispatches a continuation run on its own, so a thread Orchid saw stopped starts again. The owner turns it off in T3's settings.
+FORBIDDEN_SERVER_FLAGS = (
+    "loadBalancingEnabled", "snoozeLimitedThreads", "autoResumeLimitedThreads", "continueThreadsAfterServerUpdate",
+)
 
 DECISION_ACCEPT = "accept"
 DECISION_DECLINE = "decline"
@@ -70,6 +76,12 @@ TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled", "interrup
 # any other status (or none) is never judged: the thread cannot be said to be finished or stopped.
 LIVE_RUN_STATUSES = frozenset({"preparing", "queued", "starting", "running", "waiting"})
 KNOWN_RUN_STATUSES = TERMINAL_RUN_STATUSES | LIVE_RUN_STATUSES
+# Work T3 itself waits on after a run settles and that wakes the thread with a new run when it ends, whatever the settings
+# (0.1.15 ``ProviderContinuationService`` / ``derivePendingBackgroundWork``): background turn items (commands, dynamic tools,
+# subagents) still active, a provider thread's ``pendingBackgroundTasks``, an active subagent, and a delegated completion
+# waiting for delivery. ``isOrchestrationV2WorkActive``: pending, running or waiting.
+ACTIVE_WORK_STATUSES = frozenset({"pending", "running", "waiting"})
+BACKGROUND_TURN_ITEM_TYPES = frozenset({"command_execution", "dynamic_tool", "subagent"})
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
@@ -224,6 +236,17 @@ def interrupt_payload(*, command_id: str, thread_id: str, run_id: str) -> dict[s
         raise ProtocolError("run.interrupt needs a runId")
     return {
         "type": COMMAND_RUN_INTERRUPT,
+        "commandId": safe_id(command_id, label="commandId"),
+        "threadId": thread_id,
+        "runId": run_id,
+    }
+
+
+def queued_run_cancel_payload(*, command_id: str, thread_id: str, run_id: str) -> dict[str, Any]:
+    if not isinstance(run_id, str) or not run_id:
+        raise ProtocolError("queued-run.cancel needs a runId")
+    return {
+        "type": COMMAND_QUEUED_RUN_CANCEL,
         "commandId": safe_id(command_id, label="commandId"),
         "threadId": thread_id,
         "runId": run_id,
@@ -452,6 +475,8 @@ class ThreadView:
     # Turn items by id. The command or path an approval asks about is NOT on the runtime request: it is
     # the ``prompt`` of the ``approval_request`` item with the same ``requestId`` (recorded, 0.1.13).
     items: dict[str, dict[str, Any]] = field(default_factory=dict)
+    subagents: dict[str, dict[str, Any]] = field(default_factory=dict)
+    provider_threads: dict[str, dict[str, Any]] = field(default_factory=dict)
     runtime_mode: str | None = None
     instance_id: str | None = None
     worktree_path: str | None = None
@@ -465,7 +490,8 @@ class ThreadView:
             self.worktree_path = thread.get("worktreePath", self.worktree_path)
             self.project_id = thread.get("projectId", self.project_id)
         for key, store in (("runs", self.runs), ("attempts", self.attempts), ("runtimeRequests", self.requests),
-                           ("requests", self.requests), ("nodes", self.nodes)):
+                           ("requests", self.requests), ("nodes", self.nodes), ("subagents", self.subagents),
+                           ("providerThreads", self.provider_threads)):
             for item in _items(projection.get(key)):
                 if isinstance(item, Mapping) and isinstance(item.get("id"), str):
                     store[item["id"]] = dict(item)
@@ -535,6 +561,10 @@ class ThreadView:
             self.requests[payload["id"]] = dict(payload)
         elif kind == "node.updated" and isinstance(payload.get("id"), str):
             self.nodes[payload["id"]] = dict(payload)
+        elif kind == "subagent.updated" and isinstance(payload.get("id"), str):
+            self.subagents[payload["id"]] = {**self.subagents.get(payload["id"], {}), **payload}
+        elif kind == "provider-thread.updated" and isinstance(payload.get("id"), str):
+            self.provider_threads[payload["id"]] = {**self.provider_threads.get(payload["id"], {}), **payload}
         elif kind == "turn-item.updated":
             self._item(payload)
         elif kind == "provider-turn.updated":
@@ -550,6 +580,29 @@ class ThreadView:
 
     def pending_requests(self) -> list[dict[str, Any]]:
         return [dict(req) for req in self.requests.values() if req.get("status") == "pending"]
+
+    def pending_continuation(self) -> bool:
+        """Whether T3 may start another run of this thread by itself once the current ones settle (see
+        ``ACTIVE_WORK_STATUSES``). Anything not clearly finished counts: a thread with pending work is never idle."""
+
+        rolled_back = {run_id for run_id, run in self.runs.items() if run.get("status") == "rolled_back"}
+        for item in self.items.values():
+            if item.get("type") not in BACKGROUND_TURN_ITEM_TYPES or item.get("status") not in ACTIVE_WORK_STATUSES:
+                continue
+            if item.get("type") == "dynamic_tool" and isinstance(item.get("input"), Mapping) and item["input"].get("persistent") is True:
+                continue  # T3 does not wait on a persistent dynamic tool
+            if item.get("runId") is not None and item.get("runId") in rolled_back:
+                continue
+            return True
+        if any(agent.get("status") in ACTIVE_WORK_STATUSES for agent in self.subagents.values()):
+            return True
+        if any(thread.get("pendingBackgroundTasks") for thread in self.provider_threads.values()):
+            return True
+        for run in self.runs.values():
+            cohort = run.get("delegatedCompletion")
+            if isinstance(cohort, Mapping) and cohort.get("disposition") == "open" and cohort.get("delivery") is not None:
+                return True
+        return False
 
 
 def _sequence(value: Any) -> int:
@@ -654,11 +707,29 @@ class ThreadStreamReader:
 
         return {run_id for run_id, run in self.view.runs.items() if run.get("status") not in TERMINAL_RUN_STATUSES}
 
+    def quiescent(self) -> bool:
+        """Current, every run terminal, and nothing T3 waits on that would start another run by itself. This is what the
+        view says as of ``position`` only; ``settled_against`` checks that it still holds at a later point."""
+
+        return self.current and not self.live_run_ids() and not self.view.pending_continuation()
+
+    def settled_against(self, later: "ThreadStreamReader") -> bool:
+        """True when ``later`` (a full snapshot taken on a new subscription after this reader went quiescent) shows the
+        thread exactly where this reader is: the same last sequence of the thread, the same runs with the same statuses,
+        and still quiescent. A later snapshot ahead of this reader means events this reader has not applied yet (False:
+        keep reading); one behind it is inconsistent (False). See ``docs/T3_ENGINE.md`` for what this relies on."""
+
+        if not (self.quiescent() and later.quiescent()) or later.position != self.position:
+            return False
+        mine = {run_id: run.get("status") for run_id, run in self.view.runs.items()}
+        theirs = {run_id: run.get("status") for run_id, run in later.view.runs.items()}
+        return mine == theirs
+
     def final_run(self) -> dict[str, Any] | None:
         """The latest run, once the stream is current and every run of the thread is terminal; else ``None``. Run ordinals
         must be distinct positive integers, or which run is the latest is unknown (``ProtocolError``)."""
 
-        if not self.current or not self.view.runs or self.live_run_ids():
+        if not self.current or not self.view.runs or not self.quiescent():
             return None
         ordinals = [run.get("ordinal") for run in self.view.runs.values()]
         if any(not isinstance(o, int) or isinstance(o, bool) or o < 1 for o in ordinals) or len(set(ordinals)) != len(ordinals):

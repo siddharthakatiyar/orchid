@@ -35,6 +35,7 @@ class FakeThread:
         self.runs: dict[str, dict[str, Any]] = {}
         self.projected: dict[str, dict[str, dict[str, Any]]] = {
             "providerTurns": {}, "runtimeRequests": {}, "nodes": {}, "attempts": {}, "turnItems": {},
+            "subagents": {}, "providerThreads": {},
         }
         self.decisions: dict[str, str] = {}
         self.answered_commands: set[str] = set()
@@ -67,6 +68,14 @@ class FakeThread:
 
     # -- scripting helpers --------------------------------------------------------------------
     async def emit(self, event_type: str, payload: dict[str, Any]) -> int:
+        if event_type == "run.updated" and payload.get("status") in _TERMINAL and self.server.settle_items_on_run_end:
+            # Like the real server: a run's tool items are settled before the run itself ends, so nothing is left looking
+            # like background work T3 would wait on.
+            for item_id, item in list(self.projected["turnItems"].items()):
+                if item.get("type") in ("command_execution", "dynamic_tool", "subagent") and item.get("status") in (
+                    "pending", "running", "waiting",
+                ):
+                    await self.emit("turn-item.updated", {**item, "id": item_id, "status": "completed"})
         sequence = len(self.events) + 1
         event = {"id": f"evt-{sequence}", "threadId": self.id, "type": event_type, "payload": payload}
         self.events.append((sequence, event))
@@ -74,7 +83,8 @@ class FakeThread:
             self.runs[payload["id"]] = {**self.runs.get(payload["id"], {}), **payload}
         projected = {"provider-turn.updated": "providerTurns", "runtime-request.updated": "runtimeRequests",
                      "node.updated": "nodes", "run-attempt.updated": "attempts",
-                     "turn-item.updated": "turnItems"}.get(event_type)
+                     "turn-item.updated": "turnItems", "subagent.updated": "subagents",
+                     "provider-thread.updated": "providerThreads"}.get(event_type)
         if projected:
             self.projected[projected][payload["id"]] = {**self.projected[projected].get(payload["id"], {}), **payload}
         if event_type == "run.output-submitted":
@@ -140,6 +150,7 @@ class FakeThread:
 
 
 Script = Callable[[FakeThread, dict[str, Any]], Awaitable[None]]
+_TERMINAL = ("completed", "failed", "cancelled", "interrupted", "rolled_back")
 
 
 class FakeT3Server:
@@ -160,6 +171,13 @@ class FakeT3Server:
         self.snapshot_override: Callable[[FakeThread], Any] | None = None
         self.script = script
         self.honor_interrupts = honor_interrupts  # False: an interrupt is recorded but the run keeps going
+        self.settle_items_on_run_end = True
+        # Called once, right after the first full snapshot of a thread is sent (0.1.15 sends the snapshot, then streams the
+        # events after it: whatever this emits reaches the subscriber only after the snapshot).
+        self.after_snapshot: Callable[[FakeThread], Awaitable[None]] | None = None
+        self.drop_on_launch = False  # True: the next launchThread is not applied and its connection drops  # False: tool items stay active after their run ends (background work)
+        # Called after a run is interrupted (0.1.15 restarts/continuations and queued runs start like this); may emit.
+        self.after_interrupt: Callable[[FakeThread, dict[str, Any]], Awaitable[None]] | None = None
         self.token = token
         self.runtime_mode = runtime_mode
         self.server_config = (
@@ -264,6 +282,10 @@ class FakeT3Server:
 
     async def _launch(self, connection: Any, request_id: str, payload: dict[str, Any]) -> None:
         self.launches.append(payload)
+        if self.drop_on_launch:
+            self.drop_on_launch = False
+            await connection.close()
+            return
         command_id = payload["commandId"]
         existing = self.by_command.get(command_id)
         resumed = existing is not None
@@ -313,6 +335,12 @@ class FakeT3Server:
                 await self._send(connection, {"_tag": "Exit", "requestId": request_id, "exit": {
                     "_tag": "Failure", "cause": [{"_tag": "Die", "defect": 'Missing key\n  at ["runId"]'}]}})
                 return
+            if thread.runs.get(payload["runId"], {}).get("status") == "queued":
+                # 0.1.15: a queued run has no provider turn: "Run <id> is not interruptible." (use queued-run.cancel)
+                thread.interrupts_refused.append(payload)
+                await self._send(connection, {"_tag": "Exit", "requestId": request_id, "exit": {
+                    "_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"_tag": "OrchestratorDispatchError"}}]}})
+                return
             thread.interrupts.append(payload)
             # Like the real server: only the named run is interrupted (any other run of the thread keeps going).
             run = thread.runs.get(payload["runId"])
@@ -321,6 +349,13 @@ class FakeT3Server:
                 if thread.script_task is not None and not thread.script_task.done():
                     thread.script_task.cancel()
                 await thread.emit("run.updated", {"id": run["id"], "ordinal": run.get("ordinal", 1), "status": "interrupted"})
+                if self.after_interrupt is not None:
+                    await self.after_interrupt(thread, run)
+        elif kind == "queued-run.cancel":
+            thread.interrupts.append(payload)
+            run = thread.runs.get(payload["runId"])
+            if run is not None and run.get("status") == "queued":
+                await thread.emit("run.updated", {"id": run["id"], "ordinal": run.get("ordinal", 1), "status": "cancelled"})
         await self._succeed(connection, request_id, {"sequence": len(thread.events)})
 
     async def _subscribe(self, connection: Any, request_id: str, payload: dict[str, Any]) -> None:
@@ -337,6 +372,9 @@ class FakeT3Server:
                 sent = len(thread.events)
                 values.append({"kind": "synchronized"})
                 await self._send(connection, {"_tag": "Chunk", "requestId": request_id, "values": values})
+                if self.after_snapshot is not None:
+                    hook, self.after_snapshot = self.after_snapshot, None
+                    await hook(thread)
             while True:
                 pending = [(seq, event) for seq, event in thread.events if seq > sent]
                 if pending:
