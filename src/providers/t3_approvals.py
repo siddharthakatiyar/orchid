@@ -90,7 +90,7 @@ _WRAPPER_FLAGS = frozenset({"-c", "-lc"})
 # Shell reserved words and builtins (bash 5 and dash): as the first word inside a wrapper they run with shell
 # semantics (``time -p exec ...`` runs the exec builtin), unlike the same words as a plain argv. Never unwrapped.
 _SHELL_WORDS = frozenset("""
-    ! . : [ [[ ]] { } alias bg bind break builtin caller case cd command compgen complete compopt continue coproc declare
+    ! . : [ [[ ]] { } alias bg bind break builtin caller case cd chdir command compgen complete compopt continue coproc declare
     dirs disown do done echo elif else enable esac eval exec exit export false fc fg fi for function getopts hash help
     history if in jobs kill let local logout mapfile popd printf pushd pwd read readarray readonly return select set shift
     shopt source suspend test then time times trap true type typeset ulimit umask unalias unset until wait while
