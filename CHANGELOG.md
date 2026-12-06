@@ -210,6 +210,17 @@ code.
 
 ### Security
 
+- Standing-policy commands are now checked past their allowed prefix (`policy/arguments.py`). An entry such as
+  `git diff` or `python3 -m pytest` no longer approves `git diff --output=<path>` (writes anywhere),
+  `python3 -m pytest -p <plugin>` (imports code by name) or `cat ~/.ssh/id_rsa`. git uses a per-subcommand allowlist of
+  exact option spellings for `status`, `diff`, `log`, `show`, `add`, `commit` and `rev-parse` (abbreviations such as
+  `--outp` are not on it) and refuses every global option except `--no-pager`/`-P` and a few pathspec/locking flags;
+  pytest uses a denylist (`-p` except `-p no:<name>`, `-c`, `-o`, `--rootdir`, `--confcutdir`, `--pyargs`, `--pdbcls`,
+  `@argsfile`, module-importing `-W` categories, and file-writing options outside the worktree); file readers (`ls`,
+  `cat`, `head`, `grep`, `rg`, `find`, ...) refuse paths outside the worktree, `rg --pre` and `find -exec`/`-delete`.
+  The T3 approval gate passes the attempt worktree, so symlink escapes are caught there; verification test commands
+  are checked lexically. New reason codes: `command_option_not_allowed`, `command_path_outside_worktree`. A risky
+  option written into the policy entry itself still matches as written. Other commands keep prefix matching.
 - Codex sandbox probes found workspace-write reads outside the worktree and an
   inherited environment variable. Write-enabled autonomous Codex stayed
   unqualified at that checkpoint (`docs/PHASE2A_CODEX_SECURITY_REPORT.md`).
