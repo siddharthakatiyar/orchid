@@ -15,6 +15,15 @@ code.
 
 ### Added
 
+- T3 engine reviewer chain: `[t3.roles.review]` takes an ordered `candidates = [{instance_id, model}, ...]` list (the
+  single `instance_id`/`model` form still works as a chain of one; with neither, every instance of another
+  `provider_family`, in declaration order). Each review step takes the first ready candidate (adapter preflight passes,
+  the standing policy allows it, its availability-tracker limit has reset) and, when a review ends in a usage limit, falls
+  over to the next candidate in the same step without spending a task retry or blocking (each candidate at most once per
+  step). `same_model_last_resort` (default `true`) lets the implementer's own model review in a new thread when nothing
+  else is ready, recorded as `independence = "same_family_last_resort"` in the selection record and `review.json` and
+  shown in the task's events; with no reviewer at all the task blocks with `no_reviewer_available[:retry_at=...]`. The
+  chosen reviewer is recorded before dispatch, so a restart resumes the same one. `orchidctl serve` prints the chain.
 - `[t3] accepted_server_versions`: the exact T3 Code versions the owner approved (default: the built-in pin `0.1.13`;
   `MAJOR.MINOR.PATCH[-pre][+build]` only, no wildcards such as `0.1.x` or ranges; an empty list is refused), so an
   auto-updated T3 Nightly can be approved without a code change. The version is checked on every connection, reconnects

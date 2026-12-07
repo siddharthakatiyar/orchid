@@ -1,8 +1,11 @@
 """The T3 Code engine behind ``orchidctl serve --loop --t3-config`` (docs/T3_ENGINE.md).
 
 Opt-in: without ``--t3-config`` nothing here is imported and the loop runs the engine it ran before. With it, every
-supervisor the loop builds gets a provider gateway holding two ``T3ThreadAdapter`` instances, one per role, on the
-instance and model the config binds to that role. The adapter keeps all of its own guards (restricted runtime mode,
+supervisor the loop builds gets a provider gateway holding one ``T3ThreadAdapter`` for the implementer and one for each
+reviewer of the ranked review chain (``[t3.roles.review]``), plus a ``T3ReviewerSelector`` the supervisor uses to pick
+the first ready reviewer and to fall over on a usage limit (``supervisor.review_fallback``). The chain's optional last
+resort is the implementer's own instance and model, reviewing in a new thread: the owner's explicit, recorded override of
+reviewer independence. The adapter keeps all of its own guards (restricted runtime mode,
 the version pin, the auto-routing/auto-resume refusal, policy-gated approvals, decline on timeout); this module only
 selects and constructs it, and refuses configurations that would switch one of those guards off.
 
@@ -25,8 +28,15 @@ from providers.registry import ProviderRegistry
 from providers.t3_adapter import T3ThreadAdapter
 from providers.t3_approvals import policy_authorizer_factory
 from providers.t3_client import Secret
-from providers.t3_config import DEFAULT_TOKEN_ENV, T3EngineConfig, T3RoleBinding, load_t3_config
+from providers.t3_config import (
+    DEFAULT_TOKEN_ENV,
+    T3EngineConfig,
+    T3RoleBinding,
+    load_t3_config,
+    t3_availability_key,
+)
 from state.availability import AvailabilityStore
+from supervisor.review_fallback import DIFFERENT_FAMILY, SAME_FAMILY_LAST_RESORT, ReviewerCandidate
 
 # The engine alias a project's standing policy names in ``allowed_engines``; each role's provider alias is
 # ``t3-<instance_id>`` (``allowed_providers``).
@@ -59,16 +69,25 @@ class T3Engine:
     def __init__(self, config: T3EngineConfig, token: Secret) -> None:
         self.config = config
         self._token = token
-        implementation, review = config.role("implementation"), config.role("review")
-        if implementation is None or review is None:
+        implementation = config.role("implementation")
+        if implementation is None or not config.review_declared:
             raise T3EngineError("t3 config needs [t3.roles.implementation] and [t3.roles.review]")
         if not config.require_server_config:
             # The pin and the auto-routing/auto-resume refusal are read from server.getConfig; a served engine never
             # runs without them.
             raise T3EngineError("require_server_config = false is not allowed for orchidctl serve")
         self.implementation: T3RoleBinding = implementation
-        self.review: T3RoleBinding = review
-        problems = [f"{binding.role}: {code}" for binding, code in self.preflight() if code]
+        # Ranked reviewers of another provider family, then (optionally) the implementer's model as the last resort.
+        self.review_chain: tuple[T3RoleBinding, ...] = config.reviewer_chain()
+        self.last_resort: T3RoleBinding | None = config.last_resort_reviewer()
+        if not self.review_chain and self.last_resort is None:
+            raise T3EngineError(
+                "t3 engine has no reviewer: no enabled instance of another provider_family is declared and "
+                "same_model_last_resort is false"
+            )
+        # The first choice (kept for callers that name one reviewer).
+        self.review: T3RoleBinding = self.review_chain[0] if self.review_chain else self.last_resort  # type: ignore[assignment]
+        problems = [f"{binding.role} {binding.instance_id}: {code}" for binding, code in self.preflight() if code]
         if problems:
             raise T3EngineError("t3 engine is not ready: " + ", ".join(problems))
 
@@ -121,16 +140,38 @@ class T3Engine:
         """Each role's adapter preflight (declared, enabled, model, restricted mode, family, token). No network."""
 
         results = []
-        for binding in (self.implementation, self.review):
+        for binding in (self.implementation, *self.review_chain):
             result = self._adapter(binding, self.config).preflight()
             results.append((binding, None if result.status == "ready" else (result.reason_code or result.status)))
         return results
 
     def describe(self) -> str:
+        chain = [f"{provider_alias(binding.instance_id)}/{binding.model}" for binding in self.review_chain]
+        if self.last_resort is not None:
+            chain.append(
+                f"last resort {provider_alias(self.last_resort.instance_id)}/{self.last_resort.model} (same model, new thread)"
+            )
         return (
             f"t3 engine: implementation {provider_alias(self.implementation.instance_id)}/{self.implementation.model}, "
-            f"review {provider_alias(self.review.instance_id)}/{self.review.model}"
+            f"review chain {' -> '.join(chain)}"
         )
+
+    def reviewer_candidates(self) -> tuple[ReviewerCandidate, ...]:
+        """The chain as the supervisor sees it: provider alias, model, family, independence and availability key."""
+
+        def candidate(binding: T3RoleBinding, independence: str) -> ReviewerCandidate:
+            descriptor = self.config.descriptor(binding.instance_id)
+            assert descriptor is not None  # checked by T3EngineConfig
+            return ReviewerCandidate(
+                provider=provider_alias(binding.instance_id), instance_id=binding.instance_id, model=binding.model,
+                independence_group=descriptor.provider_family, independence=independence,
+                availability_key=t3_availability_key(binding.instance_id, binding.model),
+            )
+
+        chain = [candidate(binding, DIFFERENT_FAMILY) for binding in self.review_chain]
+        if self.last_resort is not None:
+            chain.append(candidate(self.last_resort, SAME_FAMILY_LAST_RESORT))
+        return tuple(chain)
 
     def options_for(self, ctx: Any, project_id: str) -> dict[str, Any]:
         """Supervisor options for one Orchid project: a gateway with one T3 adapter per role, whose approvals are judged
@@ -143,7 +184,9 @@ class T3Engine:
         )
         availability = AvailabilityStore(ctx.store)
         registry = ProviderRegistry()
-        for binding in (self.implementation, self.review):
+        # One adapter per instance: the last resort reuses the implementer's (a review request is its own execution id,
+        # so its own new thread).
+        for binding in (self.implementation, *self.review_chain):
             alias = provider_alias(binding.instance_id)
             registry.register(alias, self._adapter(
                 binding, config, availability=availability,
@@ -156,6 +199,7 @@ class T3Engine:
             "gateway": ProviderGateway(registry),
             "implementation_provider": provider_alias(self.implementation.instance_id),
             "review_provider": provider_alias(self.review.instance_id),
+            "review_selector": T3ReviewerSelector(self, registry, ctx, project_id),
             # The legacy supervisor path requires plans; T3 workers never read them (the prompt carries the ticket).
             "implementation_plan": {},
             "review_plan": {},
@@ -196,6 +240,37 @@ class T3Engine:
         return self._adapter(binding, config).confirm_stopped(record)
 
 
+class T3ReviewerSelector:
+    """``supervisor.review_fallback.ReviewerSelector`` for one project: the engine's chain, refusing a candidate whose
+    adapter preflight fails or whose provider call the project's standing policy does not allow (the same check the
+    dispatch guard makes, without recording a refusal: a skipped candidate is evidence in the selection record)."""
+
+    def __init__(self, engine: T3Engine, registry: ProviderRegistry, ctx: Any, project_id: str) -> None:
+        self._engine = engine
+        self._registry = registry
+        self._ctx = ctx
+        self._project_id = project_id
+
+    def candidates(self) -> tuple[ReviewerCandidate, ...]:
+        return self._engine.reviewer_candidates()
+
+    def refusal(self, candidate: ReviewerCandidate) -> str | None:
+        adapter = self._registry.get(candidate.provider)
+        if adapter is None:
+            return "provider_not_registered"
+        preflight = adapter.preflight()
+        if preflight.status != "ready":
+            return f"preflight:{preflight.reason_code or preflight.status}"
+        target = self._engine._target(T3RoleBinding("review", candidate.instance_id, candidate.model))
+        result = policy_gate.authorize(
+            self._ctx.store, self._project_id, policy_gate.provider_call_request(target), per_call_grant=False
+        )
+        if result.source == policy_gate.STANDING_POLICY:
+            return None
+        reasons = result.decision.reasons if result.decision is not None else ()
+        return "policy_refused:" + (",".join(reasons) or result.source)
+
+
 def load_engine(path: str | Path, environ: dict[str, str] | None = None) -> T3Engine:
     """Load, validate and arm the engine; then drop the token variable from ``environ`` (``os.environ`` by default)."""
 
@@ -220,4 +295,12 @@ def load_engine(path: str | Path, environ: dict[str, str] | None = None) -> T3En
     return engine
 
 
-__all__ = ["ENGINE_ALIAS", "T3Engine", "T3EngineError", "T3RoleTarget", "load_engine", "provider_alias"]
+__all__ = [
+    "ENGINE_ALIAS",
+    "T3Engine",
+    "T3EngineError",
+    "T3ReviewerSelector",
+    "T3RoleTarget",
+    "load_engine",
+    "provider_alias",
+]

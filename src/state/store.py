@@ -2484,10 +2484,42 @@ class StateStore:
                 (task_id,),
             )
         }
-        if review["reviewer_org"] in implementation_orgs:
+        if review["reviewer_org"] in implementation_orgs and not self._owner_allowed_last_resort(
+            conn, task_id, review["execution_id"]
+        ):
             raise ValidationError(
                 "REVIEW -> INTEGRATION requires an organization independent of implementation"
             )
+
+    @staticmethod
+    def _owner_allowed_last_resort(conn: sqlite3.Connection, task_id: str, review_execution_row: str) -> bool:
+        """The one exception to the independence rule: the review ran on the owner's ``same_model_last_resort``
+        (supervisor.review_fallback), as recorded in a ``review_selection`` artifact written before that review was
+        dispatched, naming exactly this execution and provider."""
+
+        execution = conn.execute(
+            "SELECT external_id, provider, status FROM executions WHERE id = ? AND task_id = ?",
+            (review_execution_row, task_id),
+        ).fetchone()
+        if execution is None or execution["status"] != "succeeded":
+            return False
+        external_id = str(execution["external_id"] or "")
+        if not external_id.startswith("invoke-"):
+            return False
+        slot_id = external_id[len("invoke-"):]
+        row = conn.execute(
+            "SELECT kind, payload_json FROM supervisor_artifacts WHERE id = ? AND task_id = ?",
+            (f"review-selection-{slot_id}", task_id),
+        ).fetchone()
+        if row is None or row["kind"] != "review_selection":
+            return False
+        payload = _json_from_db(row["payload_json"])
+        return (
+            isinstance(payload, dict)
+            and payload.get("independence") == "same_family_last_resort"
+            and payload.get("execution_id") == slot_id
+            and payload.get("provider") == execution["provider"]
+        )
 
     @staticmethod
     def _assert_approval_action(conn: sqlite3.Connection, task_id: str) -> None:

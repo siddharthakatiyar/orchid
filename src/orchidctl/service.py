@@ -592,6 +592,11 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
                  "retry_requested": "retry requested", "retry_refused": "retry refused"}[kind]
         payload = {"from": event["to_state"], "to": event["to_state"],
                    "reason": f"{label}: {reason}" if reason else label}
+    elif kind in {"reviewer_selected", "reviewer_fallover", "reviewer_unavailable"} and isinstance(reason, str):
+        # The reviewer chain (supervisor.review_fallback): which reviewer took the step, a fallover after a usage limit,
+        # and the independence downgrade of a same-model last resort, as a REVIEW -> REVIEW change with its reason.
+        contract_type = "state_changed"
+        payload = {"from": "REVIEW", "to": "REVIEW", "reason": reason}
     elif kind in {"pr_opened", "pr_updated"}:
         contract_type, payload = kind, dict(details)
     elif kind == "artifact_recorded":
