@@ -186,7 +186,8 @@ class PolicyApprovalGate:
             if not query.command:
                 return ApprovalVerdict(False, "command_unreadable")
             request = ActionRequest(
-                kind="command", engine=self._engine, provider=self._provider, command=query.command
+                kind="command", engine=self._engine, provider=self._provider, command=query.command,
+                worktree=str(self._worktree),
             )
         elif query.kind in _FILE_KINDS:
             reason = self._path_problem(query.paths)
@@ -198,7 +199,8 @@ class PolicyApprovalGate:
         result = authorize(self._store, self._project_id, request, per_call_grant=False)
         if result.source != STANDING_POLICY and query.kind == "command" and query.inner:
             # The wrapper as such is not allowed: judge the command it runs (identical argv, see ``wrapped_inner``).
-            inner = ActionRequest(kind="command", engine=self._engine, provider=self._provider, command=query.inner)
+            inner = ActionRequest(kind="command", engine=self._engine, provider=self._provider, command=query.inner,
+                                  worktree=str(self._worktree))
             result = authorize(self._store, self._project_id, inner, per_call_grant=False)
         if result.source == STANDING_POLICY:
             return ApprovalVerdict(True, "standing_policy")

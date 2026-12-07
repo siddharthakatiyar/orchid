@@ -193,7 +193,9 @@ the owner can.
      (just after, so the engine waits up to 3 s for it). The response `commandId` is a digest of the request id (ids are ~300
      characters with `%` and `:`).
    - `command`: accepted only if the plain argv is covered by `allowed_commands` / `test_commands`; shell syntax
-     (`; & | \` $ < >` or newlines) never matches.
+     (`; & | \` $ < >` or newlines) never matches. Options and paths after the matched prefix are checked against this
+     attempt's worktree (`command_option_not_allowed`, `command_path_outside_worktree`; see
+     [POLICY.md](POLICY.md#argument-checks)).
    - `file-read` / `file-change`: accepted only for a known path inside the worktree, outside `.git`/`.orchid` and the
      ticket's `prohibited_files`, with the engine and provider allowed by the policy.
    - anything else, no policy, an unreadable request, an authorizer error, or no answer within

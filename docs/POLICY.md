@@ -29,7 +29,7 @@ Every list defaults to empty, which allows nothing.
 | Field | Meaning |
 | --- | --- |
 | `allowed_engines`, `allowed_providers` | Engine and provider aliases from the control-plane configuration that may be used. |
-| `allowed_commands`, `test_commands` | Argv **prefixes** (`pytest -q` allows `pytest -q tests/x.py`, not `pytest`, not `sh -c ...`). Shell syntax (`; & \| $ \` < >`) is rejected when the policy is written. Required test commands must be in `test_commands`; `allowed_commands` also accepts every test command. |
+| `allowed_commands`, `test_commands` | Argv **prefixes** (`pytest -q` allows `pytest -q tests/x.py`, not `pytest`, not `sh -c ...`). Shell syntax (`; & \| $ \` < >`) is rejected when the policy is written. Required test commands must be in `test_commands`; `allowed_commands` also accepts every test command. For git, pytest and file readers, what follows the prefix is also checked (see [argument checks](#argument-checks)). |
 | `network` | `none` (default), `allowlist` (hosts listed) or `unrestricted`. |
 | `integration_mode` | Optional per-repository integration choice (`local_ff` or `pull_request`). See [pull request integration](EXECUTION_API.md#pull-request-integration). |
 | `max_runtime_seconds` | Required. A call whose timeout is longer is outside the policy. |
@@ -61,11 +61,41 @@ carries: a restricted-trial authorization on the offline candidate route or an o
 authorization. Those files are still verified exactly as before.
 
 Reason codes: `engine_not_allowed`, `provider_not_allowed`, `runtime_exceeds_policy`, `command_not_allowed`,
-`test_command_not_allowed`, `network_not_allowed`, `paid_api_spend_needs_grant`, `budget_not_established`,
+`test_command_not_allowed`, `command_option_not_allowed`, `command_path_outside_worktree`, `network_not_allowed`, `paid_api_spend_needs_grant`, `budget_not_established`,
 `budget_exceeded`, `escalation_needs_grant`, `<action>_needs_grant`.
 
 A task blocked this way is recoverable: the owner widens the policy (`orchidctl policy set`) and moves the task
 `BLOCKED -> READY`. There is no per-call grant for test commands today, so those are only ever opened by changing the policy.
+
+## Argument checks
+
+A prefix match alone would let an allowed command become another one through its options: `git diff --output=<path>`
+writes anywhere, `python3 -m pytest -p <plugin>` imports code by name, `cat ~/.ssh/id_rsa` reads host secrets. After a
+prefix match, `policy/arguments.py` parses the whole argv of the commands below and refuses with
+`command_option_not_allowed` or `command_path_outside_worktree`.
+
+| Command | Rule |
+| --- | --- |
+| `git` | **Allowlist.** Before the subcommand only `--no-pager`, `-P`, `--no-optional-locks`, `--literal-pathspecs`, `--no-advice`, `--no-replace-objects` (so `-c`, `--config-env`, `--exec-path`, `--git-dir`, `--work-tree`, `--namespace`, `-C`, `--super-prefix`, `--attr-source`, `-p` are refused). `status`, `diff`, `log`, `show`, `add`, `commit`, `rev-parse` accept only their listed options, spelled exactly: `--outp` is refused although git expands it. Not listed: `--output`, `--ext-diff`, `--textconv` (these two only enable helpers named in host git config and are never needed to read a change; `--no-ext-diff`/`--no-textconv` stay), `--no-index`, `-O<orderfile>`, `--show-signature`, `commit --template`/`-t`, `-e`, `-c`, `-p`, `-S`, `--pathspec-from-file`. `commit -F`/`--file` must name a file in the worktree (`-F -` is stdin). `commit --no-verify` is allowed: it only skips hooks. `add -A` is allowed: it stages the worker's own worktree. Revisions and pathspecs must not name a path outside the worktree (`git diff /etc/hosts f` silently diffs outside the repository). Other subcommands keep prefix behaviour with a best-effort denylist (`--upload-pack`, `--receive-pack`, `--exec`, `--template`, `--output*`, `--config`, `format-patch -o`, `grep -O`, `rebase -x`, ...). |
+| `pytest`, `py.test`, `python[3[.N]] -m pytest`, `uv run ... pytest` | **Denylist**, because installed plugins add options an allowlist cannot know. Refused: `-p <name>` (`-p no:<name>` only disables a plugin and stays allowed), `-c`, `--config-file`, `--inifile`, `-o`/`--override-ini`, `--rootdir`, `--confcutdir`, `--pyargs` (test arguments would name modules outside the worktree), `--pdbcls`, any argument starting with `@` (argparse reads more arguments from that file, also when it is an option value such as `-k @args`; `--opt=@x` is refused too), a `-W`/`--pythonwarnings` category naming a module (`error::pkg.Warn` imports `pkg`). `--basetemp` (deleted and recreated), `--junitxml`, `--log-file`, `--resultlog`, `--report-log`, `--debug=` must be inside the worktree, as must test paths (`tests/x.py::name`). Short clusters are expanded (`-qpfoo` is `-q -p foo`, `-po` is `-p o`) and long names are matched by prefix too. `--import-mode` is allowed: it only chooses how already-collected test files are imported. Python options before `-m` cannot appear, because the entry pins `python3 -m pytest`. |
+| `ls`, `cat`, `head`, `tail`, `wc`, `stat`, `file`, `nl`, `du`, `tree`, `grep`, `egrep`, `fgrep`, `rg`, `find` | Every path argument and option value must be inside the worktree. Not checked: the grep/rg pattern (the first positional, unless `-e`/`-f`/`--regexp`/`--file` or `rg --files` gives it), `-e` values, and rg glob/type/replacement values (`-g`, `--iglob`, `-t`, `-T`, `-r`, ...). grep (`-A -B -C -D -d -e -f -m`) and rg value-taking short options are modelled per tool: the first value-taking letter of a cluster takes the rest of it or the next token (`-drecurse`, `-tpy`, `-A 3`); a long option takes a separate value only when its exact name is known to take one, so an unknown option never hides the token after it. find's leading options (GNU `-H -P -D <opts> -O<level>`, BSD `-E -H -P -X -d -s -x` and `-f <path>`) are skipped, and every starting point up to the first primary is checked. Refused: `rg --pre`, `rg --hostname-bin`, `find -exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls`; options that read the list of files from a file (`wc`/`du --files0-from`, `file -f`/`--files-from`, `tree --fromfile`, `find -files0-from`); recursion through symbolic links (`grep -R`/`--dereference-recursive`, BSD `grep -S`, `rg -L`/`--follow`, `find -L`/`-follow`, `du -L`/`--dereference`, `tree -l`, `ls -L`/`--dereference`); `tree -o`/`--output` (writes a file) and `tree -R` (re-runs tree through a shell). `grep -r` stays allowed. |
+
+A path is outside when it starts with `~`, escapes with `..`, or is absolute and not inside the worktree. The T3
+approval gate passes the attempt worktree, so relative paths are resolved against it and symlinks pointing outside are
+caught. Verification test commands carry no worktree and are checked lexically (no absolute path, `~` or `..` escape).
+
+**Owner control.** A risky option or path written into the policy entry itself is the owner's explicit choice and still
+matches as written: with `"git diff --output"` listed, `git diff --output report.txt` is allowed; with
+`"python3 -m pytest -p myplugin"`, that plugin loads but `-p other` after it does not. Only what follows the entry is
+checked; when several entries match, the longest decides.
+
+**Known limits.** Every other command (`make test`, `ruff check`, `npm test`, ...) is still matched by prefix only; an
+entry such as `python3`, `sh` or `make` allows whatever follows it, so list the narrowest prefix that works. Options
+added by pytest plugins are not checked (`--cov-report=html:<dir>`), nor are environment variables (`PYTEST_ADDOPTS`) or
+the worktree's own configuration (`addopts` in `pyproject.toml`, `conftest.py`), which run the worker's code by design.
+An unknown pytest short flag is read as a flag, so `-nauto` is refused (it contains `o`); write `-n auto`. Default git
+behaviour still runs helpers named in host git config (textconv and external diff drivers, hooks, the pager); the
+worker cannot change that configuration through a file approval (`.git` is protected).
 
 ## Not covered yet
 
