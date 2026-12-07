@@ -56,9 +56,13 @@ Code: `src/providers/t3_adapter.py` (engine), `t3_client.py` (WebSocket client),
    instance_id = "claudeAgent"
    model = "claude-sonnet-5-5"
 
+   # The review role is a ranked chain of reviewers (see "Reviewer chain" below). One reviewer:
+   #   instance_id = "codex"
+   #   model = "gpt-5-codex"
+   # or an ordered list; with neither, every other-family instance in declaration order.
    [t3.roles.review]
-   instance_id = "codex"
-   model = "gpt-5-codex"
+   candidates = [{ instance_id = "codex", model = "gpt-5-codex" }]
+   same_model_last_resort = true      # default; false = never review on the implementer's model
 
    # Optional: Orchid project id -> T3 project id (others use project_id).
    [t3.project_ids]
@@ -66,9 +70,9 @@ Code: `src/providers/t3_adapter.py` (engine), `t3_client.py` (WebSocket client),
    ```
 
    An instance without `approval-required` in `approval_support` is never eligible, and a role bound to one is refused at
-   load. A role must name a declared, enabled instance and one of its declared models, and the review role must be on a
-   different `provider_family` than the implementation role (two instances of the same family do not count as
-   independent). Routing helpers read the same descriptors: `providers.t3_config.eligible_instances` filters (enabled,
+   load. A role must name a declared, enabled instance and one of its declared models, and every reviewer the review role
+   names must be on a different `provider_family` than the implementation role (two instances of the same family do not
+   count as independent); the only exception is the explicit same-model last resort below. Routing helpers read the same descriptors: `providers.t3_config.eligible_instances` filters (enabled,
    restricted mode, model), and `reviewer_candidates` / `check_independence` apply the independence rule.
 5. Allow the engine in each project's standing policy. The engine alias is `t3` and each role's provider alias is
    `t3-<instance_id>`; every T3 approval is judged against this policy (anything outside it is declined):
@@ -89,15 +93,67 @@ Code: `src/providers/t3_adapter.py` (engine), `t3_client.py` (WebSocket client),
    `--t3-config` needs `--loop` and excludes `--loop-plan`. At start-up the config is validated, the token is resolved,
    each role's adapter preflight must be `ready` (declared, enabled, model, restricted mode, family, token), and the token
    variable is then removed from the process environment so no worker subprocess (git, tests) inherits it. The selected
-   roles are printed to stderr (never the token). `require_server_config = false` is refused here: the version pin and
+   implementer and the review chain are printed to stderr (never the token), for example
+   `t3 engine: implementation t3-claudeAgent/claude-sonnet-5-5, review chain t3-codex/gpt-6.2-sol -> t3-opencode/... ->
+   last resort t3-claudeAgent/claude-sonnet-5-5 (same model, new thread)`. `require_server_config = false` is refused here: the version pin and
    the auto-routing/auto-resume refusal depend on reading `server.getConfig`. Without `--t3-config`, `serve` behaves
    exactly as before and nothing T3-related is imported.
 
-   Each supervisor the loop builds gets a provider gateway with one `T3ThreadAdapter` per role, the project's policy as
+   Each supervisor the loop builds gets a provider gateway with one `T3ThreadAdapter` for the implementer and one per
+   reviewer of the chain, a reviewer selector, the project's policy as
    the approval authorizer, and the availability tracker; the deterministic gates, reviewer-independence check and the
    `PROVIDER_WAIT` path are the supervisor's own. Library use is unchanged: build `T3ThreadAdapter(selected_target=...,
    config=load_t3_config(path), instance_id=..., authorizer=policy_authorizer_factory(...), availability=tracker)` and
    register it like any other adapter (`orchidctl.t3_engine.T3Engine.options_for` is the reference wiring).
+
+### Reviewer chain
+
+A review step is not bound to one fixed reviewer. `[t3.roles.review]` is a ranked chain:
+
+| Form | Chain |
+| --- | --- |
+| `instance_id` + `model` | that one reviewer (the form older configs use; it behaves as before) |
+| `candidates = [{instance_id, model}, ...]` | the list, in order |
+| neither (an empty `[t3.roles.review]` table) | every enabled, restricted-mode instance whose `provider_family` differs from the implementer's, in declaration order, each with its first declared model |
+
+Then, unless `same_model_last_resort = false`, the implementer's own instance and model are the last link (default
+`true`, an owner decision). Each instance appears with one model (its provider alias is `t3-<instance_id>`).
+
+At each review step the supervisor (`supervisor.review_fallback`) takes the first candidate that is ready:
+
+- its adapter preflight passes;
+- the project's standing policy allows its provider call (`allowed_engines`, `allowed_providers`, runtime, billing); a
+  refused candidate is skipped and the reason recorded (`policy_refused:...`), it does not fail the task;
+- it is not limited per the availability tracker (`t3/<instance>/<model>`): a recorded usage limit whose reset time has
+  not passed (or, without a reset time, whose next probe time has not passed) skips it.
+
+The choice is recorded before dispatch as a `review_selection` artifact (`review-selection-<execution id>`, also
+`<artifacts>/<task>/<execution id>/reviewer-selection.json`) with the reviewer, its `independence` and why earlier
+candidates were skipped, and journalled as a `reviewer_selected` event.
+
+If the review attempt ends in a provider limit (T3's `usage_limit`, a rate limit: `failure_kind = provider_quota`), the
+limit is recorded in the tracker and the same step falls over to the next ready candidate, as a new slot
+`<review execution id>-r<n>` in the same checkout and a new T3 thread (`reviewer_fallover` event). This spends no task
+retry and does not block the task. Each candidate is used at most once per step. Anything else (a verdict, a policy
+refusal, a needs-human refusal, a timeout, invalid output, a thread that may still run) ends the step exactly as before.
+
+**Same-model last resort.** When no candidate of another family is ready, the implementer's model reviews, always in a
+new thread (a review has its own execution id, so its own launch command and state file; never the implementer's thread
+or session). This is an explicit owner override of the reviewer-independence floor for this case only, and it is made
+visible: the selection and `review.json` carry `independence = "same_family_last_resort"`, and the `reviewer_selected`
+event says so (`orchidctl events` and the execution API show it as a `REVIEW -> REVIEW` change whose reason names
+`same_family_last_resort` and the new thread). The supervisor's and the state store's independence checks accept a
+same-family review only with that durable selection record naming exactly that execution and provider; every other
+same-family review is still refused (`reviewer_not_independent`).
+
+**No reviewer available.** If no candidate is ready (all limited, refused or already tried in this step), the task is
+`BLOCKED` with `no_reviewer_available`, followed by `:retry_at=<earliest known reset>` when a limited candidate's reset
+time is known, and a `reviewer_unavailable` event lists every candidate and why it could not be used. No retry is spent;
+retry the task after the reset.
+
+**Restart.** The selection of each slot is durable, so a restart replays the step: finished slots are read from their
+stored results, and the in-flight slot keeps its recorded reviewer (it is never re-picked). A review dispatched before
+this version (an invocation without a selection record) keeps the provider its invocation names.
 
 ### Orchid in a VM, T3 on the host
 

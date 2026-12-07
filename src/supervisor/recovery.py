@@ -238,8 +238,13 @@ def _reconcile_worktrees(
             continue
         for row in rows:
             path, execution_id = row["path"], row["execution_id"]
-            if unresolved_remote_runs(store, task["id"], [execution_id]) and not confirm_remote_runs_stopped(
-                store, task["id"], remote_run_prober, stage="recovery", execution_ids=[execution_id]
+            # A review step that fell over to another reviewer ran it as ``<review id>-r<n>`` in this same checkout.
+            users = [execution_id] + [
+                str(run["execution_id"]) for run in unresolved_remote_runs(store, task["id"])
+                if str(run.get("execution_id", "")).startswith(f"{execution_id}-r") and run.get("worktree_path") == path
+            ]
+            if unresolved_remote_runs(store, task["id"], users) and not confirm_remote_runs_stopped(
+                store, task["id"], remote_run_prober, stage="recovery", execution_ids=users
             ):
                 # Whatever the task's state (CANCELLED, RETRYABLE, DONE ...): a remote worker that may still run in
                 # this checkout keeps it.

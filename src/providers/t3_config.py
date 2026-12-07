@@ -22,9 +22,25 @@ Configuration is a ``[t3]`` table (TOML) or ``"t3"`` object (JSON)::
     models = ["claude-sonnet-5-5"]
     approval_support = ["approval-required"]
 
+    [[t3.instances]]
+    instance_id = "codex"
+    provider_family = "openai"
+    models = ["gpt-6.2-sol"]
+
     [t3.roles.implementation]            # used by ``orchidctl serve --loop --t3-config`` (orchidctl.t3_engine)
     instance_id = "claudeAgent"
     model = "claude-sonnet-5-5"
+
+    [t3.roles.review]                    # a ranked chain of reviewers, tried in order (docs/T3_ENGINE.md)
+    candidates = [{ instance_id = "codex", model = "gpt-6.2-sol" }]
+    same_model_last_resort = true        # default: the implementer's model reviews in a new thread, flagged
+
+``[t3.roles.review]`` takes either one ``instance_id``/``model`` (a chain of one, as before) or an ordered
+``candidates`` list; with neither, the chain is every enabled instance whose ``provider_family`` differs from the
+implementer's, in declaration order, each with its first declared model. Every listed candidate must come from a
+different family than the implementer. ``same_model_last_resort`` (default true) adds the implementer's own instance and
+model as the last link: an explicit owner override of reviewer independence, used only when no other candidate is
+ready, always in a new thread and recorded as ``independence = "same_family_last_resort"``.
 
 ``accepted_server_versions`` lists the exact ``serverVersion`` strings (a leading ``v`` is ignored) the engine may talk
 to; any other reported version refuses the attempt (``t3_version_not_pinned``). There are no wildcards or ranges: T3's
@@ -60,6 +76,7 @@ _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 DEFAULT_TOKEN_ENV = "ORCHID_T3_TOKEN"
 KNOWN_APPROVAL_MODES = ("approval-required", "auto-accept-edits", "auto", "full-access")
 ROLE_NAMES = ("implementation", "review")
+_REVIEW_KEYS = frozenset({"instance_id", "model", "candidates", "same_model_last_resort"})
 MAX_TOKEN_FILE_BYTES = 4096
 _TABLE_KEYS = frozenset({
     "url", "project_id", "token_env", "token_file", "state_dir", "approval_timeout_seconds", "require_server_config",
@@ -218,6 +235,13 @@ class T3EngineConfig:
     project_ids: tuple[tuple[str, str], ...] = ()
     # Exact T3 ``serverVersion`` strings the owner approved; any other reported version refuses the attempt.
     accepted_server_versions: tuple[str, ...] = (T3_PINNED_VERSION,)
+    # The ranked reviewer chain ``[t3.roles.review] candidates``; empty = one ``review`` role binding if given, else derived
+    # (``reviewer_chain``).
+    review_candidates: tuple[T3RoleBinding, ...] = ()
+    # The implementer's own instance/model as the last reviewer (new thread, flagged): the owner's explicit override.
+    review_same_model_last_resort: bool = True
+    # Whether a ``[t3.roles.review]`` table was given at all (the served engine requires one, even an empty one).
+    review_declared: bool = False
     # Held only when a caller passes it explicitly (tests, a secret manager); otherwise read from
     # ``token_env`` at use time so the token never sits in a config object or file.
     _token: Secret | None = field(default=None, repr=False, compare=False)
@@ -279,29 +303,85 @@ class T3EngineConfig:
         if len(seen) != len(set(seen)):
             raise ContractValidationError("duplicate t3 role")
         for binding in self.roles:
-            descriptor = self.descriptor(binding.instance_id)
-            if descriptor is None:
-                raise ContractValidationError(f"t3 role {binding.role}: instance {binding.instance_id} is not declared")
-            if not descriptor.enabled:
-                raise ContractValidationError(f"t3 role {binding.role}: instance {binding.instance_id} is disabled")
-            if not descriptor.supports_restricted_mode:
+            self._check_binding(binding)
+        if self.review_candidates and self.role("review") is not None:
+            raise ContractValidationError("t3 role review: give either instance_id/model or candidates, not both")
+        if self.role("review") is not None or self.review_candidates:
+            object.__setattr__(self, "review_declared", True)
+        keys = [(item.instance_id, item.model) for item in self.review_candidates]
+        if len(keys) != len(set(keys)):
+            raise ContractValidationError("t3 role review: duplicate candidate")
+        models: dict[str, str] = {}
+        for binding in self.review_candidates:
+            if binding.role != "review":
+                raise ContractValidationError("t3 role review: candidates must be review bindings")
+            self._check_binding(binding)
+            if models.setdefault(binding.instance_id, binding.model) != binding.model:
+                # One adapter (provider alias ``t3-<instance>``) per instance: a second model there would share its alias.
                 raise ContractValidationError(
-                    f"t3 role {binding.role}: instance {binding.instance_id} does not declare approval-required"
+                    f"t3 role review: instance {binding.instance_id} is listed with two models; list one per instance"
                 )
-            if binding.model not in descriptor.models:
-                raise ContractValidationError(
-                    f"t3 role {binding.role}: model {binding.model} is not declared for {binding.instance_id}"
-                )
-        implementation, review = self.role("implementation"), self.role("review")
-        if implementation is not None and review is not None and not check_independence(
-            self.instances, implementation.instance_id, review.instance_id
-        ):
+        implementation = self.role("implementation")
+        if implementation is not None:
+            for review in self.explicit_reviewers():
+                if not check_independence(self.instances, implementation.instance_id, review.instance_id):
+                    raise ContractValidationError(
+                        "t3 roles: the reviewer must come from a different provider_family than the implementer"
+                    )
+
+    def _check_binding(self, binding: T3RoleBinding) -> None:
+        descriptor = self.descriptor(binding.instance_id)
+        if descriptor is None:
+            raise ContractValidationError(f"t3 role {binding.role}: instance {binding.instance_id} is not declared")
+        if not descriptor.enabled:
+            raise ContractValidationError(f"t3 role {binding.role}: instance {binding.instance_id} is disabled")
+        if not descriptor.supports_restricted_mode:
             raise ContractValidationError(
-                "t3 roles: the reviewer must come from a different provider_family than the implementer"
+                f"t3 role {binding.role}: instance {binding.instance_id} does not declare approval-required"
+            )
+        if binding.model not in descriptor.models:
+            raise ContractValidationError(
+                f"t3 role {binding.role}: model {binding.model} is not declared for {binding.instance_id}"
             )
 
     def role(self, name: str) -> T3RoleBinding | None:
         return next((binding for binding in self.roles if binding.role == name), None)
+
+    def explicit_reviewers(self) -> tuple[T3RoleBinding, ...]:
+        """The reviewers the owner named: the ``candidates`` list, or the single ``review`` binding (a chain of one)."""
+
+        if self.review_candidates:
+            return self.review_candidates
+        review = self.role("review")
+        return (review,) if review is not None else ()
+
+    def reviewer_chain(self) -> tuple[T3RoleBinding, ...]:
+        """The ranked reviewers of a different provider family than the implementer, without the last resort.
+
+        Explicit (``candidates``, or one ``instance_id``/``model``) when given; otherwise every enabled instance that
+        supports the restricted mode and whose family differs from the implementer's, in declaration order, each with its
+        first declared model."""
+
+        explicit = self.explicit_reviewers()
+        if explicit:
+            return explicit
+        implementation = self.role("implementation")
+        implementer = self.descriptor(implementation.instance_id) if implementation is not None else None
+        if implementer is None:
+            return ()
+        return tuple(
+            T3RoleBinding("review", item.instance_id, item.models[0])
+            for item in self.instances
+            if item.enabled and item.supports_restricted_mode and item.provider_family != implementer.provider_family
+        )
+
+    def last_resort_reviewer(self) -> T3RoleBinding | None:
+        """The implementer's own instance and model as a reviewer, when ``same_model_last_resort`` allows it."""
+
+        implementation = self.role("implementation")
+        if implementation is None or not self.review_same_model_last_resort:
+            return None
+        return T3RoleBinding("review", implementation.instance_id, implementation.model)
 
     def project_for(self, orchid_project_id: str) -> str:
         return dict(self.project_ids).get(orchid_project_id, self.project_id)
@@ -364,7 +444,28 @@ def parse_t3_config(data: Mapping[str, Any]) -> T3EngineConfig:
     if not isinstance(raw_roles, Mapping):
         raise ContractValidationError("t3 roles must be a table of role name -> {instance_id, model}")
     roles = []
+    review_candidates: list[T3RoleBinding] = []
+    same_model_last_resort = True
+    review_declared = False
     for name, raw in raw_roles.items():
+        if name == "review" and isinstance(raw, Mapping) and not set(raw) - _REVIEW_KEYS:
+            review_declared = True
+            same_model_last_resort = _strict_bool(raw, "same_model_last_resort", True, label="t3 role review")
+            if "candidates" in raw:
+                if "instance_id" in raw or "model" in raw:
+                    raise ContractValidationError("t3 role review: give either instance_id/model or candidates, not both")
+                raw_candidates = raw["candidates"]
+                if not isinstance(raw_candidates, list) or not raw_candidates:
+                    raise ContractValidationError("t3 role review: candidates must be a non-empty list of {instance_id, model}")
+                for item in raw_candidates:
+                    if not isinstance(item, Mapping) or set(item) != {"instance_id", "model"}:
+                        raise ContractValidationError("t3 role review: each candidate must be {instance_id, model}")
+                    review_candidates.append(T3RoleBinding("review", str(item["instance_id"]), str(item["model"])))
+                continue
+            if "instance_id" not in raw and "model" not in raw:
+                continue  # derived chain
+            roles.append(T3RoleBinding("review", str(raw.get("instance_id", "")), str(raw.get("model", ""))))
+            continue
         if not isinstance(raw, Mapping) or set(raw) - {"instance_id", "model"}:
             raise ContractValidationError(f"t3 role {name} must be {{instance_id, model}}")
         roles.append(T3RoleBinding(str(name), str(raw.get("instance_id", "")), str(raw.get("model", ""))))
@@ -387,6 +488,9 @@ def parse_t3_config(data: Mapping[str, Any]) -> T3EngineConfig:
         provider_timeout_seconds=float(table.get("provider_timeout_seconds", 1800.0)),
         roles=tuple(roles),
         project_ids=tuple((str(key), str(value)) for key, value in raw_projects.items()),
+        review_candidates=tuple(review_candidates),
+        review_same_model_last_resort=same_model_last_resort,
+        review_declared=review_declared,
     )
 
 
@@ -401,10 +505,10 @@ def _accepted_versions(table: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(normalize_server_version(item) for item in raw))
 
 
-def _strict_bool(table: Mapping[str, Any], key: str, default: bool) -> bool:
+def _strict_bool(table: Mapping[str, Any], key: str, default: bool, *, label: str = "t3") -> bool:
     value = table.get(key, default)
     if not isinstance(value, bool):
-        raise ContractValidationError(f"t3 {key} must be true or false")
+        raise ContractValidationError(f"{label} {key} must be true or false")
     return value
 
 

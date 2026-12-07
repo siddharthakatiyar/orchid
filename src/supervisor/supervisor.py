@@ -69,6 +69,16 @@ from .configured_execution import (
 )
 from .integration import DeterministicIntegrator
 from .provider_wait import build_live_availability_view
+from .review_fallback import (
+    MAX_REVIEW_SLOTS,
+    SAME_FAMILY_LAST_RESORT,
+    SELECTION_KIND,
+    ReviewerCandidate,
+    is_provider_outage,
+    limited_until,
+    slot_execution_id,
+    stamp,
+)
 from .pull_request import PullRequestError, publish, worker_environment
 from .verification import DeterministicVerifier
 
@@ -83,6 +93,26 @@ def _org_key(value: Any) -> str:
 # adapter could not confirm, such as a remote run that may still be going) is blocked, never retried automatically.
 _NEEDS_HUMAN_FAILURE = "provider_unavailable"
 _NOTE_TEXT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{0,127}$")
+
+
+def _owner_allowed_same_family(selection: Mapping[str, Any] | None, normalized: Mapping[str, Any]) -> bool:
+    """The one exception to reviewer independence: the owner's ``same_model_last_resort`` chose this reviewer, durably
+    recorded before dispatch, and the result came from exactly that provider."""
+
+    return (
+        selection is not None
+        and selection.get("recorded") is True
+        and selection.get("independence") == SAME_FAMILY_LAST_RESORT
+        and selection.get("provider") == normalized.get("provider")
+    )
+
+
+def _selection_evidence(selection: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: selection[key]
+        for key in ("provider", "instance_id", "model", "independence", "independence_group", "slot", "execution_id")
+        if key in selection
+    }
 
 
 def _failure_note(normalized: Mapping[str, Any]) -> str:
@@ -160,6 +190,7 @@ class TruthSliceSupervisor:
         budget_guard=None,
         integration_mode: IntegrationMode | None = None,
         remote_run_prober=None,
+        review_selector=None,
     ) -> None:
         if configured_execution is not None and any(
             value is not None
@@ -170,6 +201,7 @@ class TruthSliceSupervisor:
                 implementation_provider,
                 review_provider,
                 provider_timeout_seconds,
+                review_selector,
             )
         ):
             raise ValueError(
@@ -246,6 +278,9 @@ class TruthSliceSupervisor:
             offline_candidate.attach(self)
         self.implementation_provider = implementation_provider or "mock-worker"
         self.review_provider = review_provider or "mock-reviewer"
+        # Optional ranked reviewer chain (supervisor.review_fallback): when set, each review step picks the first ready
+        # candidate and falls over on a provider limit instead of using ``review_provider`` alone.
+        self.review_selector = review_selector
         self.provider_timeout_seconds = provider_timeout_seconds or 30
         self.crash_after_state = crash_after_state
         self._crash_raised = False
@@ -1079,6 +1114,7 @@ class TruthSliceSupervisor:
         packet: Mapping[str, Any],
     ) -> str | None:
         task_id = str(task["task_id"])
+        selection: dict[str, Any] | None = None
         if self.configured_execution is not None:
             implementation_executions = tuple(
                 execution
@@ -1124,6 +1160,13 @@ class TruthSliceSupervisor:
                 configured.artifact,
             )
             request_invocation_id = normalized["invocation_id"]
+        elif self.review_selector is not None:
+            terminal, chained = self._invoke_review_chain(
+                task, attempt, str(candidate), execution_id, review_worktree, review_request_artifact, packet
+            )
+            if chained is None:
+                return terminal
+            normalized, worker_output, result_artifact, request_invocation_id, selection = chained
         else:
             request = self._provider_request(
                 task,
@@ -1171,7 +1214,9 @@ class TruthSliceSupervisor:
             for execution in self.store.list_executions(task_id)
             if execution["role"] in {"implement", "revise"}
         }
-        if _org_key(normalized["provider_org"]) in implementation_orgs:
+        if _org_key(normalized["provider_org"]) in implementation_orgs and not _owner_allowed_same_family(
+            selection, normalized
+        ):
             return self._block(
                 task,
                 evidence=[self._artifact_evidence(result_artifact, "review")],
@@ -1210,6 +1255,8 @@ class TruthSliceSupervisor:
                 "verdict": verdict,
                 "findings": findings,
                 "provider_org": normalized["provider_org"],
+                # Only for a step chosen from a reviewer chain, so a review written before the chain existed is unchanged.
+                **({"reviewer_selection": _selection_evidence(selection)} if selection and selection.get("recorded") else {}),
             },
         )
         review_artifact = self.store.record_artifact(
@@ -1458,6 +1505,211 @@ class TruthSliceSupervisor:
         self.store.finish_action(mark["idempotency_key"], details={"integrated_sha": integrated_sha})
         self._after_transition(TaskState.DONE)
         return "done"
+
+    # -- reviewer chain (supervisor.review_fallback) ------------------------------------------------------------------
+
+    def _invoke_review_chain(
+        self,
+        task: Mapping[str, Any],
+        attempt: Mapping[str, Any],
+        candidate_sha: str,
+        execution_id: str,
+        review_worktree: Mapping[str, Any],
+        review_request_artifact: Mapping[str, Any],
+        packet: Mapping[str, Any],
+    ) -> tuple[str | None, tuple[dict[str, Any], WorkerOutput | None, dict[str, Any], str, dict[str, Any]] | None]:
+        """Run one review step on the first ready reviewer of the chain, falling over on a provider limit.
+
+        Returns ``(terminal_reason, None)`` when no reviewer could take the step, else ``(None, (normalized, output,
+        result artifact, invocation id, selection))`` for the attempt that settled it (a verdict, or any failure that is
+        not a provider limit, which the caller handles exactly as before). Replays durably: each slot's selection and
+        result are recorded, so a restart walks the same slots and resumes the in-flight one with the same reviewer."""
+
+        task_id = str(task["task_id"])
+        chain = list(self.review_selector.candidates())
+        tried: list[dict[str, Any]] = []
+        slot = 0
+        try:
+            while slot < MAX_REVIEW_SLOTS:
+                slot_id = slot_execution_id(execution_id, slot)
+                selection = self._recorded_review_selection(task_id, slot_id)
+                if selection is None:
+                    selected, skipped = self._select_reviewer(chain, {item["provider"] for item in tried})
+                    if selected is None:
+                        return self._no_reviewer_available(
+                            task, chain, tried, skipped, evidence=[self._artifact_evidence(review_request_artifact, "artifact")]
+                        ), None
+                    selection = self._record_review_selection(
+                        task, execution_id, slot, slot_id, candidate_sha, selected, skipped, tried
+                    )
+                replay = self.store.get_artifact(f"execution-result-{slot_id}") is not None
+                request = self._provider_request(
+                    task,
+                    execution_id=slot_id,
+                    role="review",
+                    attempt=int(attempt["attempt_number"]),
+                    branch=review_worktree["branch"],
+                    worktree=Path(review_worktree["path"]),
+                    input_sha=candidate_sha,
+                    candidate_sha=candidate_sha,
+                    context_path=Path(review_request_artifact["payload"]["context_path"]),
+                    packet=packet,
+                    provider=str(selection["provider"]),
+                )
+                normalized, output, artifact = self._invoke_or_recover(task, attempt_id=attempt["id"], request=request)
+                if not is_provider_outage(normalized) or self.store.get_task(task_id)["state"] != TaskState.REVIEW.value:
+                    return None, (normalized, output, artifact, request.invocation_id, selection)
+                record = self._observe_reviewer_limit(chain, selection, normalized, artifact)
+                failed = {
+                    "provider": str(selection["provider"]),
+                    "model": selection.get("model"),
+                    "execution_id": slot_id,
+                    "failure_reason": normalized.get("failure_reason") or normalized.get("failure_kind"),
+                    "retry_at": record,
+                }
+                tried.append(failed)
+                if not replay:
+                    self.availability.append_task_event(
+                        task_id, "reviewer_fallover", actor="supervisor",
+                        evidence=[self._artifact_evidence(artifact, "execution_result")],
+                        details={
+                            **failed,
+                            "reason": f"reviewer {selection['provider']}/{selection.get('model')} unavailable "
+                                      f"({failed['failure_reason']}); trying the next reviewer",
+                        },
+                    )
+                slot += 1
+            raise RuntimeError("review step exceeded the reviewer fallback bound")
+        finally:
+            for index in range(slot + 1):
+                self._review_reports.pop(slot_execution_id(execution_id, index), None)
+
+    def _recorded_review_selection(self, task_id: str, slot_id: str) -> dict[str, Any] | None:
+        """The reviewer recorded for this slot; for a review dispatched before the chain existed (an invocation but no
+        selection record), the provider that invocation names. Never re-picked."""
+
+        artifact = self.store.get_artifact(f"review-selection-{slot_id}")
+        if artifact is not None:
+            return {**dict(artifact["payload"]), "recorded": True}
+        invocation = self.store.get_artifact(f"invocation-{slot_id}")
+        if invocation is None:
+            return None
+        payload = self._read_json_hashed(Path(invocation["path"]), invocation["sha256"])
+        return {"provider": str(payload.get("provider")), "execution_id": slot_id, "recorded": False}
+
+    def _select_reviewer(
+        self, chain: list[ReviewerCandidate], used: set[str]
+    ) -> tuple[ReviewerCandidate | None, list[dict[str, Any]]]:
+        now = self.availability.now()
+        skipped: list[dict[str, Any]] = []
+        for candidate in chain:
+            entry = {"provider": candidate.provider, "model": candidate.model, "independence": candidate.independence}
+            if candidate.provider in used:
+                skipped.append({**entry, "reason": "already_tried_this_step"})
+                continue
+            until = limited_until(self.availability, candidate, now)
+            if until is not None:
+                skipped.append({**entry, "reason": "usage_limited", "retry_at": stamp(until)})
+                continue
+            try:
+                refusal = self.review_selector.refusal(candidate)
+            except Exception:
+                refusal = "selector_error"
+            if refusal:
+                skipped.append({**entry, "reason": str(refusal)})
+                continue
+            return candidate, skipped
+        return None, skipped
+
+    def _record_review_selection(
+        self,
+        task: Mapping[str, Any],
+        review_execution_id: str,
+        slot: int,
+        slot_id: str,
+        candidate_sha: str,
+        selected: ReviewerCandidate,
+        skipped: list[dict[str, Any]],
+        tried: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        task_id = str(task["task_id"])
+        selection = {
+            "contract_version": "1",
+            "review_execution_id": review_execution_id,
+            "slot": slot,
+            "execution_id": slot_id,
+            "candidate_sha": candidate_sha,
+            **selected.to_dict(),
+            "skipped": skipped,
+            "fallover_from": [dict(item) for item in tried],
+        }
+        path, digest = self._write_json_immutable(
+            self._task_artifacts(task_id) / slot_id / "reviewer-selection.json", selection
+        )
+        artifact = self.store.record_artifact(
+            artifact_id=f"review-selection-{slot_id}", task_id=task_id, kind=SELECTION_KIND, stage="review",
+            sha256=digest, path=str(path), payload=selection,
+        )
+        last_resort = selected.independence == SAME_FAMILY_LAST_RESORT
+        reason = f"reviewer {selected.label} selected ({selected.independence})"
+        if last_resort:
+            reason += ": no independent reviewer was ready; the implementer's model reviews in a new thread"
+        self.availability.append_task_event(
+            task_id, "reviewer_selected", actor="supervisor",
+            evidence=[self._artifact_evidence(artifact, "artifact")],
+            details={"reason": reason, **selected.to_dict(), "slot": slot, "execution_id": slot_id,
+                     "skipped": skipped},
+        )
+        return {**selection, "recorded": True}
+
+    def _observe_reviewer_limit(
+        self,
+        chain: list[ReviewerCandidate],
+        selection: Mapping[str, Any],
+        normalized: Mapping[str, Any],
+        artifact: Mapping[str, Any],
+    ) -> str | None:
+        """Record the reviewer's limit in the tracker (idempotent per result) and return its reset time, if known."""
+
+        candidate = next((item for item in chain if item.provider == selection.get("provider")), None)
+        if candidate is None or candidate.availability_key is None:
+            return None
+        raw = normalized.get("limit_signal")
+        signal = LimitSignal.from_dict(raw) if isinstance(raw, Mapping) else LimitSignal(LimitKind.USAGE_WINDOW, None, "review_fallback")
+        record = self.availability.get(*candidate.availability_key)
+        # The adapter may have recorded this very limit already (the T3 adapter does, under the same key): observe it
+        # again only when the tracker does not hold it yet, so the backoff count is not doubled.
+        current = limited_until(self.availability, candidate, self.availability.now())
+        if current is None or (signal.retry_at is not None and current < signal.retry_at):
+            record = self.availability.observe_limit(
+                candidate.availability_key[0], signal, account=candidate.availability_key[1],
+                observation_key=str(artifact["id"]),
+            )
+        return record.to_dict()["retry_at"]
+
+    def _no_reviewer_available(
+        self,
+        task: Mapping[str, Any],
+        chain: list[ReviewerCandidate],
+        tried: list[dict[str, Any]],
+        skipped: list[dict[str, Any]],
+        *,
+        evidence: list[dict[str, Any]],
+    ) -> str:
+        """No candidate can take the step: BLOCKED (no task retry is spent) with a reason naming that, and the earliest
+        known reset among the limited candidates as ``retry_at``."""
+
+        task_id = str(task["task_id"])
+        now = self.availability.now()
+        resets = [until for until in (limited_until(self.availability, item, now) for item in chain) if until is not None]
+        retry_at = stamp(min(resets)) if resets else None
+        reason = "no_reviewer_available" + (f":retry_at={retry_at}" if retry_at else "")
+        if self.store.get_task(task_id)["state"] == TaskState.REVIEW.value:
+            self.availability.append_task_event(
+                task_id, "reviewer_unavailable", actor="supervisor", evidence=evidence,
+                details={"reason": reason, "retry_at": retry_at, "skipped": skipped, "tried": tried},
+            )
+        return self._block(task, evidence=evidence, reason=reason)
 
     def _reserve_review_report(self, execution_id: str) -> Path:
         path = reserve_review_report(self.review_report_root)
