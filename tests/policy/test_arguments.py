@@ -108,7 +108,7 @@ REFUSED_OPTIONS = [
     "python3 -m pytest -- @x",
     # options that read the list of files to open from a file
     "wc --files0-from=list", "wc --files0-from list", "wc --files0=list", "du --files0-from=list", "file -f list",
-    "file -bf list", "file --files-from list", "file --fi=list", "tree --fromfile list",
+    "file -bf list", "file --files-from list", "file --fi=list", "file --f list", "file --f=list", "tree --fromfile list",
     # recursion that follows symbolic links out of the worktree
     "grep -R pat .", "grep -rR pat .", "grep --dereference-recursive pat .", "grep --deref pat .", "grep -S -r pat .",
     "rg -L pat", "rg -nL pat", "rg --follow pat", "find -L .", "find -HL .", "find . -follow", "find -follow .",
@@ -146,6 +146,8 @@ REFUSED_PATHS = [
     "find -f /etc", "find -f/etc", "find -sf /etc .", "find -O3 /etc", "find -D tree /etc",
     "find -H -s /etc", "find -- /etc", "find . /etc -name x", "find . -samefile /etc/passwd",
     "find . -newermm /etc/passwd",
+    # BSD find reads `)` and `,` as (nonexistent) starting points and keeps going
+    "find ) /etc", "find , /etc", "find . ) /etc -name hosts",
 ]
 
 

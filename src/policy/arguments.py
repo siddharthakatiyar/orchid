@@ -473,7 +473,7 @@ _READER_RULES: dict[str, _ToolRules] = {
     # --files0-from reads the list of files to open from a file (or stdin), so those names are never seen here.
     "wc": _rules(refused_long={"files0-from": 1}),
     "du": _rules(short_values="BdItX", refused_short="L", refused_long={"files0-from": 1, "dereference": 11}),
-    "file": _rules(short_values="eFfmP", refused_short="f", refused_long={"files-from": 2}),
+    "file": _rules(short_values="eFfmP", refused_short="f", refused_long={"files-from": 1}),
     # -l follows symbolic links; -o/--output writes a file; -R re-runs tree through a shell per directory;
     # --fromfile reads the listing from files.
     "tree": _rules(short_values="LPIoHT", refused_short="loR", refused_long={"fromfile": 8, "output": 8}),
@@ -580,7 +580,8 @@ def _find_violations(argv: Sequence[str], worktree: Path | None) -> list[Violati
             j += 1
         else:
             break
-    while j < n and not ((argv[j].startswith("-") and argv[j] != "-") or argv[j] in ("(", "!", ")", ",")):
+    # BSD find reads `)` and `,` as starting points (nonexistent paths), not as the start of the expression: keep checking past them.
+    while j < n and not ((argv[j].startswith("-") and argv[j] != "-") or argv[j] in ("(", "!")):
         if path_outside(argv[j], worktree):  # a starting point
             found.append(Violation(j, PATH_OUTSIDE_WORKTREE))
         j += 1
