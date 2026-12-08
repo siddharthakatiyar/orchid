@@ -108,6 +108,21 @@ def test_an_engine_with_no_possible_reviewer_is_refused():
         T3Engine(parse_t3_config(document), Secret(TOKEN))
 
 
+def test_a_review_chain_longer_than_the_slot_bound_is_refused_at_startup():
+    from supervisor.review_fallback import MAX_REVIEW_SLOTS
+
+    limit = MAX_REVIEW_SLOTS - 1  # one slot is kept to find that every reviewer is limited and block
+    document = table(review={})
+    document["t3"]["instances"] = [INSTANCES[0]] + [
+        {"instance_id": f"other{i}", "provider_family": f"family{i}", "models": [f"m{i}"]} for i in range(limit)
+    ]
+    with pytest.raises(T3EngineError, match=f"has {limit + 1} reviewers .*at most {limit}"):
+        T3Engine(parse_t3_config(document), Secret(TOKEN))  # limit others + the last resort
+    document["t3"]["roles"]["review"] = {"same_model_last_resort": False}
+    engine = T3Engine(parse_t3_config(document), Secret(TOKEN))  # exactly the limit without the last resort
+    assert len(engine.reviewer_candidates()) == limit
+
+
 # -- end to end -------------------------------------------------------------------------------------------------------
 
 

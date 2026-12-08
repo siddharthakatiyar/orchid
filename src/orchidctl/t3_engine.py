@@ -36,7 +36,7 @@ from providers.t3_config import (
     t3_availability_key,
 )
 from state.availability import AvailabilityStore
-from supervisor.review_fallback import DIFFERENT_FAMILY, SAME_FAMILY_LAST_RESORT, ReviewerCandidate
+from supervisor.review_fallback import DIFFERENT_FAMILY, MAX_REVIEW_SLOTS, SAME_FAMILY_LAST_RESORT, ReviewerCandidate
 
 # The engine alias a project's standing policy names in ``allowed_engines``; each role's provider alias is
 # ``t3-<instance_id>`` (``allowed_providers``).
@@ -84,6 +84,15 @@ class T3Engine:
             raise T3EngineError(
                 "t3 engine has no reviewer: no enabled instance of another provider_family is declared and "
                 "same_model_last_resort is false"
+            )
+        # One review step tries each reviewer at most once in at most MAX_REVIEW_SLOTS slots, and needs one slot more
+        # than the chain to find that every reviewer is limited and block: refuse a longer chain at startup rather than
+        # let a step run out of slots mid-review.
+        size = len(self.review_chain) + (1 if self.last_resort is not None else 0)
+        limit = MAX_REVIEW_SLOTS - 1
+        if size > limit:
+            raise T3EngineError(
+                f"t3 engine review chain has {size} reviewers (last resort included); at most {limit} are supported"
             )
         # The first choice (kept for callers that name one reviewer).
         self.review: T3RoleBinding = self.review_chain[0] if self.review_chain else self.last_resort  # type: ignore[assignment]
