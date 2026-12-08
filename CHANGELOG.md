@@ -15,7 +15,7 @@ code.
 
 ### Added
 
-- Fix: a T3 review chain longer than 16 reviewers (last resort included) is refused when the engine starts. Before,
+- Fix: a T3 review chain of more than 15 reviewers (last resort included) is refused when the engine starts. Before,
   a review step whose reviewers were all at their limits could run out of slots and raise instead of blocking.
 - T3 engine reviewer chain: `[t3.roles.review]` takes an ordered `candidates = [{instance_id, model}, ...]` list (the
   single `instance_id`/`model` form still works as a chain of one; with neither, every instance of another

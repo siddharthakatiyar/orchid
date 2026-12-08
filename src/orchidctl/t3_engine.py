@@ -85,12 +85,14 @@ class T3Engine:
                 "t3 engine has no reviewer: no enabled instance of another provider_family is declared and "
                 "same_model_last_resort is false"
             )
-        # One review step tries each reviewer at most once in at most MAX_REVIEW_SLOTS slots: refuse a longer chain at
-        # startup rather than let a step run out of slots mid-review.
+        # One review step tries each reviewer at most once in at most MAX_REVIEW_SLOTS slots, and needs one slot more
+        # than the chain to find that every reviewer is limited and block: refuse a longer chain at startup rather than
+        # let a step run out of slots mid-review.
         size = len(self.review_chain) + (1 if self.last_resort is not None else 0)
-        if size > MAX_REVIEW_SLOTS:
+        limit = MAX_REVIEW_SLOTS - 1
+        if size > limit:
             raise T3EngineError(
-                f"t3 engine review chain has {size} reviewers (last resort included); at most {MAX_REVIEW_SLOTS} are supported"
+                f"t3 engine review chain has {size} reviewers (last resort included); at most {limit} are supported"
             )
         # The first choice (kept for callers that name one reviewer).
         self.review: T3RoleBinding = self.review_chain[0] if self.review_chain else self.last_resort  # type: ignore[assignment]
