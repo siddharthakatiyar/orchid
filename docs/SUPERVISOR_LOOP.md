@@ -11,7 +11,11 @@ rebuilds the same picture from SQLite, and `supervisor.recovery` (level-triggere
 
 Before the task selection below, every pass runs the **wait reconcile** (next section) for `PROVIDER_WAIT` and `RETRYABLE`.
 
-`orchidctl.loop.SupervisorLoop` (`src/orchidctl/loop.py`), every `--loop-interval` seconds (default 2) while idle:
+`orchidctl.loop.SupervisorLoop` (`src/orchidctl/loop.py`), every `--loop-interval` seconds (default 2) while idle. The
+next pass starts at once only when a pass changed some task's durable state (its version); a pass that drove tasks
+without changing any (a global `STOP_ALL`, a revision waiting on a remote worker) waits the interval like an idle one,
+and an identical outcome is not logged again. An accepted API submission or action (`cancel`, `retry`, `revise`, ...)
+wakes the loop at once; intake written by another process (`orchidctl cancel`) is seen at the next pass.
 
 1. Reads `list_tasks()` and picks a task when it has work:
    - it is in `DRAFT`, `READY`, `RUNNING`, `SELF_TEST`, `REVIEW` or `INTEGRATION` and is **not paused**, or
@@ -29,6 +33,13 @@ Events appear in `GET /v1/events` exactly as when anything else drives the super
 
 A task for which a pass raises (misconfigured engine, contract mismatch) is logged to stderr and **backed off**
 exponentially (2 s doubling, capped at 5 min, in memory). The loop and the API keep serving; a restart clears the back-off.
+A **pending cancellation is never held up** by the back-off: the task is driven at the next pass and cancelled.
+
+A task whose worker context cannot be built (`ContextBuildError`: the mandatory context does not fit its byte budget, a
+repository read fails, a recorded context artifact no longer matches its hash) is backed off the same way, but after
+`MAX_CONTEXT_BUILD_ATTEMPTS` (3) consecutive failures the loop moves it to **`BLOCKED`** with the reason
+`context_build_failed: <cause>` (`blocked` event, no `reason_code`). The task is not retried further; fix the cause and
+`orchidctl retry` it. The bound is in memory, so a restart allows another 3 attempts.
 
 ## Waiting on a provider limit and retrying (Phase 1 exit criterion)
 

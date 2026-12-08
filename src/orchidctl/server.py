@@ -35,7 +35,7 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from git.mirror import redact
@@ -176,7 +176,8 @@ class ExecutionApiServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(
-        self, ctx: Context, host: str, port: int, token: str, *, slots_total: int = 1, max_handlers: int = MAX_HANDLERS
+        self, ctx: Context, host: str, port: int, token: str, *, slots_total: int = 1, max_handlers: int = MAX_HANDLERS,
+        on_intake: Callable[[], None] | None = None,
     ) -> None:
         address = loopback_host(host)
         if len(token) < MIN_TOKEN_LENGTH:
@@ -184,6 +185,9 @@ class ExecutionApiServer(ThreadingHTTPServer):
         self.address_family = socket.AF_INET6 if ":" in address else socket.AF_INET
         self.ctx = ctx
         self.slots_total = slots_total
+        # Called after intake was written (a submission or an action), e.g. ``SupervisorLoop.wake`` so the loop
+        # reconciles it now instead of after its idle interval.
+        self.on_intake = on_intake
         self._token_digest = _digest(token)
         # Held only while a response document is computed, never across a socket read or write.
         self.lock = threading.Lock()
@@ -224,6 +228,13 @@ class ExecutionApiServer(ThreadingHTTPServer):
             pass
         finally:
             self.shutdown_request(request)
+
+    def intake_written(self) -> None:
+        if self.on_intake is not None:
+            try:
+                self.on_intake()
+            except Exception:  # a wake-up is an optimisation; the loop polls anyway
+                pass
 
     def token_ok(self, presented: str) -> bool:
         return hmac.compare_digest(_digest(presented), self._token_digest)
@@ -427,6 +438,7 @@ class _Handler(BaseHTTPRequestHandler):
         document = self._read_json()
         with self.server.submit_lock:  # mirror fetches serialize; the store makes intake itself atomic
             task, created = service.submit(self.server.ctx, document)
+        self.server.intake_written()
         self._send(201 if created else 200, task, {"Location": f"/v1/tasks/{task['task_id']}"})
 
     def _get_task(self, task_id: str) -> None:
@@ -438,6 +450,8 @@ class _Handler(BaseHTTPRequestHandler):
         request = self._read_json()
         with self.server.lock:
             result = service.apply_action(self.server.ctx, task_id, request)
+        if result["accepted"]:
+            self.server.intake_written()
         self._send(200 if result["accepted"] else 409, result)
 
     def _get_events(self, query: dict[str, list[str]]) -> None:
@@ -534,6 +548,8 @@ def _is_loopback_ip(name: str) -> bool:
 
 def make_server(
     ctx: Context, *, host: str = "127.0.0.1", port: int = DEFAULT_PORT, token: str, slots_total: int = 1,
-    max_handlers: int = MAX_HANDLERS,
+    max_handlers: int = MAX_HANDLERS, on_intake: Callable[[], None] | None = None,
 ) -> ExecutionApiServer:
-    return ExecutionApiServer(ctx, host, port, token, slots_total=slots_total, max_handlers=max_handlers)
+    return ExecutionApiServer(
+        ctx, host, port, token, slots_total=slots_total, max_handlers=max_handlers, on_intake=on_intake
+    )

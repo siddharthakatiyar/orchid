@@ -206,6 +206,15 @@ code.
 
 ### Fixed
 
+- `orchidctl serve --loop` robustness. (1) A task whose worker context cannot be built (`ContextBuildError`, for example
+  from the ContextOS context path) was left `RUNNING` and retried for ever; after 3 consecutive failures (through the
+  usual back-off) the loop now moves it to `BLOCKED` with `context_build_failed: <cause>`, for the owner to fix and
+  `orchidctl retry`. (2) A cancel of a task in the loop's error back-off waited for the back-off to end (up to 5 min); a
+  pending cancellation now bypasses it. (3) A pass that drove tasks without changing any of them (for example under a
+  global `STOP_ALL`, or a revision waiting on a remote worker) started the next pass at once and spun; the loop now
+  sleeps `--loop-interval` unless a pass changed a task's durable state, repeats no identical outcome log line, and an
+  accepted API submission or action wakes it at once.
+
 - Review reports never go into the reviewed checkout. Each review dispatch, for every provider, writes to a fresh private
   directory the supervisor creates outside every worktree (`<artifact_root>/review-reports/orchid-review-<random>/
   worker-output.json`, directories `0700`, owned by the supervisor's user, never named to the worker); implementation and
