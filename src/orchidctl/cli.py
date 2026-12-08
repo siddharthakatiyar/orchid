@@ -465,7 +465,8 @@ def _cmd_serve(ctx: Context, args: argparse.Namespace) -> int:
     try:
         token = server.read_token(args.token_file)
         server.scrub_token_environment()  # never inherited by git or any other subprocess
-        httpd = server.make_server(ctx, host=args.host, port=args.port, token=token, slots_total=args.slots)
+        httpd = server.make_server(ctx, host=args.host, port=args.port, token=token, slots_total=args.slots,
+                                   on_intake=loop.wake if loop is not None else None)
     except server.ServerConfigError as error:
         raise CliError("invalid_server_config", str(error), service.EXIT_INVALID) from None
     except OSError as error:
