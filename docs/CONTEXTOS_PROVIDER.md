@@ -92,6 +92,15 @@ hand the provider to the supervisor (a caller may not pass its own). The API wri
 `orchidctl serve --loop` ([SUPERVISOR_LOOP.md](SUPERVISOR_LOOP.md)) builds a supervisor through `build_supervisor` on every drive,
 so this policy applies, and `build_supervisor` is the seam any other supervisor driver must use.
 
+## Affected-test selection (`contextos impact`)
+
+When a project's standing policy also opts into `test_selection: {"mode": "affected", "fallback": "full"}` ([POLICY.md](POLICY.md#test_selection-affected-test-selection-in-self_test)),
+`ContextOSProvider.impact` invokes `<binary> impact --json --project <project> --diff-file - --depth <n>` (with the
+candidate diff on stdin, reusing the same allowlisted environment, timeout, size cap and process-group kill path as
+`pack`). Any provider failure, truncation, warning, unknown/empty index coverage, stale link, unindexed changed file,
+config/build file change, or empty test mapping fails closed to the full required test suite. `INTEGRATION` always runs
+the full suite.
+
 ## Deferred
 
 Exact token recount

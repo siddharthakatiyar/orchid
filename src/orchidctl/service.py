@@ -204,6 +204,7 @@ def build_supervisor(
         budget_guard=budget_guard_for(ctx, project_id),
         integration_mode=None if policy is None else policy.policy.integration_mode,
         project_id=project_id,
+        dependency_cache_root=ctx.root / "caches",
         **options,
     )
 
@@ -597,6 +598,10 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
         # and the independence downgrade of a same-model last resort, as a REVIEW -> REVIEW change with its reason.
         contract_type = "state_changed"
         payload = {"from": "REVIEW", "to": "REVIEW", "reason": reason}
+    elif kind == "test_selection" and isinstance(reason, str):
+        state_name = "INTEGRATION" if details.get("stage") == "integration" else "SELF_TEST"
+        contract_type = "state_changed"
+        payload = {"from": state_name, "to": state_name, "reason": reason}
     elif kind in {"pr_opened", "pr_updated"}:
         contract_type, payload = kind, dict(details)
     elif kind == "artifact_recorded":

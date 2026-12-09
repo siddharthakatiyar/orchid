@@ -191,6 +191,7 @@ class TruthSliceSupervisor:
         integration_mode: IntegrationMode | None = None,
         remote_run_prober=None,
         review_selector=None,
+        dependency_cache_root: str | Path | None = None,
     ) -> None:
         if configured_execution is not None and any(
             value is not None
@@ -235,7 +236,12 @@ class TruthSliceSupervisor:
             ),
         )
         self.worktrees = WorktreeManager(self.repo_path)
-        self.verifier = DeterministicVerifier(store, self.runner)
+        self.verifier = DeterministicVerifier(
+            store,
+            self.runner,
+            context_provider=context_provider,
+            dependency_cache_root=dependency_cache_root,
+        )
         self.configured_execution = configured_execution
         self.integration_mode = None if integration_mode is None else IntegrationMode(integration_mode)
         self.integrator = DeterministicIntegrator(

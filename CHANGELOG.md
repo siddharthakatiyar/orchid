@@ -15,6 +15,23 @@ code.
 
 ### Added
 
+- Affected-test selection through ContextOS impact (roadmap Phase 2 brownfield readiness; [docs/POLICY.md](docs/POLICY.md)):
+  opt-in per project via `test_selection: {"mode": "affected", "fallback": "full"}` (with optional `always_run`,
+  `full_run_patterns` and `depth`). In `SELF_TEST`, when `context_provider` is enabled, Orchid queries
+  `contextos impact --json` for the candidate diff and runs only the affected pytest test files/node ids (verified
+  against the worktree and Python AST) plus any `always_run` tests/selectors. Falls back fail-closed to the full
+  required test command whenever ContextOS is disabled/unavailable, the impact report is partial/truncated/warned or
+  covers unindexed files, config/build/test-infrastructure files changed, an `always_run` selector is missing, or the
+  mapping is empty. `INTEGRATION` always runs the full suite. Mode, reason and selectors are recorded in
+  `verification.json`, a durable `test_selection` artifact (reused on recovery), and a `test_selection` event. Default
+  off: existing behaviour and artifacts are byte-identical when not opted in.
+- Shared per-project dependency caches for worktree test runs (roadmap Phase 2 brownfield readiness;
+  [docs/POLICY.md](docs/POLICY.md), [docs/DURABLE_ROOT.md](docs/DURABLE_ROOT.md)): opt-in per project via
+  `dependency_cache: {"enabled": true, "ecosystems": ["uv", "pip", "npm"], "max_bytes": ...}` (default off, 1 GiB cap).
+  Creates private (`0700`) lockfile-hash-keyed cache directories under `<durable_root>/caches/<project>/<ecosystem>/<hash>`
+  and passes `UV_CACHE_DIR`, `PIP_CACHE_DIR` and `npm_config_cache` to worktree test runs (preserving credential
+  stripping). Includes `bwrap_test_command` / `CacheLease.bwrap_args` to bind-mount only active cache leaf directories
+  read-write without exposing other host paths, symlink/permission fail-closed checks, and bounded LRU cleanup.
 - Fix: a T3 review chain of more than 15 reviewers (last resort included) is refused when the engine starts. Before,
   a review step whose reviewers were all at their limits could run out of slots and raise instead of blocking.
 - T3 engine reviewer chain: `[t3.roles.review]` takes an ordered `candidates = [{instance_id, model}, ...]` list (the

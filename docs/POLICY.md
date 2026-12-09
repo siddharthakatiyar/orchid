@@ -146,3 +146,52 @@ whenever tests run.
 It reads the project's standing policy and passes `context_provider` (a `ContextOSProvider`, or none when absent or
 `enabled: false`) to the supervisor, so `orchidctl policy set` takes effect on the next supervisor built. The supervisor is bound to that project and refuses a ticket naming another one. Disabling the provider after a dispatch does not strand a running task: the recorded packet is reused and a `context_provider_disabled` event notes it.
 See [CONTEXTOS_PROVIDER.md](CONTEXTOS_PROVIDER.md).
+
+## `test_selection` (affected-test selection in `SELF_TEST`)
+
+**Default: off** (absent from the stored document, so existing policy hashes and verification artifacts are byte-identical).
+
+```json
+"test_selection": {
+  "mode": "affected",
+  "fallback": "full",
+  "always_run": ["tests/test_smoke.py"],
+  "full_run_patterns": ["config/*.yaml"],
+  "depth": 2
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `mode` | `"full"` (default, off) or `"affected"`. |
+| `fallback` | `"full"` (the only supported fallback; fail closed). |
+| `always_run` | Optional list of required `test_id`s (which run their full command) and/or safe worktree-relative pytest selectors always appended to selected targets. |
+| `full_run_patterns` | Optional extra relative glob patterns that force a full run in addition to the built-in config/build/lock/test-infrastructure patterns (`pyproject.toml`, `conftest.py`, `uv.lock`, `package-lock.json`, `.github/**`, ...). |
+| `depth` | Optional ContextOS impact traversal depth in `[1, 12]` (default `2`). |
+
+When `mode: "affected"` is set:
+
+- **`SELF_TEST` (`stage="candidate"`):** if `context_provider.enabled` is true and no changed file matches config/build/test-infra patterns, Orchid queries `contextos impact --json` for the candidate diff (`base_sha..head_sha`) and narrows recognised pytest required-test commands to the affected test files/node ids (verified against the worktree's files and Python AST) plus any `always_run` selectors. Every narrowed command is re-checked against the standing policy.
+- **Fail closed to full:** Orchid runs the full required test command whenever `context_provider` is disabled, ContextOS is unavailable/times out/returns invalid JSON, the impact report is truncated/partial/has warnings/unknown repos/unindexed files/stale links, any changed file touches config/build files, an `always_run` selector is missing, the mapping is empty, or a required test is not a recognised pytest command.
+- **`INTEGRATION` (`stage="integration"`):** always runs the **full** required test suite (never weakens the final gate).
+- **Observability and recovery:** the chosen mode, reason code, selectors and per-test commands are recorded in `verification.json` (`test_selection`), as a durable `test_selection` artifact (reused on recovery), and as a `test_selection` event (mapped to `state_changed` on `/v1/events`).
+
+## `dependency_cache` (shared per-project dependency caches)
+
+**Default: off** (opt-in per project so existing policy hashes and test environments are unchanged until enabled).
+
+```json
+"dependency_cache": {
+  "enabled": true,
+  "ecosystems": ["uv", "pip", "npm"],
+  "max_bytes": 1073741824
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `enabled` | `false` (default) or `true`. |
+| `ecosystems` | Optional non-empty subset of `["uv", "pip", "npm"]` (default: all three). |
+| `max_bytes` | Optional per-project cache size cap in bytes, in `[1024, 68719476736]` (default: 1 GiB). |
+
+When enabled, worktree test runs reuse private (`0700`) cache directories under `<durable_root>/caches/<project_key>/<ecosystem>/<lockfile_hash>` (keyed by SHA-256 of the worktree's lockfiles, or manifest fallback / `default`), passed via `UV_CACHE_DIR`, `PIP_CACHE_DIR` and `npm_config_cache` while preserving any credential stripping on the child environment. Symlinks, loose permissions and foreign owners are refused fail-closed. In Bubblewrap test sandboxes (`supervisor.dependency_cache.bwrap_test_command`), only the active leaf cache directories are bind-mounted read-write (`/orchid-cache/<ecosystem>`); parent cache directories, other projects' caches, `$HOME` and durable state are never exposed. After test runs, least-recently-used unprotected entries are evicted to stay within `max_bytes`.
