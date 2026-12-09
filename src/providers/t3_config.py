@@ -35,6 +35,12 @@ Configuration is a ``[t3]`` table (TOML) or ``"t3"`` object (JSON)::
     candidates = [{ instance_id = "codex", model = "gpt-6.2-sol" }]
     same_model_last_resort = true        # default: the implementer's model reviews in a new thread, flagged
 
+``[t3.roles.implementation]`` takes one ``instance_id``/``model`` (exactly as before) or a ranked ``candidates`` list,
+each ``{instance_id, model}`` with optional static priors ``prior`` (a number) and ``risk`` / ``size`` tables (task risk or
+size -> number) that ``supervisor.implementation_routing`` adds up into a score; ties keep the list order. ``allow_switch``
+(default false; a submission's ``provider.constraints.allow_switch`` overrides it per task) lets an attempt that runs out
+of usage or credit continue on the next ready candidate from a checkpoint instead of waiting.
+
 ``[t3.roles.review]`` takes either one ``instance_id``/``model`` (a chain of one, as before) or an ordered
 ``candidates`` list; with neither, the chain is every enabled instance whose ``provider_family`` differs from the
 implementer's, in declaration order, each with its first declared model. Every listed candidate must come from a
@@ -77,6 +83,10 @@ DEFAULT_TOKEN_ENV = "ORCHID_T3_TOKEN"
 KNOWN_APPROVAL_MODES = ("approval-required", "auto-accept-edits", "auto", "full-access")
 ROLE_NAMES = ("implementation", "review")
 _REVIEW_KEYS = frozenset({"instance_id", "model", "candidates", "same_model_last_resort"})
+_IMPLEMENTATION_KEYS = frozenset({"candidates", "allow_switch"})
+_IMPLEMENTER_KEYS = frozenset({"instance_id", "model", "prior", "risk", "size"})
+# Ranked implementers per engine; each is tried at most once per attempt.
+MAX_IMPLEMENTATION_CANDIDATES = 8
 MAX_TOKEN_FILE_BYTES = 4096
 _TABLE_KEYS = frozenset({
     "url", "project_id", "token_env", "token_file", "state_dir", "approval_timeout_seconds", "require_server_config",
@@ -218,6 +228,46 @@ class T3RoleBinding:
             raise ContractValidationError(f"t3 role {self.role}: model is not a valid model id")
 
 
+def _prior_table(value: Any, label: str) -> tuple[tuple[str, float], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, Mapping):
+        raise ContractValidationError(f"{label} must be a table of name -> number")
+    items = []
+    for key, number in value.items():
+        if not isinstance(key, str) or not _NAME.fullmatch(key):
+            raise ContractValidationError(f"{label}: {key!r} is not a valid name")
+        if isinstance(number, bool) or not isinstance(number, (int, float)) or not -1000 <= number <= 1000:
+            raise ContractValidationError(f"{label}: {key} must be a number between -1000 and 1000")
+        items.append((key, float(number)))
+    return tuple(sorted(items))
+
+
+@dataclass(frozen=True)
+class T3ImplementerCandidate:
+    """One ranked implementer: a declared instance and model, plus the owner's static priors for the score
+    (``prior`` + ``risk[task risk]`` + ``size[task size]``, see ``supervisor.implementation_routing``)."""
+
+    binding: T3RoleBinding
+    prior: float = 0.0
+    risk: tuple[tuple[str, float], ...] = ()
+    size: tuple[tuple[str, float], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.binding.role != "implementation":
+            raise ContractValidationError("t3 role implementation: candidates must be implementation bindings")
+        if isinstance(self.prior, bool) or not isinstance(self.prior, (int, float)) or not -1000 <= self.prior <= 1000:
+            raise ContractValidationError("t3 role implementation: prior must be a number between -1000 and 1000")
+
+    @property
+    def instance_id(self) -> str:
+        return self.binding.instance_id
+
+    @property
+    def model(self) -> str:
+        return self.binding.model
+
+
 @dataclass(frozen=True)
 class T3EngineConfig:
     url: str
@@ -242,6 +292,12 @@ class T3EngineConfig:
     review_same_model_last_resort: bool = True
     # Whether a ``[t3.roles.review]`` table was given at all (the served engine requires one, even an empty one).
     review_declared: bool = False
+    # The ranked implementers ``[t3.roles.implementation] candidates`` (the first is also the ``implementation`` role
+    # binding); empty = the single ``instance_id``/``model`` form, which behaves exactly as before.
+    implementation_candidates: tuple[T3ImplementerCandidate, ...] = ()
+    # Whether an attempt that runs out of usage or credit may continue on the next ready implementer (checkpoint and
+    # reroute). A submission's ``provider.constraints.allow_switch`` overrides it per task.
+    implementation_allow_switch: bool = False
     # Held only when a caller passes it explicitly (tests, a secret manager); otherwise read from
     # ``token_env`` at use time so the token never sits in a config object or file.
     _token: Secret | None = field(default=None, repr=False, compare=False)
@@ -299,6 +355,16 @@ class T3EngineConfig:
         return normalize_server_version(reported) in self.accepted_server_versions
 
     def _validate_roles(self) -> None:
+        if self.implementation_candidates:
+            primary = self.implementation_candidates[0].binding
+            if self.role("implementation") is None:
+                object.__setattr__(self, "roles", (*self.roles, primary))
+            elif self.role("implementation") != primary:
+                raise ContractValidationError(
+                    "t3 role implementation: give either instance_id/model or candidates, not both"
+                )
+        elif self.implementation_allow_switch:
+            raise ContractValidationError("t3 role implementation: allow_switch needs a candidates list")
         seen = [binding.role for binding in self.roles]
         if len(seen) != len(set(seen)):
             raise ContractValidationError("duplicate t3 role")
@@ -321,13 +387,46 @@ class T3EngineConfig:
                 raise ContractValidationError(
                     f"t3 role review: instance {binding.instance_id} is listed with two models; list one per instance"
                 )
+        self._validate_implementers()
         implementation = self.role("implementation")
-        if implementation is not None:
+        if implementation is not None and not self.implementation_candidates:
             for review in self.explicit_reviewers():
                 if not check_independence(self.instances, implementation.instance_id, review.instance_id):
                     raise ContractValidationError(
                         "t3 roles: the reviewer must come from a different provider_family than the implementer"
                     )
+        for review in self.explicit_reviewers() if self.implementation_candidates else ():
+            # Ranked implementers: the family that actually implemented is skipped at review time; a reviewer that could
+            # never review any of them is a configuration error.
+            if not any(check_independence(self.instances, item.instance_id, review.instance_id)
+                       for item in self.implementation_candidates):
+                raise ContractValidationError(
+                    "t3 roles: the reviewer must come from a different provider_family than at least one implementer"
+                )
+
+    def _validate_implementers(self) -> None:
+        candidates = self.implementation_candidates
+        if not candidates:
+            return
+        if len(candidates) > MAX_IMPLEMENTATION_CANDIDATES:
+            raise ContractValidationError(
+                f"t3 role implementation: at most {MAX_IMPLEMENTATION_CANDIDATES} candidates are supported"
+            )
+        models: dict[str, str] = {}
+        for item in candidates:
+            self._check_binding(item.binding)
+            if item.instance_id in models:
+                raise ContractValidationError(
+                    f"t3 role implementation: instance {item.instance_id} is listed twice; list each instance once"
+                )
+            models[item.instance_id] = item.model
+        # One adapter (provider alias ``t3-<instance>``) serves an instance in every role, so it runs one model.
+        for review in self.explicit_reviewers():
+            if models.get(review.instance_id, review.model) != review.model:
+                raise ContractValidationError(
+                    f"t3 roles: instance {review.instance_id} implements with {models[review.instance_id]} and reviews "
+                    f"with {review.model}; one instance runs one model"
+                )
 
     def _check_binding(self, binding: T3RoleBinding) -> None:
         descriptor = self.descriptor(binding.instance_id)
@@ -365,6 +464,17 @@ class T3EngineConfig:
         explicit = self.explicit_reviewers()
         if explicit:
             return explicit
+        if self.implementation_candidates:
+            # Ranked implementers: every enabled instance that is independent of at least one of them (the family that
+            # actually implemented is skipped at review time), with the model it implements with, if any.
+            models = {item.instance_id: item.model for item in self.implementation_candidates}
+            return tuple(
+                T3RoleBinding("review", item.instance_id, models.get(item.instance_id, item.models[0]))
+                for item in self.instances
+                if item.enabled and item.supports_restricted_mode
+                and any(check_independence(self.instances, other.instance_id, item.instance_id)
+                        for other in self.implementation_candidates)
+            )
         implementation = self.role("implementation")
         implementer = self.descriptor(implementation.instance_id) if implementation is not None else None
         if implementer is None:
@@ -447,7 +557,31 @@ def parse_t3_config(data: Mapping[str, Any]) -> T3EngineConfig:
     review_candidates: list[T3RoleBinding] = []
     same_model_last_resort = True
     review_declared = False
+    implementation_candidates: list[T3ImplementerCandidate] = []
+    allow_switch = False
     for name, raw in raw_roles.items():
+        if name == "implementation" and isinstance(raw, Mapping) and ("candidates" in raw or "allow_switch" in raw):
+            if set(raw) - _IMPLEMENTATION_KEYS:
+                raise ContractValidationError("t3 role implementation: give either instance_id/model or candidates, not both")
+            allow_switch = _strict_bool(raw, "allow_switch", False, label="t3 role implementation")
+            raw_candidates = raw.get("candidates")
+            if not isinstance(raw_candidates, list) or not raw_candidates:
+                raise ContractValidationError(
+                    "t3 role implementation: candidates must be a non-empty list of {instance_id, model}"
+                )
+            for item in raw_candidates:
+                if not isinstance(item, Mapping) or not {"instance_id", "model"} <= set(item) or set(item) - _IMPLEMENTER_KEYS:
+                    raise ContractValidationError(
+                        "t3 role implementation: each candidate must be {instance_id, model[, prior, risk, size]}"
+                    )
+                prior = item.get("prior", 0.0)
+                implementation_candidates.append(T3ImplementerCandidate(
+                    T3RoleBinding("implementation", str(item["instance_id"]), str(item["model"])),
+                    prior=prior,
+                    risk=_prior_table(item.get("risk"), "t3 role implementation: risk"),
+                    size=_prior_table(item.get("size"), "t3 role implementation: size"),
+                ))
+            continue
         if name == "review" and isinstance(raw, Mapping) and not set(raw) - _REVIEW_KEYS:
             review_declared = True
             same_model_last_resort = _strict_bool(raw, "same_model_last_resort", True, label="t3 role review")
@@ -491,6 +625,8 @@ def parse_t3_config(data: Mapping[str, Any]) -> T3EngineConfig:
         review_candidates=tuple(review_candidates),
         review_same_model_last_resort=same_model_last_resort,
         review_declared=review_declared,
+        implementation_candidates=tuple(implementation_candidates),
+        implementation_allow_switch=allow_switch,
     )
 
 
@@ -576,7 +712,9 @@ def check_independence(
 __all__ = [
     "DEFAULT_TOKEN_ENV",
     "ROLE_NAMES",
+    "MAX_IMPLEMENTATION_CANDIDATES",
     "T3EngineConfig",
+    "T3ImplementerCandidate",
     "T3InstanceDescriptor",
     "T3RoleBinding",
     "check_independence",

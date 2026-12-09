@@ -94,6 +94,18 @@ def limited_until(availability: Any, candidate: ReviewerCandidate, now: datetime
     return until if until is not None and until > now else None
 
 
+def credits_exhausted(availability: Any, candidate: Any) -> bool:
+    """The candidate's account is out of credit (or over a spend cap): unusable, whatever the time, until the owner
+    confirms a top-up (``AvailabilityStore.confirm_topped_up``) or a free balance probe succeeds. Never retried on a
+    schedule, since a retry on a paid account would spend money."""
+
+    key = getattr(candidate, "availability_key", None)
+    if availability is None or key is None:
+        return False
+    record = availability.get(*key)
+    return str(getattr(record.status, "value", record.status)) == "credits_exhausted"
+
+
 def stamp(value: datetime | None) -> str | None:
     return format_utc(value) if value is not None else None
 
@@ -105,6 +117,7 @@ __all__ = [
     "SELECTION_KIND",
     "ReviewerCandidate",
     "ReviewerSelector",
+    "credits_exhausted",
     "is_provider_outage",
     "limited_until",
     "slot_execution_id",

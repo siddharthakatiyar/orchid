@@ -33,6 +33,36 @@ code.
   and passes `UV_CACHE_DIR`, `PIP_CACHE_DIR` and `npm_config_cache` to local worktree test runs (preserving credential
   stripping). Includes symlink/ownership/permission checks with leaf self-healing and uncached degradation on cache
   errors, lease-protected bounded LRU cleanup (with PID/TTL staleness reaping), and no Bubblewrap mount wiring yet.
+- T3 engine implementer routing (roadmap Phase 2): `[t3.roles.implementation]` takes a ranked `candidates` list with
+  static priors (`prior`, and `risk` / `size` tables keyed by task risk and derived size); each attempt runs on the best
+  scored candidate that is ready (not already tried, not limited or out of credit in the live tracker, not API-billed
+  without a policy that allows the spend, preflight, the submission's provider constraints and the standing policy pass),
+  recorded before dispatch (`implementation_selection`, `implementer_selected`). With `allow_switch` (config default
+  false; a submission's `provider.constraints.allow_switch` decides per task), an implementer that hits a usage limit or
+  runs out of credit mid-attempt is checkpointed (commits plus uncommitted work captured as a commit object under
+  `refs/orchid/checkpoints/...` without touching the branch, index or files; `implementation_checkpoint` with the partial
+  diff) and the same attempt continues on the next ready candidate in a new thread, told what is already done
+  (`implementer_rerouted`); no retry is spent. Otherwise, or with nothing else ready, the task waits in `PROVIDER_WAIT` as
+  before, on the candidate that comes back first. After a reroute no implementing family reviews, and the same-model last
+  resort is the implementer that produced the candidate. The single `instance_id`/`model` form behaves exactly as before.
+- Credit exhaustion is told apart from rate limits: a T3 failure whose code or message says "insufficient balance",
+  `insufficient_quota`, "credit balance is too low", a spend cap and the like is `CAPACITY_EXHAUSTED`
+  (`t3_credits_exhausted`) with a `credits_exhausted` signal and no reset time. The instance stays exhausted, skipped by
+  routing whatever the time, until the owner confirms a top-up with the new `orchidctl topped-up <provider>` (for
+  `t3-<instance>` this also clears its per-model records); it is never probed with a real (possibly paid) call:
+  `RetryAtElapsedProber` no longer releases exhausted-credit waits, only a prober with a free balance endpoint may poll
+  them. A `provider_credits_exhausted` event says what to top up. Execution-API events show the new routing and credit
+  events as `state_changed` with a readable reason.
+- Implementer routing review fixes: a limited or out-of-credit implementer that is refused for the task (policy,
+  preflight, constraints, API billing without a grant) is no longer a wait target, so a task none may run is `BLOCKED`
+  (`no_implementer_available`) instead of parked forever; after reroutes the task waits on whichever eligible implementer
+  comes back first, including one skipped before dispatch for a usage window; checkpoint commits pin their dates (same
+  worktree, same sha) and a `checkpoint.json` written before a crash but never recorded is adopted on restart instead of
+  wedging recovery; verification accepts only the worker report of the slot that settled a rerouted attempt; the
+  `PROVIDER_WAIT` reconciler never probes exhausted credits unless the prober has a balance endpoint or opts in
+  (`probes_exhausted_credits = True`; `RawOutcomeProber` no longer makes a billable probe); `orchidctl topped-up` clears
+  both `t3-<instance>` and `t3/<instance>/<model>` whichever is named; underscored credit codes
+  (`billing_hard_limit_reached`, `out_of_credits`, `credit_balance_too_low`, `payment_required`) are recognised.
 - Scope amendments (roadmap Phase 2, brownfield readiness; [docs/SCOPE_AMENDMENTS.md](docs/SCOPE_AMENDMENTS.md)): a worker
   may ask, in an optional `scope_amendment` field of its report, to add paths to a task's `owned_files`, and a candidate's
   out-of-scope edits are an implicit request (configurable). The standing policy's new `scope_amendment` section approves

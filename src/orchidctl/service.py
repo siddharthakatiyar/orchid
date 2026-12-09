@@ -647,6 +647,18 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
         state_name = "INTEGRATION" if details.get("stage") == "integration" else "SELF_TEST"
         contract_type = "state_changed"
         payload = {"from": state_name, "to": state_name, "reason": reason}
+    elif kind in {"implementer_selected", "implementer_rerouted", "implementer_unavailable",
+                  "implementer_checkpoint_failed"}:
+        # Implementer routing (supervisor.implementation_routing): which implementer runs the attempt, a reroute from a
+        # checkpoint after a provider limit, or why none could, as a RUNNING -> RUNNING change with its reason.
+        contract_type = "state_changed"
+        payload = {"from": "RUNNING", "to": "RUNNING",
+                   "reason": reason if isinstance(reason, str) else kind.replace("_", " ")}
+    elif kind == "provider_credits_exhausted" and isinstance(reason, str):
+        # A provider is out of credit or over a spend cap; the reason says what to top up and how to say it was done.
+        state = details.get("state") if details.get("state") in {"RUNNING", "REVIEW"} else "RUNNING"
+        contract_type = "state_changed"
+        payload = {"from": state, "to": state, "reason": reason}
     elif kind in {"pr_opened", "pr_updated"}:
         contract_type, payload = kind, dict(details)
     elif kind == "artifact_recorded":
@@ -1010,6 +1022,43 @@ def set_control(ctx: Context, mode: str, *, reason: str | None = None) -> dict[s
         raise CliError("invalid_reason", "reason must be non-empty when provided", EXIT_INVALID)
     control = ctx.store.set_control_mode(mode, reason=reason, actor="operator")
     return {"schema_version": schema.SCHEMA_VERSION, "kind": "control_mode", **control}
+
+
+def topped_up(ctx: Context, provider: str, account: str | None = None) -> dict[str, Any]:
+    """The owner's "I've topped up" for a provider that ran out of credit: its ``credits_exhausted`` records become
+    available, so waiting tasks are released at the next reconcile pass and routing may pick it again.
+
+    ``provider`` is a tracker provider (``orchidctl capacity``). A T3 instance has two forms of record, the provider alias
+    ``t3-<instance>`` (what a parked task waits on) and the per-model ``t3/<instance>/<model>`` (what routing reads); a
+    top-up of either form (``t3-<instance>`` with or without an account, or ``t3`` with ``<instance>/<model>``) clears both
+    for that instance, so its waiting tasks are released and routing may pick it again. Nothing is probed: there is no
+    free way to check."""
+
+    from state.availability import AvailabilityStore
+
+    if not isinstance(provider, str) or not provider.strip():
+        raise CliError("invalid_provider", "provider must be non-empty", EXIT_INVALID)
+    store = AvailabilityStore(ctx.store)
+    changed = store.confirm_topped_up(provider, account)
+    instances: set[str] = set()
+    if provider.startswith("t3-"):
+        instances.add(provider[len("t3-"):])
+    elif provider == "t3":
+        instances.update(
+            record.account.split("/", 1)[0] for record in changed if "/" in record.account
+        )
+        if account is not None and "/" in account:
+            instances.add(account.split("/", 1)[0])
+    for instance in sorted(instances):
+        for record in store.list_records():
+            if record.provider == "t3" and record.account.startswith(f"{instance}/"):
+                changed += store.confirm_topped_up("t3", record.account)
+        if provider != f"t3-{instance}" or account is not None:
+            changed += store.confirm_topped_up(f"t3-{instance}")
+    return {
+        "schema_version": schema.SCHEMA_VERSION, "kind": "topped_up", "provider": provider,
+        "released": [f"{record.provider}/{record.account}" for record in changed],
+    }
 
 
 def provider_wait_tick(ctx: Context) -> dict[str, Any]:

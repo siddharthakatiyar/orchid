@@ -50,8 +50,11 @@ A task that hits a provider limit is parked by the supervisor in `PROVIDER_WAIT`
 spent). The limit is recorded in the **availability tracker** (a table, so it survives restarts): the provider's reset
 time as `retry_at` when the message or adapter named one (an absolute time, or "try again in 3 hours" resolved at
 observation time), and the **next probe time** (`retry_at` plus 1-3 minutes of jitter, drawn once and stored, so a restart
-neither re-rolls it nor probes earlier). With no reset hint the fallback is a bounded backoff, 30 s doubling to 15 min;
-exhausted credits poll at 15 min / 30 min / 1 h. The loop is level-triggered over that durable state and keeps no timer:
+neither re-rolls it nor probes earlier). With no reset hint the fallback is a bounded backoff, 30 s doubling to 15 min.
+Exhausted credits are polled (15 min / 30 min / 1 h) only through a free balance endpoint, or by a prober that explicitly
+opts in (`probes_exhausted_credits = True`, a probe that costs nothing); the default is never. The loop's prober has neither
+(its "probe" is a real attempt, which could spend money), so a task waiting on exhausted credits stays parked until the
+owner runs `orchidctl topped-up <provider>` ([T3_ENGINE.md](T3_ENGINE.md#credit-exhaustion)). The loop is level-triggered over that durable state and keeps no timer:
 
 1. **Before the next probe time nothing happens.** No supervisor is built, no provider is called, no probe is recorded
    (`AvailabilityStore.begin_probe` refuses structurally, so even a buggy caller cannot probe early).
@@ -164,8 +167,9 @@ service, and that choice belongs to the embedding host. A host passes its own `o
   in memory (it only shapes the burst after a reset, so losing it on restart is harmless).
 - **A `PROVIDER_WAIT` task with no recorded wait** (a route exhausted without a known limited provider) has no reset time to
   wait for; it is only bounded by `provider_wait_deadline`.
-- **Provider pins and constraints in a submission are stored but not consumed**: the engine is whatever `options_for`
-  returns for the project.
+- **Provider pins in a submission are stored but not consumed**: the engine is whatever `options_for` returns for the
+  project. Its constraints are consumed only by the T3 engine's ranked implementers (`allow_switch`, `allowed_providers`,
+  `allowed_models`, `denied_models`; [T3_ENGINE.md](T3_ENGINE.md#implementer-routing)).
 - Tasks run in the project's bare mirror (`<root>/mirrors/…`), where the supervisor creates worktrees and fast-forwards the
   default branch; **nothing is pushed to the origin**. A mirror only has `refs/remotes/origin/*`, so before the first dispatch
   the loop creates `refs/heads/<default_branch>` at the task's `base_sha`, and later moves it to a newer `base_sha` only as a

@@ -145,6 +145,12 @@ def build_parser() -> argparse.ArgumentParser:
                        help="seconds to wait for the task in flight on SIGTERM/Ctrl-C before exiting")
 
     commands.add_parser("provider-wait-tick", parents=[common], help="run one PROVIDER_WAIT reconcile pass")
+    topped = commands.add_parser(
+        "topped-up", parents=[common],
+        help="say a provider out of credit was topped up (t3-<instance> or a tracker provider); waiting tasks resume",
+    )
+    topped.add_argument("provider")
+    topped.add_argument("--account", help="only this account of the provider")
     return parser
 
 
@@ -426,6 +432,16 @@ def _cmd_tick(ctx: Context, args: argparse.Namespace) -> int:
     return service.EXIT_OK
 
 
+def _cmd_topped_up(ctx: Context, args: argparse.Namespace) -> int:
+    document = service.topped_up(ctx, args.provider, args.account)
+    if args.json:
+        _out(_dump(document))
+    else:
+        released = document["released"]
+        _out(f"available again: {', '.join(released)}" if released else f"{args.provider}: nothing was out of credit")
+    return service.EXIT_OK
+
+
 def _cmd_capacity(ctx: Context, args: argparse.Namespace) -> int:
     document = service.capacity_document(ctx)
     if args.json:
@@ -530,6 +546,7 @@ _COMMANDS: dict[str, Callable[[Context, argparse.Namespace], int]] = {
     "capacity": _cmd_capacity,
     "serve": _cmd_serve,
     "provider-wait-tick": _cmd_tick,
+    "topped-up": _cmd_topped_up,
 }
 
 
