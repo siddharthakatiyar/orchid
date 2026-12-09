@@ -129,6 +129,11 @@ A request the policy neither approves nor denies waits for the owner:
   that moment (the supervisor reads the durable standing policy on every decision, not the copy it was built with), so
   an answer queued between a read and the write, or a policy tightened after the supervisor started, cannot bypass it; the
   update itself is a compare-and-set on the row it judged.
+- **A policy decision is re-made when it is recorded.** The gate decides with the policy it read, then re-decides inside
+  the write transaction that records the amendment, against the standing policy read at that moment and the task's
+  amendments as stored (caps included). A `never` path, a lower cap or a removed `auto_approve` rule that lands in between
+  is what counts: the amendment is recorded `denied` or waits for the owner, never auto-approved under the old policy; a
+  feature switched off in between denies it (`void:scope_amendment_disabled`).
 - **The approval is bound to the candidate commit.** If the worktree's `HEAD` is no longer the `candidate_sha` the
   amendment was recorded for (an empty commit, anything), the amendment is denied (`decided_by: policy`, rule
   `void:candidate_drift`) instead of widening, answered or not, and the task blocks; it is never left in `SELF_TEST`.
@@ -143,7 +148,8 @@ A request the policy neither approves nor denies waits for the owner:
   recovery (`orchidctl recover`, run by `serve --loop` at start) looks at every waiting gate: one whose candidate did not
   survive (the worktree moved, `void:candidate_drift`, or is gone, `void:candidate_unavailable`) is denied, and the next
   pass blocks the task instead of leaving it waiting on an answer that could never be applied. Recovery never applies a
-  queued answer itself; the supervisor does, with the checks above.
+  queued answer itself; the supervisor does, with the checks above. A closed gate is a change: `orchidctl recover --json`
+  lists it as `scope_amendment_closed` and reports `changed: true`.
 - **Approval** widens the task's effective `owned_files` durably and the gate runs with it: review, integration, `DONE`.
   **Rejection blocks** the task with `scope_amendment_denied: <paths> (owner)`; the owner then decides: `retry` (a new
   attempt, which is told what was denied and approved, and may ask again, narrower) or `revise` with feedback. The other
@@ -156,7 +162,9 @@ A **policy denial** (`never`, prohibited, frozen, a cap) blocks the same way, im
 reason (`scope_amendment_denied: .github/workflows/ci.yml (policy never:.github/*)`). The retry budget is not spent.
 
 **Idempotency.** `approve` uses the action ledger: the same `idempotency_key` and body replays the stored receipt
-(`pending`, later `applied`) and writes nothing; the same key with another body is `409 idempotency_conflict`; another key
+(`pending`, later `applied`) and writes nothing. `applied` means the owner's answer itself decided the gate; when the
+supervisor closed it first (a void, a policy rule, recovery), the replay is `accepted: false`, `status: "refused"` with the
+closing rule, for a rejection too (the amendment is denied, but not by the owner); the same key with another body is `409 idempotency_conflict`; another key
 after the answer was queued or applied is refused. Creating the amendment is idempotent per `(task, execution)`; blocking uses
 the same version-keyed `BLOCK_TASK` action as every other block. A crash after the amendment is recorded, after a denial is
 recorded, or between the owner's answer and the supervisor's pass resumes from the row: one amendment, one request event, one

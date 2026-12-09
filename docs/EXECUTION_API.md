@@ -122,7 +122,7 @@ reconciles.**
   supervisor applies it at the top of its next pass: `approve` widens the task's effective `owned_files` durably and the gate
   runs; `reject` moves the task to `BLOCKED` (`scope_amendment_denied: ... (owner)`). The same key then reports `applied`.
 - Refused (`accepted: false`, `409`, nothing recorded): the gate is not this task's or unknown (a gate id is ASCII digits only), already decided, already
-  answered, or the task is no longer in `SELF_TEST`. An answer queued earlier that the supervisor can no longer honour (the task was cancelled, the feature was switched off, or the current policy now denies the path) is replayed as `accepted: false`, `status: "refused"`, never `applied`.
+  answered, or the task is no longer in `SELF_TEST`. An answer queued earlier that the supervisor can no longer honour (the task was cancelled, the feature was switched off, or the current policy now denies the path) is replayed as `accepted: false`, `status: "refused"`, never `applied`. So is a rejection the supervisor overtook by closing the gate itself (a void or start-up recovery): the reason names the closing rule, not the owner.
 - Replay: the same key and body returns the same receipt and writes nothing; the same key with another body is
   `409 idempotency_conflict`.
 - Events: `scope_amendment_requested`, `approval_required` (with `reason_code: "scope_amendment_required"`),

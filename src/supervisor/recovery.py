@@ -88,7 +88,9 @@ class RecoveryReport:
 
     @property
     def changed(self) -> bool:
-        return any(item.to_state != item.from_state for item in self.tasks) or any(
+        return any(
+            item.to_state != item.from_state or item.action == "scope_amendment_closed" for item in self.tasks
+        ) or any(
             item.action in {"retired", "retained", "already_gone"} for item in self.worktrees
         )
 

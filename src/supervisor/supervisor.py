@@ -1037,9 +1037,32 @@ class TruthSliceSupervisor:
             requested = list(outside) if policy.implicit_requests else matched
             if not requested:
                 return None  # nothing to amend (or implicit requests are off): the scope check judges the candidate
-            existing = self.store.list_scope_amendments(task_id)
+            def judge(current: ScopeAmendmentPolicy, earlier: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+                approved = {path for row in earlier if row["status"] == "approved" for path in row["paths"]}
+                decided = decide_scope_amendment(
+                    current, task, requested, amendments_so_far=len(earlier), approved_paths_so_far=len(approved),
+                )
+                owner = decided.outcome == "owner"
+                return {"outcome": "pending" if owner else decided.outcome, "decided_by": None if owner else "policy",
+                        "rule": decided.rule, "decision_reason": decided.reason, "path_decisions": decided.per_path()}
+
+            def recheck(earlier: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+                # Runs inside the write transaction that records the amendment: the policy may have been tightened or
+                # switched off since the decision below, and an auto-approval must not land under the old one.
+                try:
+                    current = self._scope_policy()
+                except Exception:  # a policy that cannot be read is never an approval
+                    current, rule = None, "void:scope_policy_unreadable"
+                else:
+                    rule = "void:scope_amendment_disabled"
+                if current is None:
+                    return {"outcome": "denied", "decided_by": "policy", "rule": rule,
+                            "decision_reason": "the scope amendment policy changed before the decision was recorded",
+                            "path_decisions": {}}
+                return judge(current, earlier)
+
             decision = decide_scope_amendment(
-                policy, task, requested, amendments_so_far=len(existing),
+                policy, task, requested, amendments_so_far=len(self.store.list_scope_amendments(task_id)),
                 approved_paths_so_far=len(self.store.approved_amendment_paths(task_id)),
             )
             amendment, _ = self.store.create_scope_amendment(
@@ -1048,7 +1071,7 @@ class TruthSliceSupervisor:
                 reason=asked["reason"] if asked else "the candidate edits files outside owned_files",
                 outcome="pending" if decision.outcome == "owner" else decision.outcome,
                 decided_by=None if decision.outcome == "owner" else "policy", rule=decision.rule,
-                decision_reason=decision.reason, path_decisions=decision.per_path(),
+                decision_reason=decision.reason, path_decisions=decision.per_path(), recheck=recheck,
             )
             if amendment is None:
                 # The task left SELF_TEST while the gate decided (stop_all, an operator): nothing was recorded, and

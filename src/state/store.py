@@ -2340,13 +2340,20 @@ class StateStore:
         self, task_id: str, *, execution_id: str, candidate_sha: str | None, source: str, paths: Sequence[str],
         unmatched: Sequence[str], reason: str | None, outcome: str, decided_by: str | None, rule: str | None,
         decision_reason: str, path_decisions: Mapping[str, Any],
+        recheck: Callable[[Sequence[Mapping[str, Any]]], Mapping[str, Any]] | None = None,
     ) -> tuple[dict[str, Any] | None, bool]:
         """Record one amendment of a candidate and its decision (``outcome``: ``approved``, ``denied`` or ``pending``)
         with its events, in one transaction. Idempotent per ``(task, execution)``: a repeat after a restart returns the
         stored row and writes nothing (``created`` False). A pending one also announces ``approval_required``.
 
         ``(None, False)`` when the task is no longer in ``SELF_TEST`` (it was stopped or moved while the gate decided):
-        nothing is recorded, so no gate is opened that nobody could close."""
+        nothing is recorded, so no gate is opened that nobody could close.
+
+        ``recheck(earlier_rows)``, when given, re-decides the request **inside the write transaction that records it**,
+        against the current standing policy and the task's amendments as stored at that moment (``earlier_rows``), so a
+        policy tightened or switched off between the caller's decision and this commit cannot let an auto-approval
+        land. It returns the decision to record (``outcome``, ``decided_by``, ``rule``, ``decision_reason``,
+        ``path_decisions``), which replaces the caller's."""
 
         if outcome not in {"approved", "denied", "pending"} or source not in {"explicit", "implicit"}:
             raise ValidationError("invalid scope amendment")
@@ -2363,6 +2370,15 @@ class StateStore:
             if self._parse_state(task["state"]) is not TaskState.SELF_TEST:
                 # The task left the gate while it was deciding (stop_all, an operator): open nothing, announce nothing.
                 return None, False
+            nonlocal outcome, decided_by, rule, decision_reason, path_decisions
+            if recheck is not None:
+                earlier = [self._amendment(item) for item in conn.execute(
+                    "SELECT * FROM scope_amendments WHERE task_id = ? ORDER BY id", (task_id,))]
+                current = recheck(earlier)
+                if current["outcome"] not in {"approved", "denied", "pending"}:
+                    raise ValidationError("invalid scope amendment")
+                outcome, decided_by, rule = current["outcome"], current["decided_by"], current["rule"]
+                decision_reason, path_decisions = current["decision_reason"], current["path_decisions"]
             now = _utc_now()
             decided = outcome != "pending"
             cursor = conn.execute(
@@ -2457,20 +2473,29 @@ class StateStore:
             conn.close()
 
     def _amendment_receipt(self, task_state: str, row: Mapping[str, Any], event_sequence: int) -> dict[str, Any]:
-        """The receipt of the owner's queued answer. ``applied`` only when the amendment ended as the owner asked: an
-        approval the supervisor could not honour (the task was cancelled or left SELF_TEST, the feature was switched off,
-        or the current policy now denies the path) is ``refused``, never ``applied``: it widened nothing."""
+        """The receipt of the owner's queued answer. ``applied`` only when the owner's answer itself decided the amendment
+        (``decided_by: operator``): an approval the supervisor could not honour (the task was cancelled or left
+        SELF_TEST, the feature was switched off, or the current policy now denies the path) is ``refused``, never
+        ``applied``: it widened nothing. A rejection overtaken by the supervisor closing the gate first (a void, a policy
+        rule, recovery) is ``refused`` too, with the rule that closed it: the amendment is denied, but not by the
+        owner."""
 
         if row["status"] == "pending":
             return {"accepted": True, "status": "pending", "state": task_state,
                     "reason": "decision queued; the supervisor will apply it", "event_sequence": event_sequence}
         wanted = "approved" if row["owner_decision"] == "approve" else "denied"
-        if row["status"] == wanted:
+        if row["status"] == wanted and row["decided_by"] == "operator":
             return {"accepted": True, "status": "applied", "state": task_state,
                     "reason": f"scope amendment {row['id']} {wanted} by the owner", "event_sequence": event_sequence}
         why = str(row["decision_rule"] or row["decision_reason"] or "no longer applicable")
-        return {"accepted": False, "status": "refused", "state": task_state,
-                "reason": f"scope amendment {row['id']} was not approved: the owner's approval was not applied ({why})"[:2000],
+        if wanted == "denied":
+            # The gate was closed by the supervisor (policy, a void or recovery) before the owner's rejection was
+            # applied: the amendment is denied, but not by the owner, and the receipt says so.
+            reason = (f"scope amendment {row['id']} was {row['status']} by the supervisor ({why}) before the owner's"
+                      " rejection was applied")
+        else:
+            reason = f"scope amendment {row['id']} was not approved: the owner's approval was not applied ({why})"
+        return {"accepted": False, "status": "refused", "state": task_state, "reason": reason[:2000],
                 "event_sequence": event_sequence}
 
     def request_scope_amendment_decision(

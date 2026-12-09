@@ -1157,3 +1157,101 @@ def test_recovery_never_applies_a_queued_approval_itself(rig: Rig) -> None:
     assert row["status"] == "pending" and row["owner_decision"] == "approve"  # the supervisor applies it, with its checks
     assert loop(rig, fresh).tick() == 1 and state(fresh)["state"] == "DONE"
     assert [e["payload"]["amendment_id"] for e in events(fresh, "scope_amendment_approved")] == [row["id"]]
+
+
+# --- R4. review round 4 --------------------------------------------------------------------------------------------------
+def _policy_changes_after_the_first_decision(rig: Rig, monkeypatch: pytest.MonkeyPatch, change: Any) -> list[str]:
+    """The gate decides under the old policy; ``change`` lands before its write transaction records the decision."""
+
+    import supervisor.supervisor as module
+
+    real = module.decide_scope_amendment
+    outcomes: list[str] = []
+
+    def tightened_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        verdict = real(*args, **kwargs)
+        outcomes.append(verdict.outcome)
+        if len(outcomes) == 1:
+            change()
+        return verdict
+
+    monkeypatch.setattr(module, "decide_scope_amendment", tightened_meanwhile)
+    return outcomes
+
+
+def test_an_auto_approval_is_re_decided_when_the_policy_tightens_before_it_is_recorded(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy(rig, auto_approve=["@docs"])
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    outcomes = _policy_changes_after_the_first_decision(
+        rig, monkeypatch, lambda: policy(rig, auto_approve=["@docs"], never=["docs/*"]))
+    loop(rig).tick()
+    monkeypatch.undo()
+    assert outcomes[0] == "approved"  # the old policy would have approved it
+    (row,) = amendment_rows(rig.ctx)
+    assert row["status"] == "denied" and row["decided_by"] == "policy" and row["decision_rule"] == "never:docs/*"
+    assert rig.ctx.store.approved_amendment_paths(TASK) == [] and events(rig.ctx, "scope_amendment_approved") == []
+    task = state(rig.ctx)
+    assert task["state"] == "BLOCKED" and "scope_amendment_denied" in task["state_reason"] and integrated(rig) == set()
+
+
+def test_an_auto_approval_is_not_recorded_when_the_feature_is_switched_off_before_it_is(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    command = shlex.join(rig.fixture.ticket["required_tests"][0]["command"])
+    policy(rig, auto_approve=["@docs"])
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    _policy_changes_after_the_first_decision(rig, monkeypatch, lambda: service.policy_set(rig.ctx, PROJECT, {
+        "allowed_engines": ["codex_cli"], "allowed_providers": ["openai_primary"], "test_commands": [command],
+        "max_runtime_seconds": 1800}))
+    loop(rig).tick()
+    monkeypatch.undo()
+    (row,) = amendment_rows(rig.ctx)
+    assert row["status"] == "denied" and row["decision_rule"] == "void:scope_amendment_disabled"
+    assert rig.ctx.store.approved_amendment_paths(TASK) == [] and state(rig.ctx)["state"] != "DONE"
+
+
+def test_a_tightened_policy_sends_an_auto_approval_to_the_owner_instead(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy(rig, auto_approve=["@docs"])
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    _policy_changes_after_the_first_decision(rig, monkeypatch, lambda: policy(rig))  # no auto_approve any more
+    loop(rig).tick()
+    monkeypatch.undo()
+    (row,) = amendment_rows(rig.ctx)
+    assert row["status"] == "pending" and row["decided_by"] is None
+    assert state(rig.ctx)["state"] == "SELF_TEST" and gate_of(rig.ctx) == f"scope_amendment:{row['id']}"
+    assert rig.ctx.store.approved_amendment_paths(TASK) == []
+
+
+def test_recovery_reports_a_closed_gate_as_a_change(rig: Rig) -> None:
+    policy(rig)
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    loop(rig).tick()
+    _git(_worktree_of(rig.ctx), "commit", "-q", "--allow-empty", "-m", "moved while the supervisor was down")
+    report = service.recover(service.open_context(rig.root))
+    assert [item["action"] for item in report["tasks"]] == ["scope_amendment_closed"]
+    assert report["changed"] is True
+
+
+def test_replaying_a_rejection_overtaken_by_the_supervisor_reports_the_real_outcome(rig: Rig) -> None:
+    policy(rig)
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    loop(rig).tick()
+    gate = gate_of(rig.ctx)
+    assert decision(rig.ctx, gate, "reject", key="r-1")["status"] == "pending"
+    _git(_worktree_of(rig.ctx), "commit", "-q", "--allow-empty", "-m", "moved while the supervisor was down")
+    fresh = service.open_context(rig.root)
+    service.recover(fresh)  # recovery closes the gate before the supervisor applies the owner's rejection
+    (row,) = amendment_rows(fresh)
+    assert row["status"] == "denied" and row["decided_by"] == "policy"
+    replay = decision(fresh, gate, "reject", key="r-1")
+    assert replay["accepted"] is False and replay["status"] == "refused"
+    assert "by the owner" not in replay["reason"] and "void:candidate_drift" in replay["reason"]
