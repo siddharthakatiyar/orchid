@@ -116,7 +116,7 @@ class IndependentReviewContinuation(RestrictedCandidateExecution):
             'account':account,'account_status_sha256':digest(status),'view':view_identity(source),
             'prompt_sha256':sha256(prompt_bytes).hexdigest(),'qualification_path':str(self.qualification),
             'qualification_sha256':qualification_sha,'worktree':str(worker.worktree_path),'branch':worker.branch,
-            'output_path':str(worker.worktree_path/task['required_report']['relative_path']),
+            'output_path':str(supervisor.review_report_path(execution_id)),
             'owner_authority_sha256':sha256(self.owner_authority.read_bytes()).hexdigest()}
         if continuation is not None:
             binding['continuation_id'] = continuation['idempotency_key']

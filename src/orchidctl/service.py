@@ -131,14 +131,19 @@ def open_context(root: str | Path | None = None, db: str | Path | None = None) -
 # --- recover --------------------------------------------------------------------------------
 
 
-def recover(ctx: Context, log_roots: list[str] | None = None) -> dict[str, Any]:
-    """``orchidctl recover``: reconcile durable state with what survived a reboot or crash."""
+def recover(ctx: Context, log_roots: list[str] | None = None, *, remote_run_prober: Any = None) -> dict[str, Any]:
+    """``orchidctl recover``: reconcile durable state with what survived a reboot or crash.
+
+    ``remote_run_prober`` (the T3 engine's, under ``serve --t3-config``) confirms remote workers stopped; without it a
+    task with an unconfirmed remote run is blocked with its checkout kept."""
 
     from supervisor.recovery import RecoveryBusyError, recover_after_restart
 
     roots = [Path(item) for item in (log_roots or [])] or [ctx.root / "journals", ctx.root / "logs"]
     try:
-        report = recover_after_restart(ctx.store, log_roots=roots, boot_marker=ctx.root / "state" / "boot.json")
+        report = recover_after_restart(
+            ctx.store, log_roots=roots, boot_marker=ctx.root / "state" / "boot.json", remote_run_prober=remote_run_prober
+        )
     except RecoveryBusyError as error:
         raise CliError("supervisor_running", str(error), EXIT_REFUSED) from None
     return report.to_json()
@@ -195,10 +200,11 @@ def build_supervisor(
 ) -> Any:
     """The one place a supervisor is constructed for a service-managed project.
 
-    It carries the project's policy-selected ``context_provider``; every other option (``configured_execution``,
-    plans, limits ...) is passed through unchanged. The API never calls this: it only writes intake.
+    The project policy supplies the context provider, budget guard and integration override. Engine options
+    are passed through unchanged. The API writes intake and leaves supervisor construction to the loop.
     """
 
+    from policy import PolicyStore
     from supervisor.supervisor import TruthSliceSupervisor
 
     if "context_provider" in options:
@@ -207,6 +213,9 @@ def build_supervisor(
         raise ValueError("the budget guard comes from the project's standing policy, not from the caller")
     if "scope_amendment_policy" in options or "scope_amendment_policy_source" in options:
         raise ValueError("the scope-amendment policy comes from the project's standing policy, not from the caller")
+    if "integration_mode" in options:
+        raise ValueError("integration_mode comes from project configuration, not from the caller")
+    policy = PolicyStore(ctx.store).get(project_id)
     return TruthSliceSupervisor(
         ctx.store,
         repo_path,
@@ -214,6 +223,7 @@ def build_supervisor(
         context_provider=context_provider_for(ctx, project_id),
         budget_guard=budget_guard_for(ctx, project_id),
         scope_amendment_policy_source=scope_amendment_policy_source_for(ctx, project_id),
+        integration_mode=None if policy is None else policy.policy.integration_mode,
         project_id=project_id,
         **options,
     )
@@ -578,9 +588,10 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
         target = event["to_state"]
         if target == "DONE":
             contract_type, payload = "done", {"summary": reason or "task completed"}
-            integration = ctx.store.get_integration_result(event["task_id"])
-            if integration and integration.get("integrated_sha") and _GIT_OID_RE.fullmatch(integration["integrated_sha"]):
-                payload["integrated_sha"] = integration["integrated_sha"]
+            if details.get("integration_mode") != "pull_request":
+                integration = ctx.store.get_integration_result(event["task_id"])
+                if integration and integration.get("integrated_sha") and _GIT_OID_RE.fullmatch(integration["integrated_sha"]):
+                    payload["integrated_sha"] = integration["integrated_sha"]
         elif target in {"BLOCKED", "ESCALATED", "PROVIDER_WAIT"}:
             contract_type, payload = "blocked", {"reason": reason or target.lower()}
             if target == "PROVIDER_WAIT":
@@ -626,6 +637,13 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
         payload = {"gate": details["gate"], "summary": details["summary"], "decisions": list(details.get("decisions", ["approve", "reject"]))}
         if isinstance(details.get("reason_code"), str):
             payload["reason_code"] = details["reason_code"]
+    elif kind in {"reviewer_selected", "reviewer_fallover", "reviewer_unavailable"} and isinstance(reason, str):
+        # The reviewer chain (supervisor.review_fallback): which reviewer took the step, a fallover after a usage limit,
+        # and the independence downgrade of a same-model last resort, as a REVIEW -> REVIEW change with its reason.
+        contract_type = "state_changed"
+        payload = {"from": "REVIEW", "to": "REVIEW", "reason": reason}
+    elif kind in {"pr_opened", "pr_updated"}:
+        contract_type, payload = kind, dict(details)
     elif kind == "artifact_recorded":
         # Only artifacts with a content hash and a known size are announced; the rest stay internal.
         artifact_kind = _ARTIFACT_KINDS.get(details.get("artifact_kind"))

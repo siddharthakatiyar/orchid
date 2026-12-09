@@ -34,6 +34,7 @@ from .schema import (
     ModelConfig,
     ModelEconomics,
     ModelLimits,
+    IntegrationMode,
     ProjectPolicy,
     ProjectsConfig,
     ProviderConfig,
@@ -375,9 +376,11 @@ def _models(value: Any, path: str) -> dict[str, ModelConfig]:
 
 
 def _project_policy(value: Any, path: str) -> ProjectPolicy:
-    value = _mapping(value, path, {"provider_allowlist", "required_capabilities_by_role"})
+    value = _mapping(value, path, {"provider_allowlist", "required_capabilities_by_role"},
+                     {"integration_mode"})
     role_caps_raw = _mapping(value["required_capabilities_by_role"], f"{path}.required_capabilities_by_role", set(), set(value["required_capabilities_by_role"]) if isinstance(value["required_capabilities_by_role"], Mapping) else set())
     return ProjectPolicy(
+        integration_mode=_enum(IntegrationMode, value.get("integration_mode", "local_ff"), f"{path}.integration_mode"),
         provider_allowlist=frozenset(_unique_strings(value["provider_allowlist"], f"{path}.provider_allowlist", aliases=True)),
         required_capabilities_by_role={
             _enum(LogicalRole, role, f"{path}.required_capabilities_by_role.{role}"): _enum_set(Capability, caps, f"{path}.required_capabilities_by_role.{role}")
@@ -394,7 +397,10 @@ def _projects(value: Any, path: str) -> ProjectsConfig:
         if not isinstance(project_id, str) or _PROJECT_PATTERN.fullmatch(project_id) is None:
             _error("CFG_PROJECT_ID", f"{path}.entries", "invalid project identifier")
         entries[project_id] = _project_policy(raw, f"{path}.entries.{project_id}")
-    return ProjectsConfig(defaults=_project_policy(value["defaults"], f"{path}.defaults"), entries=entries)
+    defaults = _project_policy(value["defaults"], f"{path}.defaults")
+    if defaults.integration_mode is IntegrationMode.PULL_REQUEST:
+        _error("CFG_ENUM", f"{path}.defaults.integration_mode", "pull_request must be enabled per project")
+    return ProjectsConfig(defaults=defaults, entries=entries)
 
 
 def _reviewer_policy(value: Any, path: str) -> ReviewerIndependencePolicy:

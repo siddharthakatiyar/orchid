@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import shlex
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -173,7 +174,9 @@ def test_runtime_mode_mismatch_aborts_before_any_work(tmp_path, mode):
         raw = adapter_for(server, tmp_path).invoke_raw(request, CancellationToken())
         thread = server.threads["thread-1"]
         assert thread.dispatched == []  # the prompt was never sent
-        assert len(thread.interrupts) == 1  # and the thread was told to stop
+        # Nothing runs on the thread, so there is no run an interrupt could name (``runId`` is required since 0.1.15):
+        # the stop is confirmed from a fresh snapshot instead, and no malformed interrupt is ever sent.
+        assert thread.interrupts_refused == [] and None in thread.subscriptions
     assert raw.adapter_status is AdapterStatus.MISCONFIGURED and raw.safe_error_code == "t3_runtime_mode_mismatch"
 
 
@@ -309,33 +312,69 @@ def test_usage_limit_maps_to_a_limit_signal_and_the_t3_availability_key(tmp_path
 
 
 # -- restart and idempotency --------------------------------------------------------------------
-def test_restart_mid_thread_resumes_from_the_stored_sequence(tmp_path):
-    request = request_for(tmp_path / "wt")
-    asks = [("req-1", "command", {"command": "pytest -q"})]
-
+def _drop_once_script(request):
     async def script(thread, _message):
         await thread.wait_resubscribe()                              # the first attempt subscribes
         await thread.run_started()                                   # seq 1
         await thread.turn_usage("turn-1", inputTokens=100, cachedInputTokens=90, outputTokens=5)  # seq 2
         await asyncio.sleep(0.3)                                     # let the client persist its cursor
-        await thread.drop_connections()                              # the orchestrator "crashes" here
+        await thread.drop_connections()                              # the connection is lost here
         await thread.wait_resubscribe()
-        await thread.ask("req-1", "command", command="pytest -q")    # seq 3, after the restart
+        await thread.ask("req-1", "command", command="pytest -q")    # seq 3, after the reconnect
         await thread.wait_decision("req-1")
         await thread.turn_usage("turn-2", inputTokens=50, outputTokens=5)
         await thread.finish(report(request))
 
+    return script
+
+
+def test_a_dropped_subscription_resumes_the_same_attempt_from_a_fresh_snapshot(tmp_path):
+    request = request_for(tmp_path / "wt")
     store, project = set_policy(tmp_path)
-    with FakeT3Server(script) as server:
+    with FakeT3Server(_drop_once_script(request)) as server:
+        raw = adapter_for(server, tmp_path, authorizer=gate_factory(store, project)).invoke_raw(request, CancellationToken())
+        thread = server.threads["thread-1"]
+        assert raw.adapter_status is AdapterStatus.COMPLETED
+        # Every subscription starts from a full snapshot (a replay from a cursor is only part of the thread: PR #25 review).
+        assert thread.subscriptions == [None, None, None]  # before the drop, after it, and the second read confirming the end
+        assert len(thread.dispatched) == 1 and thread.interrupts == []
+        assert thread.decisions == {"req-1": "accept"}
+    assert raw.native_usage.input_tokens == 150
+
+
+def test_restart_mid_thread_resumes_the_same_thread(tmp_path, monkeypatch):
+    """The connection is lost and cannot be re-established: the attempt is UNCERTAIN (the thread may still run), not a
+    clean failure; a later attempt with the same id follows the same thread again (from a full snapshot) without re-sending
+    the prompt."""
+
+    import providers.t3_adapter as t3_adapter_module
+    from providers.t3_client import T3Client, T3Error
+
+    request = request_for(tmp_path / "wt")
+    store, project = set_policy(tmp_path)
+    monkeypatch.setattr(t3_adapter_module, "_MAX_RECONNECTS", 2)
+    monkeypatch.setattr(t3_adapter_module, "STOP_CONFIRM_SECONDS", 2.0)
+    real_enter = T3Client.__aenter__
+    opened = []
+
+    async def first_connection_only(self):
+        if opened:
+            raise T3Error("t3_unreachable")
+        opened.append(1)
+        return await real_enter(self)
+
+    with FakeT3Server(_drop_once_script(request)) as server:
+        monkeypatch.setattr(T3Client, "__aenter__", first_connection_only)
         first = adapter_for(server, tmp_path, authorizer=gate_factory(store, project)).invoke_raw(request, CancellationToken())
-        assert first.adapter_status is AdapterStatus.PROCESS_FAILED and first.safe_error_code == "t3_connection_closed"
+        assert first.adapter_status is AdapterStatus.UNCERTAIN and first.safe_error_code == "t3_thread_may_be_running"
         saved = json.loads((tmp_path / "t3-state" / "exec-1.json").read_text())
         assert saved["thread_id"] == "thread-1" and saved["sequence"] >= 2
 
+        monkeypatch.setattr(T3Client, "__aenter__", real_enter)
         second = adapter_for(server, tmp_path, authorizer=gate_factory(store, project)).invoke_raw(request, CancellationToken())
         thread = server.threads["thread-1"]
         assert second.adapter_status is AdapterStatus.COMPLETED
-        assert thread.subscriptions[0] is None and thread.subscriptions[1] == saved["sequence"]
+        assert all(after is None for after in thread.subscriptions)  # never a partial replay from the stored cursor
         assert len(thread.dispatched) == 1  # the prompt is never re-sent
         assert thread.decisions == {"req-1": "accept"}
     assert second.native_usage.input_tokens == 150  # turn-1 usage survived the restart
@@ -483,3 +522,50 @@ def test_usage_limit_parks_the_task_in_provider_wait_with_the_reset_time(tmp_pat
     keys = {record.key: record for record in tracker.list_records()}
     t3_keys = [key for key in keys if key.startswith("t3/")]
     assert len(t3_keys) == 1 and keys[t3_keys[0]].retry_at == reset
+
+
+
+def test_a_codex_style_shell_wrapper_is_judged_by_its_inner_command(tmp_path):
+    """Codex runs commands as ``/bin/bash -lc '<cmd>'``. A plain wrapper whose command is literal words is judged by those
+    words; anything the shell could expand or split differently is never unwrapped."""
+
+    from providers.t3_approvals import wrapped_inner
+
+    w = lambda text: wrapped_inner(tuple(shlex.split(text)))
+    assert w("/bin/bash -lc 'git status --short --branch'") == ("git", "status", "--short", "--branch")
+    assert wrapped_inner(("/bin/sh", "-lc", "python3 -m pytest -q")) == ("python3", "-m", "pytest", "-q")
+    assert wrapped_inner(("/bin/zsh", "-lc", "git status")) is None  # zsh: =word expansion, aliases under -lc
+    assert w("bash -c 'ls src/app.py'") == ("ls", "src/app.py")
+    assert w("sh -c 'git diff HEAD~1'") is None  # ~ is shell syntax
+    for expands in ("ls *.py", "ls src/?", "ls [ab]", "echo {a,b}", "cat ~/x", "git status # x", "git status\r",
+                    "git  status", " git status", "git status ", "git 'status'", 'git "status"', "git\\ status",
+                    "git status\tx", "echo !1", "echo $HOME", "", "printf %s x", "kill %1",
+                    "FOO=1 git status", "git status =echo", "=git status", "-x git", "+x git",
+                    "time -p exec /bin/echo marker", "exec git status", "eval git status", "command git status",
+                    "builtin echo x", "coproc git status", "source x", ". x", "echo hi", "chdir /tmp"):
+        assert wrapped_inner(("/bin/bash", "-lc", expands)) is None, repr(expands)
+    for not_wrapper in (("/tmp/bash", "-lc", "git status"), ("python3", "-c", "git status"),
+                        ("/bin/bash", "-x", "-c", "git status"), ("/bin/bash", "-lc", "git status", "extra"),
+                        ("/bin/bash", "-i", "git status"), ("bash", "-lc", "bash -c ls")):
+        assert wrapped_inner(not_wrapper) is None, not_wrapper
+
+    worktree = tmp_path / "wt"
+    store, project = set_policy(tmp_path, allowed_commands=["git status", "show-args a.txt"])
+    gate = PolicyApprovalGate(store, project, engine_alias="t3_engine", provider_alias="t3-claude", worktree=worktree)
+    # the shape Codex requests arrive in: the command is the command_execution item's input string, which approval_prompt
+    # returns as the prompt; the request itself carries no command
+    codex = lambda command: gate.decide(build_query({"id": "r", "kind": "command"}, None, ("command", command)))
+    assert codex("/bin/bash -lc 'git status --short --branch'") == ApprovalVerdict(True, "standing_policy")
+    assert codex("/bin/bash -lc 'pytest -q'").accept
+    assert not codex("/bin/bash -lc 'rm -rf src'").accept
+    assert not codex("/bin/bash -lc 'show-args *.txt'").accept  # bash would expand it to arguments not judged
+    assert not codex("/bin/bash -lc 'git status && rm -rf src'").accept
+    assert not codex("/tmp/bash -lc 'git status'").accept
+    # the prompt alone (cwd line included) is still unreadable, as before
+    prompt_only = gate.decide(build_query({"id": "r", "kind": "command"}, None,
+                                          ("command", f"/bin/bash -lc 'git status'\ncwd {worktree}")))
+    assert prompt_only == ApprovalVerdict(False, "command_unreadable")
+    # a rule that names the wrapper itself keeps working
+    store2, project2 = set_policy(tmp_path / "p2", allowed_commands=["/bin/bash -c 'git status'"])
+    gate2 = PolicyApprovalGate(store2, project2, engine_alias="t3_engine", provider_alias="t3-claude", worktree=worktree)
+    assert gate2.decide(build_query({"id": "r", "kind": "command", "command": "/bin/bash -c 'git status'"})).accept

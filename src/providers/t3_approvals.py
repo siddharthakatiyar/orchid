@@ -9,6 +9,7 @@ never presents a per-call grant, because no human is in this loop.
 from __future__ import annotations
 
 import fnmatch
+import re
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -29,6 +30,9 @@ class ApprovalQuery:
     kind: str
     command: tuple[str, ...] | None = None
     paths: tuple[str, ...] = ()
+    # When ``command`` is a plain shell wrapper (``/bin/bash -lc 'git status'``), the inner command's argv; judged only if
+    # ``command`` itself is not allowed. See ``wrapped_inner``.
+    inner: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +81,51 @@ def _argv(raw: Any) -> tuple[str, ...] | None:
     return ()
 
 
+_WRAPPER_SHELLS = frozenset({"bash", "sh", "dash"})  # not zsh: it expands =word, and loads aliases in -lc
+_WRAPPER_DIRS = ("", "/bin/", "/usr/bin/")
+_WRAPPER_FLAGS = frozenset({"-c", "-lc"})
+# Words a shell passes through unchanged: no globs (* ? [), braces, tilde, comments, quotes, backslashes, history (!),
+# variables, job specs (%), whitespace other than single spaces. For such a string, shlex.split and the shell yield the
+# same argv, given the first-word rules in ``wrapped_inner``.
+# Shell reserved words and builtins (bash 5 and dash): as the first word inside a wrapper they run with shell
+# semantics (``time -p exec ...`` runs the exec builtin), unlike the same words as a plain argv. Never unwrapped.
+_SHELL_WORDS = frozenset("""
+    ! . : [ [[ ]] { } alias bg bind break builtin caller case cd chdir command compgen complete compopt continue coproc declare
+    dirs disown do done echo elif else enable esac eval exec exit export false fc fg fi for function getopts hash help
+    history if in jobs kill let local logout mapfile popd printf pushd pwd read readarray readonly return select set shift
+    shopt source suspend test then time times trap true type typeset ulimit umask unalias unset until wait while
+""".split())
+_LITERAL_COMMAND = re.compile(r"[A-Za-z0-9_./:@+,=-]+(?: [A-Za-z0-9_./:@+,=-]+)*")
+
+
+def wrapped_inner(argv: tuple[str, ...] | None) -> tuple[str, ...] | None:
+    """The argv of a plain ``<shell> -c|-lc '<command>'`` wrapper's command, or None.
+
+    Codex runs every command as ``/bin/bash -lc '<command>'``, so a policy prefix like ``git status`` never matches the
+    wrapper itself. Unwrapped only when: exactly three words; a known shell (bash, sh, dash), bare or in /bin or /usr/bin; flag ``-c`` or
+    ``-lc``; and the command is literal words (``_LITERAL_COMMAND``), so the shell runs exactly the argv judged. ``-lc``
+    makes a login shell, which first reads the system and the worker user's profile files; those are the host's own
+    configuration (outside any worktree, so never writable through a file-change approval) and are accepted as such."""
+
+    if not argv or len(argv) != 3 or argv[1] not in _WRAPPER_FLAGS:
+        return None
+    if not any(argv[0].startswith(d) and argv[0][len(d):] in _WRAPPER_SHELLS for d in _WRAPPER_DIRS):
+        return None
+    if not _LITERAL_COMMAND.fullmatch(argv[2]):
+        return None
+    inner = tuple(argv[2].split(" "))
+    first = inner[0]
+    if "=" in first or first[0] in "-+":
+        return None  # a leading NAME=value is an environment assignment, a leading -/+ a shell option: not the argv judged
+    if any(word.startswith("=") for word in inner):
+        return None
+    if first in _SHELL_WORDS:
+        return None  # a reserved word or builtin runs with shell semantics, not as the argv judged
+    if any(first == d + shell for d in _WRAPPER_DIRS for shell in _WRAPPER_SHELLS | {"zsh"}):
+        return None  # one level only: a shell inside the wrapper is not unwrapped again
+    return inner
+
+
 def build_query(
     request: Mapping[str, Any], node: Mapping[str, Any] | None = None, prompt: tuple[str, str] | None = None
 ) -> ApprovalQuery:
@@ -109,7 +158,7 @@ def build_query(
             command = _argv(prompt[1])
         elif kind in _FILE_KINDS:
             paths.append(prompt[1])
-    return ApprovalQuery(request_id, kind, command, tuple(dict.fromkeys(paths)))
+    return ApprovalQuery(request_id, kind, command, tuple(dict.fromkeys(paths)), wrapped_inner(command))
 
 
 class PolicyApprovalGate:
@@ -137,7 +186,8 @@ class PolicyApprovalGate:
             if not query.command:
                 return ApprovalVerdict(False, "command_unreadable")
             request = ActionRequest(
-                kind="command", engine=self._engine, provider=self._provider, command=query.command
+                kind="command", engine=self._engine, provider=self._provider, command=query.command,
+                worktree=str(self._worktree),
             )
         elif query.kind in _FILE_KINDS:
             reason = self._path_problem(query.paths)
@@ -147,6 +197,11 @@ class PolicyApprovalGate:
         else:
             return ApprovalVerdict(False, "kind_not_covered")
         result = authorize(self._store, self._project_id, request, per_call_grant=False)
+        if result.source != STANDING_POLICY and query.kind == "command" and query.inner:
+            # The wrapper as such is not allowed: judge the command it runs (identical argv, see ``wrapped_inner``).
+            inner = ActionRequest(kind="command", engine=self._engine, provider=self._provider, command=query.inner,
+                                  worktree=str(self._worktree))
+            result = authorize(self._store, self._project_id, inner, per_call_grant=False)
         if result.source == STANDING_POLICY:
             return ApprovalVerdict(True, "standing_policy")
         reasons = result.decision.reasons if result.decision else ()

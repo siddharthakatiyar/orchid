@@ -2,7 +2,8 @@
 
 A standing policy is the owner's durable answer to "what may Orchid do in this project without asking
 again". It replaces a per-call grant for routine work; anything it does not cover still needs a grant.
-Nothing here touches I/O, so the same inputs always give the same decision.
+Nothing here touches I/O, so the same inputs always give the same decision; the one exception is a command request
+that names its worktree, whose path arguments are resolved (symlinks included) against it.
 
 Fail closed: every list defaults to empty, which allows nothing. A field the policy does not mention
 never widens what is allowed.
@@ -17,8 +18,12 @@ import re
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+from config.schema import IntegrationMode
+
+from .arguments import argument_violations
 from .context_provider import ContextProviderSettings, parse_context_provider
 from .scope_amendment import ScopeAmendmentPolicy, parse_scope_amendment
 
@@ -35,6 +40,7 @@ _TOP_LEVEL = {
     "policy_version", "allowed_engines", "allowed_providers", "allowed_commands", "test_commands",
     "network", "max_runtime_seconds", "budget", "human_grant_required", "context_provider", "flaky_reruns",
     "scope_amendment",
+    "integration_mode",
 }
 
 
@@ -72,6 +78,8 @@ class ProjectPolicy:
     flaky_reruns: int = 0  # reruns of a failing required test before the gate fails; 0 = off (the default)
     scope_amendment: ScopeAmendmentPolicy | None = None  # opt-in owned_files amendments (docs/SCOPE_AMENDMENTS.md); None = off
 
+    integration_mode: IntegrationMode | None = None
+
     def to_document(self) -> dict[str, Any]:
         document = {
             "policy_version": POLICY_VERSION,
@@ -90,6 +98,8 @@ class ProjectPolicy:
             document["flaky_reruns"] = self.flaky_reruns
         if self.scope_amendment is not None:  # absent when unset, so existing policy hashes do not change
             document["scope_amendment"] = self.scope_amendment.to_document()
+        if self.integration_mode is not None:
+            document["integration_mode"] = self.integration_mode.value
         return document
 
 MAX_FLAKY_RERUNS = 5  # a hard bound: a failing test is never retried without limit
@@ -208,12 +218,19 @@ def parse_policy(document: Any) -> ProjectPolicy:
         errors.append(f"flaky_reruns must be an integer in [0, {MAX_FLAKY_RERUNS}]")
         reruns = 0
     scope_amendment = parse_scope_amendment(document.get("scope_amendment"), errors)
+    integration_mode = None
+    if "integration_mode" in document:
+        try:
+            integration_mode = IntegrationMode(document["integration_mode"])
+        except (TypeError, ValueError):
+            errors.append("integration_mode must be local_ff or pull_request")
     if errors:
         raise PolicyError(errors)
     return ProjectPolicy(
         tuple(engines), tuple(providers), commands, tests,
         NetworkPolicy(mode, tuple(allowlist)), int(runtime), budget, frozenset(grants), context_provider, reruns,
         scope_amendment,
+        integration_mode,
     )
 
 
@@ -240,6 +257,9 @@ class ActionRequest:
     network_hosts: tuple[str, ...] = ()
     escalation: bool = False
     actions: tuple[str, ...] = field(default=())  # extra named actions, e.g. ("deploy",)
+    # The directory a command runs in (an attempt worktree). Path arguments of commands with built-in argument rules
+    # must stay inside it; without one, those paths are judged lexically (no absolute path, no ``~``, no ``..`` escape).
+    worktree: str | None = None
 
 
 @dataclass(frozen=True)
@@ -255,8 +275,28 @@ class Decision:
         return {"outcome": self.outcome, "reasons": list(self.reasons)}
 
 
-def _prefix_match(argv: Sequence[str], allowed: Sequence[tuple[str, ...]]) -> bool:
-    return any(len(argv) >= len(item) and tuple(argv[: len(item)]) == item for item in allowed)
+def _prefix_match(argv: Sequence[str], allowed: Sequence[tuple[str, ...]]) -> list[tuple[str, ...]]:
+    return [item for item in allowed if len(argv) >= len(item) and tuple(argv[: len(item)]) == item]
+
+
+def _command_reason(argv: Sequence[str], allowed: Sequence[tuple[str, ...]], worktree: str | None) -> str | None:
+    """``None`` when some allowed entry is a prefix of ``argv`` and nothing after that prefix is risky; else the reason.
+
+    Risky options and paths are found by ``policy.arguments`` for the commands it knows (git, pytest, file readers).
+    A violation inside the matched entry itself is the owner's explicit choice (``git diff --output`` as written) and
+    does not count; the longest matching entry gives the reason when every match is refused."""
+
+    matches = _prefix_match(argv, allowed)
+    if not matches:
+        return "not_allowed"
+    violations = argument_violations(argv, Path(worktree).resolve() if worktree else None)
+    reason = None
+    for entry in sorted(matches, key=len, reverse=True):
+        remaining = [v for v in violations if v.index >= len(entry)]
+        if not remaining:
+            return None
+        reason = reason or remaining[0].reason
+    return reason
 
 
 def evaluate(policy: ProjectPolicy, request: ActionRequest) -> Decision:
@@ -271,8 +311,11 @@ def evaluate(policy: ProjectPolicy, request: ActionRequest) -> Decision:
         reasons.append("runtime_exceeds_policy")
     if request.command is not None:
         pool = policy.test_commands if request.kind == "test_command" else policy.allowed_commands + policy.test_commands
-        if not _prefix_match(request.command, pool):
+        reason = _command_reason(request.command, pool, request.worktree)
+        if reason == "not_allowed":
             reasons.append("test_command_not_allowed" if request.kind == "test_command" else "command_not_allowed")
+        elif reason is not None:
+            reasons.append(reason)
     if request.network_hosts:
         mode = policy.network.mode
         if mode == "none" or (mode == "allowlist" and not set(request.network_hosts) <= set(policy.network.allowlist)):

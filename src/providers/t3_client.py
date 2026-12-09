@@ -11,7 +11,7 @@ import asyncio
 import itertools
 import json
 import logging
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import Mapping
 from typing import Any
 
 from .t3_protocol import ack_frame, interrupt_frame, pong_frame, request_frame, websocket_query
@@ -76,6 +76,9 @@ class T3Client:
                 additional_headers={"Authorization": f"Bearer {self._token.reveal()}"},
                 open_timeout=self._open_timeout,
                 max_size=32 * 1024 * 1024,
+                # Never through an ambient HTTP(S)_PROXY / ALL_PROXY: the upgrade carries the bearer token, and a
+                # proxy would receive it (in clear text for ws://). The T3 URL is always dialled directly.
+                proxy=None,
                 logger=_WIRE_LOGGER,
             )
         except Exception as error:  # never chain: the exception text could echo request details
@@ -142,7 +145,11 @@ class T3Client:
         request_id = str(next(self._ids))
         queue: asyncio.Queue[Any] = asyncio.Queue()
         self._queues[request_id] = queue
-        await self._send(request_frame(request_id, tag, payload))
+        try:
+            await self._send(request_frame(request_id, tag, payload))
+        except Exception:  # the socket is closed (or closing): callers take the reconnect path, not an error path
+            self._queues.pop(request_id, None)
+            raise T3Error("t3_connection_closed") from None
         return request_id, queue
 
     async def call(self, tag: str, payload: Mapping[str, Any]) -> Any:
@@ -157,34 +164,66 @@ class T3Client:
             return value
         raise T3Error("t3_connection_closed" if kind == "closed" else "t3_call_failed", value if kind == "failure" else None)
 
-    async def stream(self, tag: str, payload: Mapping[str, Any], *, poll: float = 0.2) -> AsyncIterator[Any]:
+    def stream(self, tag: str, payload: Mapping[str, Any], *, poll: float = 0.2) -> "T3Stream":
         """Yield stream values; yield ``None`` every ``poll`` seconds of silence so the caller can
-        check cancellation and deadlines. Ends when the server closes the stream."""
+        check cancellation and deadlines. Ends when the server closes the stream. ``backlog()`` tells
+        whether values already received are still waiting to be read."""
 
-        request_id, queue = await self._open(tag, payload)
+        return T3Stream(self, tag, payload, poll)
+
+
+class T3Stream:
+    """One subscription. Requested on the first read; ``aclose`` ends it (an ``Interrupt`` frame)."""
+
+    def __init__(self, client: T3Client, tag: str, payload: Mapping[str, Any], poll: float) -> None:
+        self._client, self._tag, self._payload, self._poll = client, tag, payload, poll
+        self._request_id: str | None = None
+        self._queue: asyncio.Queue[Any] | None = None
+        self._done = False
+
+    def __aiter__(self) -> "T3Stream":
+        return self
+
+    def backlog(self) -> int:
+        """Items received from the server and not read yet (a value, the end, or a failure)."""
+
+        return self._queue.qsize() if self._queue is not None and not self._done else 0
+
+    async def __anext__(self) -> Any:
+        if self._done:
+            raise StopAsyncIteration
+        if self._queue is None:
+            self._request_id, self._queue = await self._client._open(self._tag, self._payload)
         try:
-            while True:
-                try:
-                    kind, value = await asyncio.wait_for(queue.get(), poll)
-                except asyncio.TimeoutError:
-                    yield None
-                    continue
-                if kind == "value":
-                    yield value
-                elif kind == "exit":
-                    return
-                else:
-                    raise T3Error("t3_connection_closed" if kind == "closed" else "t3_stream_failed")
-        finally:
-            self._queues.pop(request_id, None)
-            try:
-                await self._send(interrupt_frame(request_id))
-            except Exception:
-                pass
+            kind, value = await asyncio.wait_for(self._queue.get(), self._poll)
+        except asyncio.TimeoutError:
+            return None
+        if kind == "value":
+            return value
+        await self.aclose()
+        if kind == "exit":
+            raise StopAsyncIteration
+        raise T3Error("t3_connection_closed" if kind == "closed" else "t3_stream_failed")
+
+    async def aclose(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        if self._request_id is None:
+            return
+        self._client._queues.pop(self._request_id, None)
+        try:
+            await self._client._send(interrupt_frame(self._request_id))
+        except Exception:
+            pass
 
 
 def _failure_tags(exit_value: Any) -> str | None:
-    """The ``_tag`` names inside a failed Exit (``Fail``/``Die`` and the typed error), as a short safe string."""
+    """The error names inside a failed Exit (``Fail``/``Die`` and the typed error), as a short safe string.
+
+    Typed errors carry ``_tag``. A server error wrapped as a ``Defect`` (T3 0.1.15 wraps every dispatchCommand failure in
+    ``OrchestrationV2DispatchCommandError`` whose ``cause`` is such a defect) is encoded with ``name`` instead, so
+    ``name`` counts where ``_tag`` is absent."""
 
     tags: list[str] = []
 
@@ -192,7 +231,7 @@ def _failure_tags(exit_value: Any) -> str | None:
         if depth < 0:
             return
         if isinstance(value, Mapping):
-            tag = value.get("_tag")
+            tag = value.get("_tag") if "_tag" in value else value.get("name")
             if isinstance(tag, str) and tag.replace("_", "").isalnum() and len(tag) <= 80:
                 tags.append(tag)
             for key in ("cause", "error"):
@@ -201,7 +240,7 @@ def _failure_tags(exit_value: Any) -> str | None:
             for child in value:
                 walk(child, depth - 1)
 
-    walk(exit_value, 4)
+    walk(exit_value, 6)
     return ">".join(dict.fromkeys(tags)) or None
 
 
@@ -214,4 +253,4 @@ def _connect_code(error: Exception) -> str:
     return "t3_connect_failed"
 
 
-__all__ = ["Secret", "T3Client", "T3Error"]
+__all__ = ["Secret", "T3Client", "T3Error", "T3Stream"]

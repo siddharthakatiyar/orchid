@@ -22,6 +22,7 @@ from typing import Any, Callable, Mapping
 from contracts.limits import format_utc, parse_utc
 from state import StateStoreError, TaskState
 from state.availability import AvailabilityStore
+from supervisor.context import ContextBuildError
 from supervisor.provider_wait import ProviderWaitReconciler, RetryAtElapsedProber
 from supervisor.supervisor import SupervisorAlreadyRunning
 
@@ -47,6 +48,12 @@ PROVIDER_WAIT_DEADLINE = timedelta(days=8)
 # a short backoff measured from the moment it became RETRYABLE: 15 s, 30 s, 60 s ... capped at 5 minutes.
 RETRY_BACKOFF_BASE = timedelta(seconds=15)
 RETRY_BACKOFF_MAX = timedelta(minutes=5)
+# A task whose worker context cannot be built (``ContextBuildError``: the mandatory context does not fit, a repository
+# read fails, a recorded context artifact no longer matches) is tried this many times in a row, through the back-off
+# above, and is then BLOCKED (``context_build_failed: <cause>``) for the owner to fix and ``retry``. Most causes are
+# permanent; the few extra attempts only absorb a transient repository read failure.
+MAX_CONTEXT_BUILD_ATTEMPTS = 3
+CONTEXT_CAUSE_CHARS = 200
 # Reaching one of these states means the attempt made it past the provider call: a later limit starts a new streak.
 _PROGRESS_STATES = frozenset({"SELF_TEST", "REVIEW", "INTEGRATION", "DONE"})
 ACTOR = "loop"
@@ -56,6 +63,7 @@ ACTOR = "loop"
 class _Failure:
     count: int = 0
     retry_at: float = 0.0
+    context_errors: int = 0  # consecutive ContextBuildError drives
 
 
 @dataclass
@@ -74,8 +82,14 @@ class SupervisorLoop:
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
     max_provider_resumes: int = MAX_PROVIDER_RESUMES
     provider_wait_deadline: timedelta = PROVIDER_WAIT_DEADLINE
+    # Confirms remote workers (T3 threads) stopped during start-up recovery; ``None`` blocks tasks with one.
+    remote_run_prober: Callable[[Mapping[str, Any]], bool] | None = None
+    max_context_build_attempts: int = MAX_CONTEXT_BUILD_ATTEMPTS
     _reconciler: ProviderWaitReconciler | None = field(default=None, init=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
+    _wake: threading.Event = field(default_factory=threading.Event, init=False)
+    _progress: bool = field(default=False, init=False)
+    _last_outcome: dict[str, str] = field(default_factory=dict, init=False)
     _thread: threading.Thread | None = field(default=None, init=False)
     _failures: dict[str, _Failure] = field(default_factory=dict, init=False)
 
@@ -88,11 +102,11 @@ class SupervisorLoop:
         work: list[dict[str, Any]] = []
         for task in store.list_tasks():
             task_id = task["id"]
-            failure = self._failures.get(task_id)
-            if failure is not None and failure.retry_at > now:
-                continue
-            paused = store.is_task_paused(task_id)
             has_cancel = any(r["status"] == "pending" for r in store.list_cancellations(task_id))
+            failure = self._failures.get(task_id)
+            if failure is not None and failure.retry_at > now and not has_cancel:
+                continue  # backed off; a pending cancel is never held up by it
+            paused = store.is_task_paused(task_id)
             has_revision = not paused and any(r["status"] == "pending" for r in store.list_revisions(task_id))
             has_retry = not paused and any(r["status"] == "pending" for r in store.list_retries(task_id))
             # A scope amendment waiting for the owner is not work: nothing to run until an answer is queued.
@@ -103,9 +117,12 @@ class SupervisorLoop:
         return work
 
     def tick(self) -> int:
-        """Drive every task that has work once, serially. Returns how many were driven. Never raises."""
+        """Drive every task that has work once, serially. Returns how many were driven. Never raises.
+
+        Afterwards ``_progress`` tells whether the pass changed any driven task's durable state (its version)."""
 
         driven = 0
+        self._progress = False
         self.reconcile_waits()
         for task in self.pending():
             if self._stop.is_set():
@@ -113,6 +130,11 @@ class SupervisorLoop:
             self._drive(task)
             driven += 1
         return driven
+
+    def wake(self) -> None:
+        """Cut the idle wait short: new intake (a submission, cancel, retry, revise ...) was just written."""
+
+        self._wake.set()
 
     # --- PROVIDER_WAIT and RETRYABLE: level-triggered wake-up ----------------------------------------------------
 
@@ -197,6 +219,21 @@ class SupervisorLoop:
     def _drive(self, task: Mapping[str, Any]) -> None:
         task_id = task["id"]
         try:
+            self._drive_once(task)
+        finally:
+            version = self._version(task_id)
+            if version is None or version != task.get("version"):
+                self._progress = True
+
+    def _version(self, task_id: str) -> int | None:
+        try:
+            return self.ctx.store.get_task(task_id)["version"]
+        except Exception:  # unreadable: the caller treats it as changed; the next pass reads it again
+            return None
+
+    def _drive_once(self, task: Mapping[str, Any]) -> None:
+        task_id = task["id"]
+        try:
             ticket = ticket_for(self.ctx, task)
             project = self.ctx.store.get_project(task["project_id"])
             # Idempotent (create-if-missing, compare-and-swap forward), and needed whatever the stored state: a BLOCKED or
@@ -210,17 +247,50 @@ class SupervisorLoop:
         except SupervisorAlreadyRunning:
             self.log(f"orchid loop: another supervisor holds the lease; {task_id} waits for the next pass")
             self._back_off(task_id)
+        except ContextBuildError as error:
+            self._context_build_failed(task_id, error)
         except Exception as error:  # a failing task must not stop the loop or the API
             self.log(f"orchid loop: {task_id} failed: {type(error).__name__}: {error}")
             self._back_off(task_id)
         else:
             self._failures.pop(task_id, None)
-            self.log(f"orchid loop: {task_id} -> {outcome.state} ({outcome.reason or 'ok'})")
+            line = f"{outcome.state} ({outcome.reason or 'ok'})"
+            key = f"{line}@{self._version(task_id)}"
+            if self._last_outcome.get(task_id) != key:  # a drive that changed nothing is not logged again
+                self._last_outcome[task_id] = key
+                self.log(f"orchid loop: {task_id} -> {line}")
 
-    def _back_off(self, task_id: str) -> None:
+    def _back_off(self, task_id: str) -> _Failure:
         failure = self._failures.setdefault(task_id, _Failure())
         failure.count += 1
         failure.retry_at = self.clock() + min(BACKOFF_MAX_SECONDS, BACKOFF_BASE_SECONDS * 2 ** (failure.count - 1))
+        return failure
+
+    def _context_build_failed(self, task_id: str, error: ContextBuildError) -> None:
+        """Back off; after ``max_context_build_attempts`` in a row, move the task to BLOCKED for the owner."""
+
+        cause = " ".join(str(error).split()) or type(error).__name__
+        if len(cause) > CONTEXT_CAUSE_CHARS:
+            cause = cause[: CONTEXT_CAUSE_CHARS - 3] + "..."
+        failure = self._back_off(task_id)
+        failure.context_errors += 1
+        if failure.context_errors < self.max_context_build_attempts:
+            self.log(f"orchid loop: {task_id}: context build failed "
+                     f"({failure.context_errors}/{self.max_context_build_attempts}): {cause}")
+            return
+        reason = f"context_build_failed: {cause}"
+        store = self.ctx.store
+        try:
+            task = store.transition_task(
+                task_id, TaskState.BLOCKED, evidence=_evidence_of(store, task_id), actor=ACTOR, reason=reason,
+                unless_stopped=True,
+            )
+        except StateStoreError as error:  # e.g. moved on meanwhile; the back-off stands and the next pass looks again
+            self.log(f"orchid loop: {task_id}: cannot block after a context build failure: {error}")
+            return
+        if task["state"] == TaskState.BLOCKED.value:
+            self._failures.pop(task_id, None)
+            self.log(f"orchid loop: {task_id} -> BLOCKED ({reason})")
 
     # --- lifecycle ------------------------------------------------------------------------------------------
 
@@ -229,20 +299,23 @@ class SupervisorLoop:
 
         if self._thread is not None:
             raise RuntimeError("loop already started")
-        service.recover(self.ctx)
+        service.recover(self.ctx, remote_run_prober=self.remote_run_prober)
         self._provider_reconciler().recover()  # abandon a probe a crash left half-finished
         self._thread = threading.Thread(target=self._run, name="orchid-supervisor-loop", daemon=True)
         self._thread.start()
 
     def _run(self) -> None:
         while not self._stop.is_set():
+            self._wake.clear()  # a wake() during the pass below still cuts the following wait short
             try:
                 busy = self.tick()
             except Exception as error:  # reading the store failed; try again next pass
                 self.log(f"orchid loop: pass failed: {type(error).__name__}: {error}")
                 busy = 0
-            if not busy:
-                self._stop.wait(self.interval)
+            # Go straight on only when a pass moved something; a pass that drove tasks without changing any of them
+            # (global STOP_ALL, a revision waiting on a remote worker ...) would otherwise spin back to back.
+            if not (busy and self._progress) and not self._stop.is_set():
+                self._wake.wait(self.interval)
 
     def stop(self, grace_seconds: float = 30.0) -> bool:
         """Stop picking up work and wait up to ``grace_seconds`` for the task in flight. True if the loop exited.
@@ -251,6 +324,7 @@ class SupervisorLoop:
         the next start resumes it through recovery."""
 
         self._stop.set()
+        self._wake.set()
         if self._thread is None:
             return True
         self._thread.join(grace_seconds)

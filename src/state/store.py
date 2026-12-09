@@ -82,6 +82,8 @@ _ACTION_KINDS = frozenset(
         "FAIL_TASK",
     }
 )
+PULL_REQUEST_FAILURE_PREFIX = "pull_request_failed: "
+
 _CONTROL_MODES = frozenset({"RUNNING", "PAUSED", "STOPPED"})
 
 
@@ -476,6 +478,8 @@ class StateStore:
         reason: str | None = None,
         unless_stopped: bool = False,
         review_continuation_key: str | None = None,
+        pull_request: Mapping[str, Any] | None = None,
+        retry_pull_request: bool = False,
     ) -> dict[str, Any]:
         """Apply one validated state transition and append its immutable event."""
 
@@ -504,7 +508,11 @@ class StateStore:
                 continuation = self._assert_review_continuation(conn, task, review_continuation_key)
             if target in {TaskState.READY, TaskState.RUNNING, TaskState.RETRYABLE} and self._continuations(conn, task_id):
                 raise InvalidTransitionError('review-only continuation forbids writer scheduling')
-            if continuation is None and target not in ALLOWED_TRANSITIONS[source]:
+            if retry_pull_request:
+                if (source is not TaskState.BLOCKED or target is not TaskState.INTEGRATION
+                        or not (task["state_reason"] or "").startswith(PULL_REQUEST_FAILURE_PREFIX)):
+                    raise InvalidTransitionError("only a failed publication can resume integration")
+            if continuation is None and not retry_pull_request and target not in ALLOWED_TRANSITIONS[source]:
                 raise InvalidTransitionError(f"cannot transition {source.value} -> {target.value}")
             if source is TaskState.READY and target is TaskState.RUNNING:
                 raise InvalidTransitionError("READY -> RUNNING is only allowed through claim_task")
@@ -516,10 +524,14 @@ class StateStore:
                 raise RetryExhaustedError(
                     f"task {task_id} exhausted {task['max_retries']} retries; escalate or block it"
                 )
-            if source is TaskState.REVIEW and target is TaskState.INTEGRATION:
+            if retry_pull_request or (source is TaskState.REVIEW and target is TaskState.INTEGRATION):
                 self._assert_integration_review(conn, task_id)
                 self._assert_approval_action(conn, task_id)
-            if source is TaskState.INTEGRATION and target is TaskState.DONE:
+            if pull_request is not None:
+                if source is not TaskState.INTEGRATION or target is not TaskState.DONE:
+                    raise InvalidTransitionError("pull request completion requires INTEGRATION -> DONE")
+                self._assert_pull_request_preconditions(conn, task, pull_request)
+            elif source is TaskState.INTEGRATION and target is TaskState.DONE:
                 self._assert_done_preconditions(conn, task_id)
 
             now = _utc_now()
@@ -552,6 +564,13 @@ class StateStore:
                 conn.execute("UPDATE supervisor_actions SET status = 'applied', applied_at = ? WHERE id = ?",
                              (now, continuation['id']))
             self._close_active_claim_if_needed(conn, task_id, source, target, now)
+            if pull_request is not None:
+                previous = self._latest_pull_request(conn, task_id)
+                self._append_event(
+                    conn, task_id=task_id, event_type="pr_updated" if previous else "pr_opened",
+                    from_state=None, to_state=None, actor=actor, evidence=validated_evidence,
+                    details=dict(pull_request),
+                )
             self._append_event(
                 conn,
                 task_id=task_id,
@@ -561,7 +580,8 @@ class StateStore:
                 actor=actor,
                 evidence=validated_evidence,
                 details={"reason": reason, "retry_count": retry_count,
-                         **({"review_continuation": continuation["id"]} if continuation is not None else {})},
+                         **({"review_continuation": continuation["id"]} if continuation is not None else {}),
+                         **({"integration_mode": "pull_request"} if pull_request is not None else {})},
             )
             return self._task_from_row(self._task_row(conn, task_id))
 
@@ -865,6 +885,23 @@ class StateStore:
             return [self._event_from_row(row) for row in conn.execute(statement, params)]
         finally:
             conn.close()
+
+    def get_pull_request(self, task_id: str) -> dict[str, Any] | None:
+        """The last pull request and head published for this task."""
+        conn = self._connect()
+        try:
+            return self._latest_pull_request(conn, task_id)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _latest_pull_request(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
+        row = conn.execute(
+            """SELECT details_json FROM events WHERE task_id = ? AND event_type IN ('pr_opened', 'pr_updated')
+               ORDER BY sequence DESC LIMIT 1""",
+            (task_id,),
+        ).fetchone()
+        return _json_from_db(row["details_json"]) if row is not None else None
 
     def reported_spend_usd(
         self, *, task_id: str | None = None, project_id: str | None = None, since: str | None = None
@@ -2206,12 +2243,18 @@ class StateStore:
 
         return self._write(operation)
 
-    def reconcile_retries(self, task_id: str, *, actor: str = "supervisor") -> list[dict[str, Any]]:
+    def reconcile_retries(
+        self, task_id: str, *, actor: str = "supervisor", resume_pull_request: bool = False,
+        refuse_reason: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Apply or refuse every pending retry of ``task_id``, oldest first.
 
         Applying is the legal ``BLOCKED|RETRYABLE -> READY`` transition (a ``task_transitioned`` event by ``actor``);
         a task that is no longer in one of those states, or one the table or a review continuation forbids, is refused
-        (``retry_refused`` event). A paused task keeps its retry pending: the caller must not reconcile while paused.
+        (``retry_refused`` event). With PR mode enabled, an owner retry of a publication failure resumes INTEGRATION.
+        A paused task keeps its retry pending: the caller must not reconcile while paused. With ``refuse_reason`` every
+        pending retry is refused with that reason (the caller found a precondition unmet, e.g. a remote worker of the
+        task that is not confirmed stopped).
         """
 
         def operation(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -2223,13 +2266,19 @@ class StateStore:
                 task = self._task_row(conn, task_id)
                 state = self._parse_state(task["state"])
                 now = _utc_now()
-                if state not in self.RETRYABLE_BY_OWNER:
+                if refuse_reason is not None:
+                    status, note = "refused", refuse_reason
+                elif state not in self.RETRYABLE_BY_OWNER:
                     status, note = "refused", f"task is {state.value}, not BLOCKED or RETRYABLE"
                 else:
                     try:
+                        publishing = resume_pull_request and (task["state_reason"] or "").startswith(
+                            PULL_REQUEST_FAILURE_PREFIX
+                        )
                         self.transition_task(
-                            task_id, TaskState.READY, evidence=self._task_evidence(task), actor=actor,
-                            reason="operator retry",
+                            task_id, TaskState.INTEGRATION if publishing else TaskState.READY,
+                            evidence=self._task_evidence(task), actor=actor, reason="operator retry",
+                            retry_pull_request=publishing,
                         )
                         status, note = "applied", row["reason"] or "retried"
                     except StateStoreError as error:
@@ -2735,10 +2784,42 @@ class StateStore:
                 (task_id,),
             )
         }
-        if review["reviewer_org"] in implementation_orgs:
+        if review["reviewer_org"] in implementation_orgs and not self._owner_allowed_last_resort(
+            conn, task_id, review["execution_id"]
+        ):
             raise ValidationError(
                 "REVIEW -> INTEGRATION requires an organization independent of implementation"
             )
+
+    @staticmethod
+    def _owner_allowed_last_resort(conn: sqlite3.Connection, task_id: str, review_execution_row: str) -> bool:
+        """The one exception to the independence rule: the review ran on the owner's ``same_model_last_resort``
+        (supervisor.review_fallback), as recorded in a ``review_selection`` artifact written before that review was
+        dispatched, naming exactly this execution and provider."""
+
+        execution = conn.execute(
+            "SELECT external_id, provider, status FROM executions WHERE id = ? AND task_id = ?",
+            (review_execution_row, task_id),
+        ).fetchone()
+        if execution is None or execution["status"] != "succeeded":
+            return False
+        external_id = str(execution["external_id"] or "")
+        if not external_id.startswith("invoke-"):
+            return False
+        slot_id = external_id[len("invoke-"):]
+        row = conn.execute(
+            "SELECT kind, payload_json FROM supervisor_artifacts WHERE id = ? AND task_id = ?",
+            (f"review-selection-{slot_id}", task_id),
+        ).fetchone()
+        if row is None or row["kind"] != "review_selection":
+            return False
+        payload = _json_from_db(row["payload_json"])
+        return (
+            isinstance(payload, dict)
+            and payload.get("independence") == "same_family_last_resort"
+            and payload.get("execution_id") == slot_id
+            and payload.get("provider") == execution["provider"]
+        )
 
     @staticmethod
     def _assert_approval_action(conn: sqlite3.Connection, task_id: str) -> None:
@@ -2759,6 +2840,41 @@ class StateStore:
             raise ValidationError(
                 "REVIEW -> INTEGRATION requires a persisted supervisor approval for the reviewed SHA"
             )
+
+    def _assert_pull_request_preconditions(
+        self, conn: sqlite3.Connection, task: sqlite3.Row, pr: Mapping[str, Any]
+    ) -> None:
+        task_id = task["id"]
+        self._assert_integration_review(conn, task_id)
+        self._assert_approval_action(conn, task_id)
+        reviewed = conn.execute(
+            "SELECT candidate_sha FROM reviews WHERE task_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()["candidate_sha"]
+        number = pr.get("number")
+        if (set(pr) != {"url", "number", "branch", "head_sha", "draft"}
+                or pr["head_sha"] != reviewed or type(number) is not int or number < 1
+                or type(pr["draft"]) is not bool or pr["branch"] != f"orchid/{task_id}"
+                or not re.fullmatch(rf"https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pull/{number}",
+                                    str(pr["url"]))):
+            raise ValidationError("pull request evidence does not match the approved candidate")
+        previous = self._latest_pull_request(conn, task_id)
+        if previous is not None and previous["url"].lower() != pr["url"].lower():
+            raise ValidationError("pull request identity changed during revision")
+        contract = _json_from_db(task["contract_json"])
+        if "execution_api" in contract:
+            contract = contract["execution_api"]["task"]
+        required = {test["test_id"]: test["command"] for test in contract["required_tests"] if test["required"]}
+        passed = {
+            test["test_id"]: _json_from_db(test["command_json"])
+            for test in conn.execute(
+                """SELECT test_id, command_json FROM supervisor_test_results
+                   WHERE task_id = ? AND stage = 'integration' AND candidate_sha = ? AND status = 'succeeded'""",
+                (task_id, reviewed),
+            )
+        }
+        if not required or required != passed:
+            raise ValidationError("pull request completion requires green integration tests on its head SHA")
 
     @staticmethod
     def _assert_done_preconditions(conn: sqlite3.Connection, task_id: str) -> None:

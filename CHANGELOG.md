@@ -28,6 +28,64 @@ code.
   `orchid bench` reports them apart from unscoped edits. Review hardening: one NUL-delimited, rename-safe diff for the gate and the verifier, a case- and nesting-proof `never` floor, amendments bound to the candidate sha, approvals re-checked against the task state and current policy when committed, the T3 prompt only when enabled, exact-path bench comparison. Second review round: an owner's approval is re-checked inside the write transaction against the freshly read policy and the exact row (compare-and-set), and is bound to the candidate sha (a moved worktree voids it, never strands the task); the scope diff passes `--ignore-submodules=none` so a changed gitlink cannot be hidden by configuration and keeps raw non-UTF-8 bytes distinct from literal escapes; deny matching is case-insensitive per character without length-changing folds, and the contract's `prohibited_files` stay root-anchored; policy patterns reject control characters and Unicode line separators before trimming. Contract change is additive in v1 (consumers MUST ignore unknown event types and optional fields; emitted only for opted-in projects): three output-only event types,
   an optional `reason_code` on `approval_required`, new examples and `validate_examples.py` coverage. Off unless the policy
   has the section.
+- Fix: a T3 review chain of more than 15 reviewers (last resort included) is refused when the engine starts. Before,
+  a review step whose reviewers were all at their limits could run out of slots and raise instead of blocking.
+- T3 engine reviewer chain: `[t3.roles.review]` takes an ordered `candidates = [{instance_id, model}, ...]` list (the
+  single `instance_id`/`model` form still works as a chain of one; with neither, every instance of another
+  `provider_family`, in declaration order). Each review step takes the first ready candidate (adapter preflight passes,
+  the standing policy allows it, its availability-tracker limit has reset) and, when a review ends in a usage limit, falls
+  over to the next candidate in the same step without spending a task retry or blocking (each candidate at most once per
+  step). `same_model_last_resort` (default `true`) lets the implementer's own model review in a new thread when nothing
+  else is ready, recorded as `independence = "same_family_last_resort"` in the selection record and `review.json` and
+  shown in the task's events; with no reviewer at all the task blocks with `no_reviewer_available[:retry_at=...]`. The
+  chosen reviewer is recorded before dispatch, so a restart resumes the same one. `orchidctl serve` prints the chain.
+- `[t3] accepted_server_versions`: the exact T3 Code versions the owner approved (default: the built-in pin `0.1.13`;
+  `MAJOR.MINOR.PATCH[-pre][+build]` only, no wildcards such as `0.1.x` or ranges; an empty list is refused), so an
+  auto-updated T3 Nightly can be approved without a code change. The version is checked on every connection, reconnects
+  included. A T3 engine failure now records its safe code and bounded detail in `execution-result.json` (`failure_reason`,
+  `failure_detail`) and in the BLOCKED reason `orchidctl events` prints, e.g.
+  `provider_provider_failed:needs_human:t3_version_not_pinned server_version=0.1.15-nightly.20261205.5786` (a reported
+  version that is not an exact version, or overlaps the bearer token, is recorded as `unrecognized`). Other providers'
+  results and reasons are unchanged. The T3 engine names the run in every `run.interrupt` (`runId` is required by T3
+  0.1.15), interrupts every live run of the thread, and confirms a stop only when all runs are terminal. Finishing and
+  stopping are judged by one strict reading of the thread: every subscription (reconnects included) starts from a full
+  snapshot instead of a replay from the stored cursor, and a run without an id, two entries for one run, an unknown status
+  or an out-of-sequence event make the thread "may still be running" instead of being skipped. A missing attempt record,
+  or a final record written by an earlier version, is never taken as proof that a thread stopped. A BLOCKED reason after
+  the last retry (`retry_exhausted:...`) also carries the T3 code. Accepted versions follow semver numbering (`01.2.3` is
+  refused). A thread is taken as finished or stopped only once it is settled: every run terminal, no background work T3
+  waits on, nothing received left unread, quiet for a moment, and confirmed by a second full snapshot at the same sequence
+  (0.1.15 sends events created right after a snapshot only after it). T3's `continueThreadsAfterServerUpdate` (on by
+  default in 0.1.15) is refused like snooze and auto-resume. Stop records written by an earlier Orchid are confirmed again;
+  `confirm_stopped` ignores an attempt record bound to another attempt; a launch lost in transit no longer blocks the task
+  for good; queued runs are cancelled instead of interrupted; a BLOCKED reason names `remote_run_unconfirmed`.
+  Background work a finished worker leaves behind that T3 does not wait on (a dev server) is stopped with `thread.stop`
+  once the report is in, instead of hanging the attempt; a stop or recovery that finds every run settled but background
+  work, subagents or delegated tasks left sends `thread.stop` instead of nothing. A decline carries feedback only where T3
+  0.1.15 takes it (Claude approvals with `supportsFeedback`), so Codex, ACP and question declines are no longer refused
+  until the approval timeout. Idle compaction "before the cache expires" (T3 dispatches `/compact` into idle Claude
+  threads by itself) is refused (`t3_idle_compaction_enabled`). An approval answer T3 refused (or one recorded with
+  feedback T3 would refuse) is sent again under a new commandId instead of the one T3 keeps refusing as previously
+  rejected, so the answer lands instead of the run being stopped at the approval timeout; the prompt does the same only
+  when T3 proves its commandId rejected. A queued run is cancelled (not interrupted) when an attempt is aborted, derived
+  commandIds stay within 128 characters for long execution ids, and idle compaction is judged on enabled instances only.
+- `orchidctl serve --loop --t3-config FILE` selects the T3 Code engine ([docs/T3_ENGINE.md](docs/T3_ENGINE.md)): a `[t3]` config
+  binds a declared instance and model to each role (`[t3.roles.implementation]`, `[t3.roles.review]`, different provider
+  families required), takes the scoped session token from `$ORCHID_T3_TOKEN` (or `token_env`) or a 0600 `token_file` (never
+  the config file; the variable is removed from the environment after start-up), accepts a non-loopback URL (plain `ws://`
+  only with `allow_plaintext_network = true`), maps Orchid projects to T3 projects, and refuses `require_server_config =
+  false` so the version pin and the auto-routing/auto-resume refusal always run. Unknown `[t3]` keys are now refused.
+  Without `--t3-config`, `serve` is unchanged.
+  Hardened after review: the provider call must be inside the project's standing policy before any T3 connection; no
+  launch, prompt or approval answer after a timeout or cancellation; an attempt whose thread may still run is `UNCERTAIN`
+  and blocks the task; restart recovery and owner `retry` confirm a T3 worker stopped (interrupting it) before cleaning up
+  or starting another, and keep the task `BLOCKED` with its checkout otherwise; a reused thread or cached report must
+  match the attempt's checkout and T3 project; approval decisions are persisted and replayed unchanged; the WebSocket
+  ignores ambient proxies; a missing `serverVersion` is refused; provider families compare case-insensitively; API-billed
+  T3 instances are refused for now.
+  The remote-run record is written before `launchThread` (nothing is launched if it cannot be), lost thread ids are found
+  again by the deterministic launch `commandId`, recovery keeps any checkout whose T3 worker is not confirmed stopped and
+  also covers `REVIEW`, cancelling interrupts the task's T3 worker, and `revise` waits like `retry`.
 - Per-task dollar budget (roadmap Phase 2; [docs/BUDGET.md](docs/BUDGET.md)): the submission's `budget.usd`, capped by the
   standing policy's `budget.max_usd_per_task`, plus an optional per-project `budget.max_usd_per_day`. Spend is summed from the
   durable provider-reported `cost_recorded` events; before every paid dispatch the supervisor refuses when it is used up
@@ -163,6 +221,38 @@ code.
 
 ### Fixed
 
+- `orchidctl serve --loop` robustness. (1) A task whose worker context cannot be built (`ContextBuildError`, for example
+  from the ContextOS context path) was left `RUNNING` and retried for ever; after 3 consecutive failures (through the
+  usual back-off) the loop now moves it to `BLOCKED` with `context_build_failed: <cause>`, for the owner to fix and
+  `orchidctl retry`. (2) A cancel of a task in the loop's error back-off waited for the back-off to end (up to 5 min); a
+  pending cancellation now bypasses it. (3) A pass that drove tasks without changing any of them (for example under a
+  global `STOP_ALL`, or a revision waiting on a remote worker) started the next pass at once and spun; the loop now
+  sleeps `--loop-interval` unless a pass changed a task's durable state, repeats no identical outcome log line, and an
+  accepted API submission or action wakes it at once.
+
+- Review reports never go into the reviewed checkout. Each review dispatch, for every provider, writes to a fresh private
+  directory the supervisor creates outside every worktree (`<artifact_root>/review-reports/orchid-review-<random>/
+  worker-output.json`, directories `0700`, owned by the supervisor's user, never named to the worker); implementation and
+  revision keep the ticket's `required_report` path. A ticket whose report path is outside `.orchid/` (e.g.
+  `var/reports/<task>.json`) made the T3 reviewer fail with `t3_adapter_error`: the read-only review checkout cannot create
+  it; and no path in the checkout is safe anyway, because the repository can track a file, directory or symlink at any name
+  (`.orchid` included, possibly pointing outside the checkout) and a reviewer that can run commands could swap a directory on
+  the path during the write. `ProviderRequest` accepts an output path outside the worktree only for a review and only in that
+  shape (symlink-free, private directories); the T3 engine writes it one component at a time without following a symlink
+  and exclusively (`O_EXCL|O_NOFOLLOW`), so a directory swapped after the request was built makes the write fail
+  (`t3_output_unwritable`) instead of landing elsewhere. A tracked `.orchid` file or outward symlink no longer crashes or
+  strands review dispatch, restart or configured recovery: no review request resolves anything through the checkout. The
+  reserved path is persisted with the invocation and recovery reads it from there; a review result saved by an earlier
+  version under the ticket's path still recovers where its invocation was bound. Native Codex (whose
+  `codex_permissions.py` output-boundary check is part of its qualification binding) refuses a supervisor-area review
+  report before launch (`codex_output_path_escape`) instead of writing into the checkout; native Codex reviews are not
+  dispatched by the supervisor (`real_review_authorization_contract_unavailable`). The T3 engine names a report location it
+  cannot write (`t3_output_unwritable`, `output_error=EACCES`) and records an unexpected exception's type and Orchid code
+  location (`exception_type`, `exception_at`, never its message) in `failure_detail` and a warning log line. The T3 review
+  prompt carries the trusted test results recorded for the candidate (`trusted_checks`), tells the reviewer not to rerun
+  tests (T3 runs Codex in `approval-required` mode under a `readOnly` sandbox that cannot write temporary files) and not to
+  report `blocked` for that, drops the commit rules, and suggests inspection commands the shell-wrapper rule accepts
+  (`git log <base>..<candidate>`, `git show --stat`, no `%` formats).
 - Read-only review output that names the candidate's files or commit is
   rejected instead of accepted as approval
   (`docs/PHASE2D4_1_READ_ONLY_REVIEW_CONTRACT_REPORT.md`,
@@ -176,6 +266,22 @@ code.
 
 ### Security
 
+- Standing-policy commands are now checked past their allowed prefix (`policy/arguments.py`). An entry such as
+  `git diff` or `python3 -m pytest` no longer approves `git diff --output=<path>` (writes anywhere),
+  `python3 -m pytest -p <plugin>` (imports code by name) or `cat ~/.ssh/id_rsa`. git uses a per-subcommand allowlist of
+  exact option spellings for `status`, `diff`, `log`, `show`, `add`, `commit` and `rev-parse` (abbreviations such as
+  `--outp` are not on it) and refuses every global option except `--no-pager`/`-P` and a few pathspec/locking flags;
+  pytest uses a denylist (`-p` except `-p no:<name>`, `-c`, `-o`, `--rootdir`, `--confcutdir`, `--pyargs`, `--pdbcls`,
+  any `@file` argument including option values such as `-k @args`, module-importing `-W` categories, and file-writing
+  options outside the worktree); file readers (`ls`, `cat`, `head`, `grep`, `rg`, `find`, ...) refuse paths outside
+  the worktree, `rg --pre`/`--hostname-bin`, `find -exec`/`-delete`, list-file options (`--files0-from`, `file -f`,
+  `tree --fromfile`), symlink-following recursion (`grep -R`, `rg -L`, `find -L`/`-follow`, `du -L`, `tree -l`,
+  `ls -L`) and `tree -o`/`-R`. grep and rg value-taking options are modelled per tool, so `-drecurse` or `-tmake` no
+  longer pass for `-e` and hide the path after them, and find's leading options (`-s`, `-E`, `-f <path>`, `-O3`, ...)
+  no longer hide the starting points.
+  The T3 approval gate passes the attempt worktree, so symlink escapes are caught there; verification test commands
+  are checked lexically. New reason codes: `command_option_not_allowed`, `command_path_outside_worktree`. A risky
+  option written into the policy entry itself still matches as written. Other commands keep prefix matching.
 - Codex sandbox probes found workspace-write reads outside the worktree and an
   inherited environment variable. Write-enabled autonomous Codex stayed
   unqualified at that checkpoint (`docs/PHASE2A_CODEX_SECURITY_REPORT.md`).

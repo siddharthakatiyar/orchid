@@ -23,6 +23,18 @@ T3_THREAD_ADAPTER_VERSION = "t3_thread_v1/1"
 # The T3 Code release this engine was written and fixture-tested against.
 T3_PINNED_VERSION = "0.1.13"
 T3_PINNED_COMMIT = "bc0f04da94f64b5e487c598761a43b4cf06b2ac9"
+# One exact T3 version (``[t3] accepted_server_versions``, and a reported ``serverVersion`` before it is recorded), as semver
+# spells it: numeric ``MAJOR.MINOR.PATCH`` without leading zeros, then optional dot-separated ``-prerelease`` identifiers (a
+# numeric one without leading zeros) and ``+build`` identifiers, each of bounded length. Wildcards (``0.1.x``, ``0.1.*``),
+# ranges (``>=0.1``, ``0.1.13 - 0.1.15``), ``01.2.3`` and anything else are refused.
+_VERSION_NUMBER = r"(?:0|[1-9][0-9]{0,5})"
+_VERSION_IDENTIFIER = r"[0-9A-Za-z-]{1,20}"
+_SERVER_VERSION = re.compile(
+    rf"^{_VERSION_NUMBER}\.{_VERSION_NUMBER}\.{_VERSION_NUMBER}"
+    rf"(?:-(?P<pre>{_VERSION_IDENTIFIER}(?:\.{_VERSION_IDENTIFIER})*))?"
+    rf"(?:\+{_VERSION_IDENTIFIER}(?:\.{_VERSION_IDENTIFIER})*)?$"
+)
+MAX_SERVER_VERSION_LENGTH = 64
 ORCHESTRATION_PROTOCOL_VERSION = 2
 ORCHESTRATION_PROTOCOL_QUERY_PARAM = "orchestrationProtocol"
 
@@ -41,19 +53,51 @@ USED_METHODS = (
 COMMAND_MESSAGE_DISPATCH = "message.dispatch"
 COMMAND_RUNTIME_REQUEST_RESPOND = "runtime-request.respond"
 COMMAND_RUN_INTERRUPT = "run.interrupt"
+# 0.1.15: a run still ``queued`` has no provider turn, so ``run.interrupt`` refuses it ("not interruptible"); it is cancelled.
+COMMAND_QUEUED_RUN_CANCEL = "queued-run.cancel"
+# 0.1.15 ``dispatchThreadStop``: interrupts the thread's running run, or, when every run has settled but background work is
+# left (``derivePendingBackgroundWork``), interrupts that work on the settled latest run (its status stays ``completed``),
+# and stops the thread's app-owned delegated tasks. Accepted whatever the thread's state (nothing to stop is not an error).
+COMMAND_THREAD_STOP = "thread.stop"
 
 # The one runtime mode Orchid accepts for a worker. The others (auto-accept-edits, auto,
 # full-access) either skip approvals or hand them to the provider's own policy.
 RESTRICTED_RUNTIME_MODE = "approval-required"
 
-# Settings that let T3 move or resume work by itself. Routing belongs to Orchid.
-FORBIDDEN_SERVER_FLAGS = ("loadBalancingEnabled", "snoozeLimitedThreads", "autoResumeLimitedThreads")
+# Settings that let T3 move, resume or continue work by itself. Routing belongs to Orchid. ``continueThreadsAfterServerUpdate``
+# (0.1.15 ``ServerSettings``, default **true**, also a per-project override): on a T3 restart it ends the running run and
+# dispatches a continuation run on its own, so a thread Orchid saw stopped starts again. The owner turns it off in T3's settings.
+FORBIDDEN_SERVER_FLAGS = (
+    "loadBalancingEnabled", "snoozeLimitedThreads", "autoResumeLimitedThreads", "continueThreadsAfterServerUpdate",
+)
+# 0.1.15 ``IdleCompactionService``: a few minutes before the prompt cache of a completed ``claudeAgent`` run expires, T3
+# dispatches ``/compact`` into the thread by itself (a new run, ``createdBy: agent``, ``creationSource: server``) when
+# ``resolveIdleCompaction(settings, instanceId)`` is this mode. See ``idle_compaction_instances``.
+IDLE_COMPACTION_AUTO_DISPATCH = "beforeCacheExpires"
+_IDLE_COMPACTION_MODES = frozenset({"onReturn", "beforeCacheExpires", "off"})
+_CLAUDE_DRIVER = "claudeAgent"
 
 DECISION_ACCEPT = "accept"
 DECISION_DECLINE = "decline"
 DECISIONS = ("accept", "acceptForSession", "acceptAlways", "decline", "cancel")
 
 TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted", "rolled_back"})
+# ``OrchestrationV2RunStatus`` as read from the 0.1.15 nightly's server code: every status that is not terminal. A run with
+# any other status (or none) is never judged: the thread cannot be said to be finished or stopped.
+LIVE_RUN_STATUSES = frozenset({"preparing", "queued", "starting", "running", "waiting"})
+KNOWN_RUN_STATUSES = TERMINAL_RUN_STATUSES | LIVE_RUN_STATUSES
+# Work left after a run settles that can wake the thread with a new run, whatever the settings (0.1.15
+# ``derivePendingBackgroundWork`` and the providers' ``ProviderContinuationRequests`` offers): background turn items
+# (commands, dynamic tools, subagents) still active, a provider thread's ``pendingBackgroundTasks``, a pull request watch, an
+# active subagent, a delegated completion waiting for delivery. A background command ends with a wake run even when nothing
+# awaited it (Codex, Cursor and Claude offer one when it finishes), so all of it counts. ``isOrchestrationV2WorkActive``:
+# pending, running or waiting.
+ACTIVE_WORK_STATUSES = frozenset({"pending", "running", "waiting"})
+BACKGROUND_TURN_ITEM_TYPES = frozenset({"command_execution", "dynamic_tool", "subagent"})
+# 0.1.15 ``backgroundWorkKindHoldsCompletion``: background tasks of these kinds hold the thread's completion only when
+# ``awaited``; every other kind (``subagent``, ``background_task``, and here any kind this version does not know) holds it.
+_NON_HOLDING_TASK_KINDS = frozenset({"command", "monitor"})
+_PULL_REQUEST_WATCH_PREFIX = "pull-request-watch:"
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
@@ -66,6 +110,28 @@ def safe_id(value: str, *, label: str = "id") -> str:
     if not isinstance(value, str) or _SAFE_ID.fullmatch(value) is None:
         raise ProtocolError(f"{label} is not a bounded identifier")
     return value
+
+
+def normalize_server_version(value: str) -> str:
+    """A reported or configured T3 version in comparable form: surrounding whitespace and one leading ``v`` removed."""
+
+    text = value.strip()
+    return text[1:] if text[:1] in ("v", "V") else text
+
+
+def is_exact_server_version(value: str) -> bool:
+    """Whether ``value`` (already normalized) is one exact version: ``MAJOR.MINOR.PATCH`` with optional ``-prerelease`` and
+    ``+build`` identifiers (``0.1.15-nightly.20261205.5786``). ``0.1.x``, ``0.1.*``, ``>=0.1``, ranges and spaces are
+    refused."""
+
+    if not isinstance(value, str) or len(value) > MAX_SERVER_VERSION_LENGTH:
+        return False
+    match = _SERVER_VERSION.fullmatch(value)
+    if match is None:
+        return False
+    # A numeric prerelease identifier has no leading zero (``-01`` is not semver); build identifiers may.
+    prerelease = match.group("pre")
+    return not any(part.isdigit() and len(part) > 1 and part[0] == "0" for part in (prerelease or "").split("."))
 
 
 # -- RPC framing (Effect RPC, JSON serialization) ---------------------------------------------
@@ -162,6 +228,18 @@ def message_dispatch_payload(
     }
 
 
+def request_accepts_feedback(request: Mapping[str, Any] | None, decision: str) -> bool:
+    """Whether T3 takes ``feedback`` with this answer: 0.1.15 ``dispatchRuntimeRequestRespond`` refuses the whole answer
+    when feedback comes with anything but a decline of a request whose ``responseCapability`` is ``live`` with
+    ``supportsFeedback: true`` and whose kind is not ``user_input`` (Claude approvals other than questions and MCP
+    elicitations advertise it; Codex, ACP and Cursor requests do not)."""
+
+    if decision != DECISION_DECLINE or not isinstance(request, Mapping) or request.get("kind") == "user_input":
+        return False
+    capability = request.get("responseCapability")
+    return isinstance(capability, Mapping) and capability.get("type") == "live" and capability.get("supportsFeedback") is True
+
+
 def respond_payload(
     *, command_id: str, thread_id: str, request_id: str, decision: str, feedback: str | None = None
 ) -> dict[str, Any]:
@@ -174,20 +252,37 @@ def respond_payload(
         "requestId": request_id,
         "decision": decision,
     }
-    if feedback:
+    if isinstance(feedback, str) and feedback.strip():  # T3 refuses blank feedback like any other it does not take
         payload["feedback"] = feedback
     return payload
 
 
-def interrupt_payload(*, command_id: str, thread_id: str, run_id: str | None) -> dict[str, Any]:
-    payload: dict[str, Any] = {
+def interrupt_payload(*, command_id: str, thread_id: str, run_id: str) -> dict[str, Any]:
+    """``run.interrupt`` names the one run it stops: ``runId`` is required by 0.1.15's command schema."""
+
+    if not isinstance(run_id, str) or not run_id:
+        raise ProtocolError("run.interrupt needs a runId")
+    return {
         "type": COMMAND_RUN_INTERRUPT,
         "commandId": safe_id(command_id, label="commandId"),
         "threadId": thread_id,
+        "runId": run_id,
     }
-    if run_id:
-        payload["runId"] = run_id
-    return payload
+
+
+def thread_stop_payload(*, command_id: str, thread_id: str) -> dict[str, Any]:
+    return {"type": COMMAND_THREAD_STOP, "commandId": safe_id(command_id, label="commandId"), "threadId": thread_id}
+
+
+def queued_run_cancel_payload(*, command_id: str, thread_id: str, run_id: str) -> dict[str, Any]:
+    if not isinstance(run_id, str) or not run_id:
+        raise ProtocolError("queued-run.cancel needs a runId")
+    return {
+        "type": COMMAND_QUEUED_RUN_CANCEL,
+        "commandId": safe_id(command_id, label="commandId"),
+        "threadId": thread_id,
+        "runId": run_id,
+    }
 
 
 def subscribe_payload(thread_id: str, after_sequence: int | None) -> dict[str, Any]:
@@ -284,6 +379,57 @@ def forbidden_server_flags(config: Any) -> list[str]:
 
     walk(config, 8)
     return sorted(set(seen))
+
+
+def _global_idle_compaction(settings: Mapping[str, Any]) -> Any:
+    """0.1.15 ``globalIdleCompaction``: ``idleCompaction``, else the legacy ``compactIdleThreads`` (a mode, or a switch whose
+    decoded default is ``false``: on means ``beforeCacheExpires``, off ``onReturn``)."""
+
+    mode = settings.get("idleCompaction")
+    if mode is not None:
+        return mode
+    legacy = settings.get("compactIdleThreads", False)
+    if isinstance(legacy, str):
+        return legacy
+    return IDLE_COMPACTION_AUTO_DISPATCH if legacy not in (False, None, 0) else "onReturn"
+
+
+def resolve_idle_compaction(settings: Mapping[str, Any], instance_id: str) -> Any:
+    """0.1.15 ``resolveIdleCompaction``: the instance's ``config.idleCompaction`` unless absent, ``default`` or not a mode
+    (T3 then decodes ``default``), else the environment-wide mode."""
+
+    instances = settings.get("providerInstances")
+    instance = instances.get(instance_id) if isinstance(instances, Mapping) else None
+    config = instance.get("config") if isinstance(instance, Mapping) else None
+    override = config.get("idleCompaction") if isinstance(config, Mapping) else None
+    return override if override in _IDLE_COMPACTION_MODES else _global_idle_compaction(settings)
+
+
+def idle_compaction_instances(config: Any, instance_ids: Iterable[str]) -> list[str]:
+    """The given instances on which T3 would dispatch ``/compact`` into an idle thread by itself (``IdleCompactionService``):
+    a ``claudeAgent`` instance (``providerInstances[id].driver``, or the id ``claudeAgent`` when it has no entry, as T3
+    decides it) whose ``resolve_idle_compaction`` is ``beforeCacheExpires``, or whose environment-wide mode is: T3 falls back
+    to that mode whenever the instance's whole ``config`` fails to decode, which Orchid cannot judge, so a per-instance
+    ``off`` never lifts a global ``beforeCacheExpires`` here. Read from the ``settings`` of ``server.getConfig``; a config
+    without settings shows nothing (as for ``FORBIDDEN_SERVER_FLAGS``)."""
+
+    settings = config.get("settings") if isinstance(config, Mapping) else None
+    if not isinstance(settings, Mapping):
+        return []
+    instances = settings.get("providerInstances")
+    instances = instances if isinstance(instances, Mapping) else {}
+    found = []
+    for instance_id in instance_ids:
+        if instance_id in instances:
+            entry = instances[instance_id]
+            claude = isinstance(entry, Mapping) and entry.get("driver") == _CLAUDE_DRIVER
+        else:
+            claude = instance_id == _CLAUDE_DRIVER
+        if claude and IDLE_COMPACTION_AUTO_DISPATCH in (
+            resolve_idle_compaction(settings, instance_id), _global_idle_compaction(settings),
+        ):
+            found.append(instance_id)
+    return sorted(set(found))
 
 
 def parse_time(value: Any) -> datetime | None:
@@ -419,16 +565,26 @@ class ThreadView:
     # Turn items by id. The command or path an approval asks about is NOT on the runtime request: it is
     # the ``prompt`` of the ``approval_request`` item with the same ``requestId`` (recorded, 0.1.13).
     items: dict[str, dict[str, Any]] = field(default_factory=dict)
+    subagents: dict[str, dict[str, Any]] = field(default_factory=dict)
+    provider_threads: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # The thread's pull request links (``thread.pullRequests``); one with a ``watch`` wakes the thread on news.
+    pull_requests: list[dict[str, Any]] = field(default_factory=list)
     runtime_mode: str | None = None
     instance_id: str | None = None
+    worktree_path: str | None = None
+    project_id: str | None = None
 
     def ingest_projection(self, projection: Mapping[str, Any]) -> None:
         thread = projection.get("thread")
         if isinstance(thread, Mapping):
             self.runtime_mode = thread.get("runtimeMode", self.runtime_mode)
             self.instance_id = thread.get("providerInstanceId", self.instance_id)
+            self.worktree_path = thread.get("worktreePath", self.worktree_path)
+            self.project_id = thread.get("projectId", self.project_id)
+            self._pull_requests(thread)
         for key, store in (("runs", self.runs), ("attempts", self.attempts), ("runtimeRequests", self.requests),
-                           ("requests", self.requests), ("nodes", self.nodes)):
+                           ("requests", self.requests), ("nodes", self.nodes), ("subagents", self.subagents),
+                           ("providerThreads", self.provider_threads)):
             for item in _items(projection.get(key)):
                 if isinstance(item, Mapping) and isinstance(item.get("id"), str):
                     store[item["id"]] = dict(item)
@@ -441,6 +597,20 @@ class ThreadView:
     def _item(self, item: Any) -> None:
         if isinstance(item, Mapping) and isinstance(item.get("id"), str):
             self.items[item["id"]] = dict(item)
+
+    def _pull_requests(self, thread: Mapping[str, Any]) -> None:
+        if "pullRequests" in thread:
+            links = thread.get("pullRequests")
+            self.pull_requests = [dict(link) for link in links if isinstance(link, Mapping)] if isinstance(links, list) else []
+
+    def _pull_request_link(self, link: Mapping[str, Any]) -> None:
+        """``thread.pull-request-link-updated`` carries one link (``ThreadPullRequestLink``), keyed by host, repository and
+        number."""
+
+        key = tuple(str(link.get(name, "")).lower() for name in ("host", "repository", "number"))
+        kept = [old for old in self.pull_requests
+                if tuple(str(old.get(name, "")).lower() for name in ("host", "repository", "number")) != key]
+        self.pull_requests = [*kept, dict(link)]
 
     def approval_prompt(self, request_id: str, request: Mapping[str, Any] | None = None) -> tuple[str, str] | None:
         """``(requestKind, text)`` for a request: the command, or the file path.
@@ -498,6 +668,14 @@ class ThreadView:
             self.requests[payload["id"]] = dict(payload)
         elif kind == "node.updated" and isinstance(payload.get("id"), str):
             self.nodes[payload["id"]] = dict(payload)
+        elif kind == "subagent.updated" and isinstance(payload.get("id"), str):
+            self.subagents[payload["id"]] = {**self.subagents.get(payload["id"], {}), **payload}
+        elif kind == "provider-thread.updated" and isinstance(payload.get("id"), str):
+            # T3 writes the whole record (``upsertById``): a field left out of the update, such as an emptied
+            # ``pendingBackgroundTasks``, is gone, never kept from before.
+            self.provider_threads[payload["id"]] = dict(payload)
+        elif kind == "thread.pull-request-link-updated":
+            self._pull_request_link(payload)
         elif kind == "turn-item.updated":
             self._item(payload)
         elif kind == "provider-turn.updated":
@@ -506,13 +684,234 @@ class ThreadView:
             mode = payload.get("runtimeMode") if "runtimeMode" in payload else payload.get("mode")
             if isinstance(mode, str):
                 self.runtime_mode = mode
+        elif isinstance(kind, str) and kind.startswith("thread.") and "pullRequests" in payload:
+            # Events whose payload is the whole thread (``OrchestrationV2AppThreadJson``) carry its pull request links.
+            self._pull_requests(payload)
 
     def latest_run(self) -> dict[str, Any] | None:
         runs = [run for run in self.runs.values() if isinstance(run, Mapping)]
-        return max(runs, key=lambda run: int(run.get("ordinal") or 0), default=None)
+
+        def ordinal(run: Mapping[str, Any]) -> int:
+            raw = run.get("ordinal") or 0
+            if isinstance(raw, bool):
+                raise ProtocolError("run ordinal is not a number")
+            try:
+                return int(raw)
+            except (TypeError, ValueError, OverflowError):
+                raise ProtocolError("run ordinal is not a number") from None
+
+        return max(runs, key=ordinal, default=None)
 
     def pending_requests(self) -> list[dict[str, Any]]:
         return [dict(req) for req in self.requests.values() if req.get("status") == "pending"]
+
+    def background_tasks(self) -> list[dict[str, Any]]:
+        """The background work of the thread as 0.1.15 ``derivePendingBackgroundWork`` lists it (without its settled-run
+        gate, and over every provider thread): each provider thread's ``pendingBackgroundTasks``; each background turn item
+        still active (not a persistent dynamic tool, not of a rolled-back run) as ``pendingTaskFromTurnItem`` names its kind;
+        each watched pull request as ``pullRequestWatchTasks`` does. A malformed entry is an unknown kind."""
+
+        tasks: list[dict[str, Any]] = []
+        for thread in self.provider_threads.values():
+            pending = thread.get("pendingBackgroundTasks")
+            if isinstance(pending, list):
+                tasks.extend(dict(task) if isinstance(task, Mapping) else {"kind": None} for task in pending)
+            elif pending:
+                tasks.append({"kind": None})
+        rolled_back = {run_id for run_id, run in self.runs.items() if run.get("status") == "rolled_back"}
+        for item in self.items.values():
+            if item.get("type") not in BACKGROUND_TURN_ITEM_TYPES or item.get("status") not in ACTIVE_WORK_STATUSES:
+                continue
+            if item.get("type") == "dynamic_tool" and isinstance(item.get("input"), Mapping) and item["input"].get("persistent") is True:
+                continue  # T3 does not wait on a persistent dynamic tool
+            if item.get("runId") is not None and item.get("runId") in rolled_back:
+                continue
+            kind = {"subagent": "subagent", "dynamic_tool": "background_task"}.get(str(item.get("type")))
+            if kind is None:
+                kind = "monitor" if item.get("monitor") is True else "command"
+            tasks.append({"taskId": str(item.get("id")), "kind": kind})
+        for link in self.pull_requests:
+            watch = link.get("watch")
+            if watch is None or link.get("source") == "stack-dismissed":
+                continue
+            watch = watch if isinstance(watch, Mapping) else {}
+            snapshot = link.get("snapshot") if isinstance(link.get("snapshot"), Mapping) else {}
+            quiet = watch.get("checksPending") is False and watch.get("until") != "merged" and snapshot.get("state") != "merged"
+            tasks.append({"taskId": f"{_PULL_REQUEST_WATCH_PREFIX}{link.get('number')}", "kind": "monitor", "awaited": not quiet})
+        return tasks
+
+    def _active_subagent(self) -> bool:
+        return any(agent.get("status") in ACTIVE_WORK_STATUSES for agent in self.subagents.values())
+
+    def _open_delegated_completion(self) -> bool:
+        for run in self.runs.values():
+            cohort = run.get("delegatedCompletion")
+            if isinstance(cohort, Mapping) and cohort.get("disposition") == "open" and cohort.get("delivery") is not None:
+                return True
+        return False
+
+    def pending_continuation(self) -> bool:
+        """Whether T3 may start another run of this thread by itself once the current ones settle (see
+        ``ACTIVE_WORK_STATUSES``). Anything not clearly finished counts: a thread with pending work is never idle."""
+
+        return bool(self.background_tasks()) or self._active_subagent() or self._open_delegated_completion()
+
+    def continuation_holds(self) -> bool:
+        """Whether T3 itself still holds the thread's work open (0.1.15 ``backgroundWorkHoldsCompletion``): a background task
+        that is ``awaited`` or of a kind other than a plain command or monitor, an active subagent, or a delegated
+        completion waiting for delivery. Work that does not hold (a dev server left running, a monitor) still counts as
+        ``pending_continuation``: it can end in a wake run."""
+
+        holding = any(
+            task.get("awaited") is True or task.get("kind") not in _NON_HOLDING_TASK_KINDS for task in self.background_tasks()
+        )
+        return holding or self._active_subagent() or self._open_delegated_completion()
+
+
+def _sequence(value: Any) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ProtocolError("stream item without a sequence")
+    return value
+
+
+def _run_id_of(value: Any) -> str:
+    if not isinstance(value, Mapping) or not isinstance(value.get("id"), str) or not value["id"]:
+        raise ProtocolError("a run without an id")
+    return value["id"]
+
+
+def _known_status(value: Any) -> None:
+    if value not in KNOWN_RUN_STATUSES:
+        raise ProtocolError("a run with an unknown status")
+
+
+class ThreadStreamReader:
+    """The one strict reading of a ``subscribeThread`` stream that every judgment of a thread uses: whether its work is
+    finished (follow), whether it stopped (an interrupt, recovery, a retry).
+
+    The stream is always opened without ``afterSequence``, so it starts with a full snapshot of the thread (a replay from a
+    cursor is only part of the thread, and T3 may answer it with any mix of replayed events and live ones). Nothing is judged
+    before that snapshot (``current``); from then on ``view`` holds every run of the thread as of the last item read, because
+    every later event is applied in order. Anything that could hide or misstate a run raises ``ProtocolError`` instead of
+    being skipped: an item before the snapshot, another thread's data, a run without an id, two entries for one run, a
+    status outside the pinned set (or none), an event out of sequence or without one, output for a run never seen, an item
+    kind this version does not know. A caller treats that as "unknown": never finished, never stopped."""
+
+    def __init__(self, thread_id: str, view: ThreadView | None = None) -> None:
+        self.thread_id = thread_id
+        self.view = view if view is not None else ThreadView()
+        self.position: int | None = None
+        self.current = False
+
+    def read(self, item: Any) -> None:
+        if not isinstance(item, Mapping):
+            raise ProtocolError("stream item is not an object")
+        kind = item.get("kind")
+        if kind == "snapshot":
+            self._snapshot(item)
+        elif kind == "event":
+            self._event(item)
+        elif kind == "synchronized":
+            if not self.current:
+                raise ProtocolError("synchronized before a snapshot")
+        else:
+            raise ProtocolError("unknown stream item")
+
+    def _snapshot(self, item: Mapping[str, Any]) -> None:
+        if self.current:
+            raise ProtocolError("a second snapshot on one subscription")
+        sequence = _sequence(item.get("snapshotSequence"))
+        projection = item.get("projection")
+        if not isinstance(projection, Mapping):
+            raise ProtocolError("snapshot without a projection")
+        thread = projection.get("thread")
+        if not isinstance(thread, Mapping) or thread.get("id") != self.thread_id:
+            raise ProtocolError("snapshot of another thread")
+        runs = projection.get("runs")
+        if not isinstance(runs, list):
+            raise ProtocolError("snapshot without a run list")
+        seen: set[str] = set()
+        for run in runs:
+            run_id = _run_id_of(run)
+            if run_id in seen:
+                raise ProtocolError("two entries for one run")
+            _known_status(run.get("status"))
+            seen.add(run_id)
+        self.view.runs.clear()  # the snapshot is the whole run set: nothing older survives it
+        self.view.ingest_projection(projection)
+        self.position = sequence
+        self.current = True
+
+    def _event(self, item: Mapping[str, Any]) -> None:
+        if not self.current:
+            raise ProtocolError("event before a snapshot")
+        sequence = _sequence(item.get("sequence"))
+        if self.position is not None and sequence <= self.position:
+            raise ProtocolError("event out of sequence")
+        event = item.get("event")
+        if not isinstance(event, Mapping):
+            raise ProtocolError("event item without an event")
+        if "threadId" in event and event["threadId"] != self.thread_id:
+            raise ProtocolError("event of another thread")
+        kind = event.get("type")
+        payload = event.get("payload")
+        if kind in ("run.created", "run.updated"):
+            run_id = _run_id_of(payload)
+            if kind == "run.created" or run_id not in self.view.runs or "status" in payload:
+                _known_status(payload.get("status"))
+        elif kind == "run.output-submitted":
+            if not isinstance(payload, Mapping) or payload.get("runId") not in self.view.runs:
+                raise ProtocolError("output for a run never seen")
+        self.view.ingest_event(event)
+        self.position = sequence
+
+    def live_run_ids(self) -> set[str]:
+        """Every run that is not terminal (only meaningful once ``current``)."""
+
+        return {run_id for run_id, run in self.view.runs.items() if run.get("status") not in TERMINAL_RUN_STATUSES}
+
+    def leftover_background_work(self) -> bool:
+        """The worker is done but left work behind that T3 does not wait on: every run terminal, the latest one completed
+        with its output submitted, and the only work left is background work that does not hold the thread's completion
+        (``continuation_holds``), such as a dev server. That work can still wake the thread with a new run when it ends, so
+        the thread is not settled until it is stopped (``thread.stop``). A run without output never counts: the worker
+        may be waiting for that work to wake it."""
+
+        if not self.current or not self.view.runs or self.live_run_ids():
+            return False
+        if not self.view.pending_continuation() or self.view.continuation_holds():
+            return False
+        latest = self.view.latest_run()
+        return latest is not None and latest.get("status") == "completed" and bool(latest.get("output"))
+
+    def quiescent(self) -> bool:
+        """Current, every run terminal, and nothing T3 waits on that would start another run by itself. This is what the
+        view says as of ``position`` only; ``settled_against`` checks that it still holds at a later point."""
+
+        return self.current and not self.live_run_ids() and not self.view.pending_continuation()
+
+    def settled_against(self, later: "ThreadStreamReader") -> bool:
+        """True when ``later`` (a full snapshot taken on a new subscription after this reader went quiescent) shows the
+        thread exactly where this reader is: the same last sequence of the thread, the same runs with the same statuses,
+        and still quiescent. A later snapshot ahead of this reader means events this reader has not applied yet (False:
+        keep reading); one behind it is inconsistent (False). See ``docs/T3_ENGINE.md`` for what this relies on."""
+
+        if not (self.quiescent() and later.quiescent()) or later.position != self.position:
+            return False
+        mine = {run_id: run.get("status") for run_id, run in self.view.runs.items()}
+        theirs = {run_id: run.get("status") for run_id, run in later.view.runs.items()}
+        return mine == theirs
+
+    def final_run(self) -> dict[str, Any] | None:
+        """The latest run, once the stream is current and every run of the thread is terminal; else ``None``. Run ordinals
+        must be distinct positive integers, or which run is the latest is unknown (``ProtocolError``)."""
+
+        if not self.current or not self.view.runs or not self.quiescent():
+            return None
+        ordinals = [run.get("ordinal") for run in self.view.runs.values()]
+        if any(not isinstance(o, int) or isinstance(o, bool) or o < 1 for o in ordinals) or len(set(ordinals)) != len(ordinals):
+            raise ProtocolError("run ordinals do not order the runs")
+        return dict(max(self.view.runs.values(), key=lambda run: run["ordinal"]))
 
 
 def _items(value: Any) -> list[Any]:

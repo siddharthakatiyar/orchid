@@ -4,6 +4,7 @@ The generated pinned-native file contains inert text, not an executable program.
 Dispatch is additionally intercepted before process creation. These tests exercise
 real gate/resolver/adapter code, and are not live generation or review evidence.
 """
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -332,7 +333,7 @@ def test_FAKE_supervisor_owns_native_dispatch_completion_and_restart(tmp_path,mo
     assert operation.request.inputs.git.text('rev-parse','refs/heads/main')==task['base_sha']
 
 
-@pytest.mark.parametrize('mode', ['blocked','admission','incomplete','uncertain'])
+@pytest.mark.parametrize('mode', ['blocked','admission','incomplete','uncertain','upgrade'])
 def test_FAKE_terminal_failure_retains_provenance_without_redispatch(tmp_path, monkeypatch, mode):
     from execution.candidate_demo import prepare_candidate_fixture, EDITABLE_UNIT, INDEPENDENT_GREETING
     from execution.candidate_completion import CandidateCompletionBridge
@@ -370,11 +371,11 @@ def test_FAKE_terminal_failure_retains_provenance_without_redispatch(tmp_path, m
     selected.operations[execution]=operation
     from tests.supervisor import fake_restricted_transport as fake
     program = fake.PROGRAM
-    if mode in ('blocked','admission'):
+    if mode in ('blocked','admission','upgrade'):
         program = '\n'.join(line for line in program.splitlines()
             if not line.startswith("Path('greeting.py').write_text") and not line.startswith("Path('test_greeting.py').write_text"))
         program = program.replace("'files_changed':['greeting.py','test_greeting.py']", "'files_changed':[]")
-    if mode == 'blocked':
+    if mode in ('blocked','upgrade'):
         program = program.replace("'status':'proposed'", "'status':'blocked'").replace("'blocking_reason':None", "'blocking_reason':'FAKE terminal blocked'")
     if mode == 'incomplete':
         program = '\n'.join(line for line in program.splitlines() if "'type':'turn.completed'" not in line)
@@ -392,10 +393,38 @@ def test_FAKE_terminal_failure_retains_provenance_without_redispatch(tmp_path, m
         assert selected.recover(supervisor,task,execution) is None
         assert inputs.store.list_executions(task['task_id']) == []
         return
+    if mode == 'upgrade':
+        # An earlier Orchid wrote the terminal-failure execution result, then died before recording it in the database.
+        # Recovery under this version rebuilds the result: the immutable writer requires the very same bytes.
+        crashed = []
+        announce = supervisor._announce_cost
+        def crash_once(*args, **kwargs):
+            if not crashed:
+                crashed.append(True)
+                raise RuntimeError('FAKE crash before the result is recorded')
+            return announce(*args, **kwargs)
+        monkeypatch.setattr(supervisor, '_announce_cost', crash_once)
+        with pytest.raises(RuntimeError, match='FAKE crash'):
+            selected.invoke(supervisor,task,operation.prepared,SimpleNamespace(execution_id=execution),CancellationToken())
+        written = list(supervisor._task_artifacts(task['task_id']).rglob('*-execution-result.json'))
+        assert len(written) == 1 and inputs.store.list_executions(task['task_id']) == []
+        legacy = json.loads(written[0].read_text())
+        legacy.pop('failure_reason', None); legacy.pop('failure_detail', None)  # the fields older versions never wrote
+        written[0].write_bytes(json.dumps(legacy, indent=2, sort_keys=True).encode('utf-8') + b'\n')
+        before = written[0].read_bytes()
+        selected.operations.clear()
+        artifact = selected.recover(supervisor,task,execution)
+        assert artifact is not None and written[0].read_bytes() == before
+        result = supervisor._read_json_hashed(__import__('pathlib').Path(artifact['path']),artifact['sha256'])
+        assert result['failure_kind'] == 'worker_blocked' and 'failure_reason' not in result
+        assert len(calls) == 1 and len(inputs.store.list_executions(task['task_id'])) == 1
+        return
     artifact=selected.invoke(supervisor,task,operation.prepared,SimpleNamespace(execution_id=execution),CancellationToken())
     result=supervisor._read_json_hashed(__import__('pathlib').Path(artifact['path']),artifact['sha256'])
     assert result['status']=='provider_failed' and not result['worker_report']['schema_valid']
     assert result['failure_kind']==('worker_blocked' if mode=='blocked' else 'worker_failed')
+    # Only adapters that opt in surface a failure code: this record keeps the exact shape earlier versions wrote.
+    assert 'failure_reason' not in result and 'failure_detail' not in result
     failure=bridge._load(execution,'terminal-failure')
     assert failure['kind']==('terminal_blocked_proposal' if mode=='blocked' else 'candidate_admission_rejected')
     from providers.proposal import verify_proposal_link

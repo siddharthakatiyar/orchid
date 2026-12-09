@@ -11,13 +11,17 @@ rebuilds the same picture from SQLite, and `supervisor.recovery` (level-triggere
 
 Before the task selection below, every pass runs the **wait reconcile** (next section) for `PROVIDER_WAIT` and `RETRYABLE`.
 
-`orchidctl.loop.SupervisorLoop` (`src/orchidctl/loop.py`), every `--loop-interval` seconds (default 2) while idle:
+`orchidctl.loop.SupervisorLoop` (`src/orchidctl/loop.py`), every `--loop-interval` seconds (default 2) while idle. The
+next pass starts at once only when a pass changed some task's durable state (its version); a pass that drove tasks
+without changing any (a global `STOP_ALL`, a revision waiting on a remote worker) waits the interval like an idle one,
+and an identical outcome is not logged again. An accepted API submission or action (`cancel`, `retry`, `revise`, ...)
+wakes the loop at once; intake written by another process (`orchidctl cancel`) is seen at the next pass.
 
 1. Reads `list_tasks()` and picks a task when it has work:
    - it is in `DRAFT`, `READY`, `RUNNING`, `SELF_TEST`, `REVIEW` or `INTEGRATION` and is **not paused**, or
    - it has a **pending cancellation** (also when paused, as the supervisor honours cancel while paused), or
    - it is not paused and has a **pending revision** (`DONE` / `BLOCKED` / `ESCALATED` → `READY`), or
-   - it is not paused and has a **pending retry** (`BLOCKED` / `RETRYABLE` → `READY`, the `retry` action).
+   - it is not paused and has a **pending retry** (the `retry` action).
 
    A `SELF_TEST` task whose scope amendment waits for the owner with no answer queued is **not** work (no provider call, no
    polling) until the owner's `approve` action is queued ([SCOPE_AMENDMENTS.md](SCOPE_AMENDMENTS.md)).
@@ -32,6 +36,13 @@ Events appear in `GET /v1/events` exactly as when anything else drives the super
 
 A task for which a pass raises (misconfigured engine, contract mismatch) is logged to stderr and **backed off**
 exponentially (2 s doubling, capped at 5 min, in memory). The loop and the API keep serving; a restart clears the back-off.
+A **pending cancellation is never held up** by the back-off: the task is driven at the next pass and cancelled.
+
+A task whose worker context cannot be built (`ContextBuildError`: the mandatory context does not fit its byte budget, a
+repository read fails, a recorded context artifact no longer matches its hash) is backed off the same way, but after
+`MAX_CONTEXT_BUILD_ATTEMPTS` (3) consecutive failures the loop moves it to **`BLOCKED`** with the reason
+`context_build_failed: <cause>` (`blocked` event, no `reason_code`). The task is not retried further; fix the cause and
+`orchidctl retry` it. The bound is in memory, so a restart allows another 3 attempts.
 
 ## Waiting on a provider limit and retrying (Phase 1 exit criterion)
 
@@ -66,9 +77,10 @@ became RETRYABLE (15 s, 30 s, 60 s ... capped at 5 min) the loop moves it `RETRY
 `POST /v1/tasks/{id}/actions {"action": "retry"[, "reason": "..."]}` is intake, like `cancel` and `revise`. For a
 `BLOCKED` or `RETRYABLE` task it writes a `pending` row (migration `0007`, table `task_retries`) and a `retry_requested`
 event and answers `accepted: true, status: "pending"` with the task state unchanged. The supervisor reconciles it at the
-start of its next pass (`reconcile_retries`): `BLOCKED|RETRYABLE → READY` (legal edges only; an owner retry skips the
-automatic backoff), `applied`, or `refused` with a `retry_refused` event (the task moved first, or a review-only
-continuation forbids writer scheduling). Any other state is refused at intake (`accepted: false`, nothing recorded); a second
+start of its next pass (`reconcile_retries`). An applied owner retry skips automatic backoff and moves the task to
+`READY`. If [pull request publication](EXECUTION_API.md#pull-request-integration) failed, the task resumes at
+`INTEGRATION`. A retry produces a `retry_refused` event if the task moved first or a review-only continuation
+forbids writer scheduling. Any other state is refused at intake (`accepted: false`, nothing recorded); a second
 retry while one is pending is refused; the same key replays the same result, a different body under it is a 409. A paused
 task keeps its retry pending. The retry budget is **not** reset (`revise` does that); the task keeps the attempts it has.
 The action needs the loop (or any supervisor run) to take effect.
@@ -83,7 +95,7 @@ Everything below is expressed with existing `execution-api.v1` event types and o
 | resumed after the reset | `state_changed` `PROVIDER_WAIT → READY`, `reason: "provider_ready"` |
 | escalated after the bounds | `blocked` with `reason: "provider_wait_exhausted: ..."` and `reason_code: "provider_wait_exhausted"` |
 | automatic retry | `state_changed` `RETRYABLE → READY`, `reason: "automatic retry"` |
-| owner retry | `state_changed` (`retry requested: ...`), then `READY` with `reason: "operator retry"`; `retry refused: ...` when refused |
+| owner retry | `state_changed` (`retry requested: ...`), then `READY` or `INTEGRATION` with `reason: "operator retry"`; `retry refused: ...` when refused |
 
 The journal also carries the detailed `provider_wait` and `provider_ready` events (provider, account, status, limit kind,
 `retry_at`, `next_probe_at`); they have no contract form and stay internal.
@@ -121,7 +133,8 @@ orchidctl serve --token-file ~/.orchid-api-token --loop --loop-plan plan.json
 | Option | Meaning |
 | --- | --- |
 | `--loop` | Run the reconcile loop in the server process. |
-| `--loop-plan FILE` | JSON `{"implementation_plan": …, "review_plan": …[, "provider_timeout_seconds": 30]}`: the deterministic **mock engine** (the same plans `orchid-truth-slice-demo` uses). Required with `--loop`. |
+| `--loop-plan FILE` | JSON `{"implementation_plan": …, "review_plan": …[, "provider_timeout_seconds": 30]}`: the deterministic **mock engine** (the same plans `orchid-truth-slice-demo` uses). Required with `--loop` unless `--t3-config` is given. |
+| `--t3-config FILE` | Instead of `--loop-plan`: run each role on a T3 Code thread ([T3_ENGINE.md](T3_ENGINE.md)); the token comes from `$ORCHID_T3_TOKEN` or a 0600 `token_file`. |
 | `--loop-interval S` | Seconds between idle passes (default 2). |
 | `--loop-grace S` | On SIGTERM / Ctrl-C, how long to wait for the task in flight (default 30). |
 

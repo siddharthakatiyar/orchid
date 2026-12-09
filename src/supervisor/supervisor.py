@@ -9,10 +9,12 @@ import json
 import fcntl
 import math
 import os
+import re
 import subprocess
 import threading
 import time
 from dataclasses import asdict, dataclass
+from dataclasses import replace as _replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from collections.abc import Callable, Sequence
@@ -29,6 +31,7 @@ from config import (
     sha256_hex,
     to_primitive,
 )
+from config.schema import IntegrationMode
 from contracts import (
     path_matches,
     AuditMetadata,
@@ -43,6 +46,13 @@ from contracts import (
     validate_worker_output,
 )
 from contracts.limits import LimitKind, LimitSignal
+from contracts.review_report import (
+    ReviewReportDestinationError,
+    is_review_report_path,
+    reserve_review_report,
+    review_report_root,
+    unreserved_review_report_path,
+)
 from execution.process import LocalProcessRunner
 from git.worktree import WorktreeManager
 from policy import gate as policy_gate
@@ -50,8 +60,10 @@ from policy.scope_amendment import ScopeAmendmentPolicy, decide as decide_scope_
 from providers import DeterministicMockProvider, ProviderGateway, ProviderRegistry
 from state import ClaimUnavailableError, InvalidTransitionError, NotFoundError, StateStore, TaskState
 from state.availability import DEFAULT_ACCOUNT, AvailabilityStore
+from state.store import PULL_REQUEST_FAILURE_PREFIX
 
 from .context import ContextBuildError, ContextBuilder, scope_amendment_context, wrap_operator_feedback
+from .remote_runs import confirm_remote_runs_stopped, unresolved_remote_runs
 from .configured_execution import (
     ConfiguredExecutionService,
     PreparedInvocation,
@@ -59,7 +71,67 @@ from .configured_execution import (
 )
 from .integration import DeterministicIntegrator
 from .provider_wait import build_live_availability_view
+from .review_fallback import (
+    MAX_REVIEW_SLOTS,
+    SAME_FAMILY_LAST_RESORT,
+    SELECTION_KIND,
+    ReviewerCandidate,
+    is_provider_outage,
+    limited_until,
+    slot_execution_id,
+    stamp,
+)
+from .pull_request import PullRequestError, publish, worker_environment
 from .verification import DeterministicVerifier
+
+
+def _org_key(value: Any) -> str:
+    """Independence groups compare trimmed and case-folded: "Anthropic" and "anthropic" are one organisation."""
+
+    return str(value).strip().casefold()
+
+
+# A legacy-path provider result that needs a human (authentication, misconfiguration, a policy refusal, or an outcome the
+# adapter could not confirm, such as a remote run that may still be going) is blocked, never retried automatically.
+_NEEDS_HUMAN_FAILURE = "provider_unavailable"
+_NOTE_TEXT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{0,127}$")
+
+
+def _owner_allowed_same_family(selection: Mapping[str, Any] | None, normalized: Mapping[str, Any]) -> bool:
+    """The one exception to reviewer independence: the owner's ``same_model_last_resort`` chose this reviewer, durably
+    recorded before dispatch, and the result came from exactly that provider."""
+
+    return (
+        selection is not None
+        and selection.get("recorded") is True
+        and selection.get("independence") == SAME_FAMILY_LAST_RESORT
+        and selection.get("provider") == normalized.get("provider")
+    )
+
+
+def _selection_evidence(selection: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: selection[key]
+        for key in ("provider", "instance_id", "model", "independence", "independence_group", "slot", "execution_id")
+        if key in selection
+    }
+
+
+def _failure_note(normalized: Mapping[str, Any]) -> str:
+    """``:<adapter code>`` plus ``key=value`` detail for a BLOCKED reason, so ``orchidctl events`` says why a provider
+    attempt needs a human (``provider_provider_failed:needs_human:t3_version_not_pinned server_version=0.1.15``).
+    Only identifier-like values recorded in the execution result are used; anything else is left out."""
+
+    code = normalized.get("failure_reason")
+    if not isinstance(code, str) or not _NOTE_TEXT.fullmatch(code) or code == normalized.get("failure_kind"):
+        return ""
+    detail = normalized.get("failure_detail")
+    facts = [
+        f"{key}={value}"
+        for key, value in (detail.items() if isinstance(detail, Mapping) else ())
+        if isinstance(key, str) and isinstance(value, str) and _NOTE_TEXT.fullmatch(key) and _NOTE_TEXT.fullmatch(value)
+    ]
+    return ":" + " ".join([code, *facts])
 
 
 class SupervisorCrash(RuntimeError):
@@ -120,6 +192,9 @@ class TruthSliceSupervisor:
         budget_guard=None,
         scope_amendment_policy: ScopeAmendmentPolicy | None = None,
         scope_amendment_policy_source: Callable[[], ScopeAmendmentPolicy | None] | None = None,
+        integration_mode: IntegrationMode | None = None,
+        remote_run_prober=None,
+        review_selector=None,
     ) -> None:
         if configured_execution is not None and any(
             value is not None
@@ -130,6 +205,7 @@ class TruthSliceSupervisor:
                 implementation_provider,
                 review_provider,
                 provider_timeout_seconds,
+                review_selector,
             )
         ):
             raise ValueError(
@@ -148,6 +224,9 @@ class TruthSliceSupervisor:
         self.repo_path = Path(repo_path).resolve()
         self.artifact_root = Path(artifact_root).resolve()
         self.artifact_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Review reports go here, outside every worktree (``contracts.review_report``): one fresh private directory per
+        # review dispatch, written only by Orchid's adapters and never named to a worker as a writable path.
+        self.review_report_root = review_report_root(self.artifact_root)
         runtime_limits = (
             configured_execution.runtime_limits if configured_execution is not None else None
         )
@@ -161,6 +240,8 @@ class TruthSliceSupervisor:
         )
         self.worktrees = WorktreeManager(self.repo_path)
         self.verifier = DeterministicVerifier(store, self.runner)
+        self.configured_execution = configured_execution
+        self.integration_mode = None if integration_mode is None else IntegrationMode(integration_mode)
         self.integrator = DeterministicIntegrator(
             store,
             self.worktrees,
@@ -183,7 +264,6 @@ class TruthSliceSupervisor:
         )
         self.implementation_plan = dict(implementation_plan or {})
         self.review_plan = dict(review_plan or {"summary": "No blocking findings.", "findings": []})
-        self.configured_execution = configured_execution
         # Opt-in dollar budget (policy.BudgetGuard, built from the standing policy by orchidctl.service.build_supervisor).
         self.budget_guard = budget_guard
         # Opt-in scope amendments (policy.ScopeAmendmentPolicy from the standing policy; None = off, scope failures fail
@@ -193,6 +273,8 @@ class TruthSliceSupervisor:
         # service passes a reader of the durable standing policy): an owner's approval is judged against the policy of the
         # moment it is committed, never against the one this process started with.
         self.scope_amendment_policy_source = scope_amendment_policy_source
+        # Confirms a remote worker (T3 thread) of this task stopped before another worker may start (supervisor.remote_runs).
+        self.remote_run_prober = remote_run_prober
         # Live provider availability. The clock is replaceable (``self.availability.clock``).
         self.availability = AvailabilityStore(store)
         if configured_execution is not None and configured_execution.availability_overlay is None:
@@ -207,12 +289,18 @@ class TruthSliceSupervisor:
             offline_candidate.attach(self)
         self.implementation_provider = implementation_provider or "mock-worker"
         self.review_provider = review_provider or "mock-reviewer"
+        # Optional ranked reviewer chain (supervisor.review_fallback): when set, each review step picks the first ready
+        # candidate and falls over on a provider limit instead of using ``review_provider`` alone.
+        self.review_selector = review_selector
         self.provider_timeout_seconds = provider_timeout_seconds or 30
         self.crash_after_state = crash_after_state
         self._crash_raised = False
         self._active_tokens: dict[str, CancellationToken] = {}
+        # The report destination reserved for the current dispatch of each review execution (``review_report_path``).
+        self._review_reports: dict[str, Path] = {}
         self._token_lock = threading.Lock()
         if configured_execution is None and gateway is None:
+            child_environment = worker_environment() if self.integration_mode is IntegrationMode.PULL_REQUEST else None
             registry = ProviderRegistry()
             registry.register(
                 self.implementation_provider,
@@ -220,6 +308,7 @@ class TruthSliceSupervisor:
                     self.implementation_provider,
                     "mock-worker-org",
                     process_runner=self.runner,
+                    child_environment=child_environment,
                 ),
             )
             registry.register(
@@ -228,6 +317,7 @@ class TruthSliceSupervisor:
                     self.review_provider,
                     "mock-review-org",
                     process_runner=self.runner,
+                    child_environment=child_environment,
                 ),
             )
             gateway = ProviderGateway(registry)
@@ -278,11 +368,17 @@ class TruthSliceSupervisor:
                 f"ticket project_id {task['project_id']!r} does not match the project this supervisor is bound to"
             )
         self._create_or_load(task)
+        pull_request = self._pull_request_mode(task["project_id"])
+        self.verifier.child_environment = worker_environment() if pull_request else None
 
         while True:
             # Level-triggered cancel intake: the API only records a pending cancellation; applying or refusing
             # it (through the transition table) is the supervisor's job. Honoured even while paused.
             self.store.reconcile_cancellations(str(task["task_id"]))
+            if self.store.get_task(str(task["task_id"]))["state"] == TaskState.CANCELLED.value:
+                # Best effort: a cancelled task's remote worker (T3 thread) is interrupted too. Unconfirmed, its
+                # checkout is kept by recovery until it is.
+                confirm_remote_runs_stopped(self.store, str(task["task_id"]), self.remote_run_prober, stage="cancel")
             if not self._checkpoint():
                 return self._outcome(str(task["task_id"]), reason="STOP_ALL")
             durable = self.store.get_task(str(task["task_id"]))
@@ -291,11 +387,26 @@ class TruthSliceSupervisor:
             }:
                 # Per-task pause: stop at the stage boundary; durable state is untouched (docs/EXECUTION_API.md).
                 return self._outcome(str(task["task_id"]), reason="task_paused")
-            if any(r["status"] == "applied" for r in self.store.reconcile_retries(str(task["task_id"]))):
-                # Level-triggered intake: an owner `retry` row moves BLOCKED/RETRYABLE -> READY (a legal edge).
-                self._after_transition(TaskState.READY)
+            refuse = None
+            if any(r["status"] == "pending" for r in self.store.list_retries(str(task["task_id"]))) and not (
+                confirm_remote_runs_stopped(self.store, str(task["task_id"]), self.remote_run_prober, stage="retry")
+            ):
+                refuse = "a remote worker of this task (T3 thread) is not confirmed stopped; stop it, then retry"
+            retries = self.store.reconcile_retries(
+                str(task["task_id"]), resume_pull_request=pull_request, refuse_reason=refuse
+            )
+            if any(r["status"] == "applied" for r in retries):
                 durable = self.store.get_task(str(task["task_id"]))
-            if self.store.begin_revision(str(task["task_id"])) is not None:
+                self._after_transition(TaskState(durable["state"]))
+            revision_blocked = self.store.get_task(str(task["task_id"]))["state"] in {
+                TaskState.DONE.value, TaskState.BLOCKED.value, TaskState.ESCALATED.value
+            } and any(
+                r["status"] == "pending" for r in self.store.list_revisions(str(task["task_id"]))
+            ) and not confirm_remote_runs_stopped(
+                self.store, str(task["task_id"]), self.remote_run_prober, stage="revise"
+            )
+            # A revision waits (stays pending, its feedback unconsumed) while a remote worker of the task may still run.
+            if not revision_blocked and self.store.begin_revision(str(task["task_id"])) is not None:
                 # Level-triggered intake: a pending `revise` row becomes READY plus a new attempt.
                 self._after_transition(TaskState.READY)
                 durable = self.store.get_task(str(task["task_id"]))
@@ -717,12 +828,19 @@ class TruthSliceSupervisor:
                 return self._block(
                     task,
                     evidence=[self._artifact_evidence(artifact, "execution_result")],
-                    reason=f"configured_provider_{normalized['status']}",
+                    reason=f"configured_provider_{normalized['status']}{_failure_note(normalized)}",
+                )
+            if normalized.get("failure_kind") == _NEEDS_HUMAN_FAILURE:
+                return self._block(
+                    task,
+                    evidence=[self._artifact_evidence(artifact, "execution_result")],
+                    reason=f"provider_{normalized['status']}:needs_human{_failure_note(normalized)}",
                 )
             return self._retry_or_block(
                 task,
                 evidence=[self._artifact_evidence(artifact, "execution_result")],
                 reason=f"provider_{normalized['status']}",
+                block_note=_failure_note(normalized),
             )
         candidate_sha = str(worker_output.head_sha)
         action = self._plan_action(
@@ -1008,7 +1126,10 @@ class TruthSliceSupervisor:
             role="review",
             base_sha=candidate_sha,
         )
-        (record.path / ".orchid").mkdir(mode=0o700, exist_ok=True)
+        # The checkout's one writable place (never the review report's: that is outside the checkout). A repository
+        # entry already at ``.orchid`` (a file, or a symlink to anywhere) is left alone and never followed.
+        if not os.path.lexists(record.path / ".orchid"):
+            (record.path / ".orchid").mkdir(mode=0o700)
         diff_text = self._git(
             self.repo_path, "diff", "--binary", "--ignore-submodules=none", str(task["base_sha"]), candidate_sha
         )
@@ -1118,6 +1239,32 @@ class TruthSliceSupervisor:
         packet = json.loads(
             Path(review_request_artifact["payload"]["context_path"]).read_text(encoding="utf-8")
         )
+        try:
+            return self._dispatch_review(task, attempt, candidate, execution_id, review_worktree,
+                                         review_request_artifact, packet)
+        except ReviewReportDestinationError:
+            # The checkout offers no supervisor-controlled place for the report (a repository entry occupies ``.orchid``):
+            # nothing was dispatched, and a human decides.
+            return self._block(
+                task,
+                evidence=[self._artifact_evidence(review_request_artifact, "artifact")],
+                reason=ReviewReportDestinationError.code,
+            )
+        finally:
+            self._review_reports.pop(execution_id, None)
+
+    def _dispatch_review(
+        self,
+        task: Mapping[str, Any],
+        attempt: Mapping[str, Any],
+        candidate: Any,
+        execution_id: str,
+        review_worktree: Mapping[str, Any],
+        review_request_artifact: Mapping[str, Any],
+        packet: Mapping[str, Any],
+    ) -> str | None:
+        task_id = str(task["task_id"])
+        selection: dict[str, Any] | None = None
         if self.configured_execution is not None:
             implementation_executions = tuple(
                 execution
@@ -1163,6 +1310,13 @@ class TruthSliceSupervisor:
                 configured.artifact,
             )
             request_invocation_id = normalized["invocation_id"]
+        elif self.review_selector is not None:
+            terminal, chained = self._invoke_review_chain(
+                task, attempt, str(candidate), execution_id, review_worktree, review_request_artifact, packet
+            )
+            if chained is None:
+                return terminal
+            normalized, worker_output, result_artifact, request_invocation_id, selection = chained
         else:
             request = self._provider_request(
                 task,
@@ -1190,20 +1344,29 @@ class TruthSliceSupervisor:
                 return self._block(
                     task,
                     evidence=[self._artifact_evidence(result_artifact, "execution_result")],
-                    reason=f"configured_review_provider_{normalized['status']}",
+                    reason=f"configured_review_provider_{normalized['status']}{_failure_note(normalized)}",
+                )
+            if normalized.get("failure_kind") == _NEEDS_HUMAN_FAILURE:
+                return self._block(
+                    task,
+                    evidence=[self._artifact_evidence(result_artifact, "execution_result")],
+                    reason=f"review_provider_{normalized['status']}:needs_human{_failure_note(normalized)}",
                 )
             return self._retry_or_block(
                 task,
                 evidence=[self._artifact_evidence(result_artifact, "execution_result")],
                 reason=f"review_provider_{normalized['status']}",
+                block_note=_failure_note(normalized),
             )
         findings = self._validate_findings(task, execution_id, str(candidate), worker_output.findings)
         implementation_orgs = {
-            execution["provider_org"]
+            _org_key(execution["provider_org"])
             for execution in self.store.list_executions(task_id)
             if execution["role"] in {"implement", "revise"}
         }
-        if normalized["provider_org"] in implementation_orgs:
+        if _org_key(normalized["provider_org"]) in implementation_orgs and not _owner_allowed_same_family(
+            selection, normalized
+        ):
             return self._block(
                 task,
                 evidence=[self._artifact_evidence(result_artifact, "review")],
@@ -1242,6 +1405,8 @@ class TruthSliceSupervisor:
                 "verdict": verdict,
                 "findings": findings,
                 "provider_org": normalized["provider_org"],
+                # Only for a step chosen from a reviewer chain, so a review written before the chain existed is unchanged.
+                **({"reviewer_selection": _selection_evidence(selection)} if selection and selection.get("recorded") else {}),
             },
         )
         review_artifact = self.store.record_artifact(
@@ -1307,7 +1472,77 @@ class TruthSliceSupervisor:
         self._after_transition(TaskState.INTEGRATION)
         return None
 
+    def _pull_request_mode(self, project_id: str | None) -> bool:
+        if self.integration_mode is not None:
+            return self.integration_mode is IntegrationMode.PULL_REQUEST
+        if self.configured_execution is None or project_id is None:
+            return False
+        project = self.configured_execution.resolved.config.projects.entries.get(project_id)
+        return project is not None and project.integration_mode is IntegrationMode.PULL_REQUEST
+
+    def _publish_pull_request(self, task: Mapping[str, Any]) -> str | None:
+        task_id = str(task["task_id"])
+        candidate = str(self._latest_execution(task_id, roles={"implement", "revise"})["output_sha"])
+        evidence = [self._commit_evidence("candidate", candidate)]
+        if self.offline_candidate is not None:
+            return self._block(task, evidence=evidence, reason="pull_request_requires_online_execution")
+        reviews = self.store.list_reviews(task_id)
+        if not reviews or reviews[-1]["candidate_sha"] != candidate:
+            return self._block(task, evidence=evidence, reason="pull_request_candidate_not_reviewed")
+
+        execution_id = f"integrate-{task_id}-{candidate[:12]}"
+        token = CancellationToken()
+        self.store.acquire_integration_lock(task_id, execution_id)
+        self._register_token(execution_id, token)
+
+        def active() -> bool:
+            return (
+                not token.cancelled
+                and self.store.get_control_mode()["mode"] == "RUNNING"
+                and self.store.get_task(task_id)["state"] == "INTEGRATION"
+                and not self.store.is_task_paused(task_id)
+            )
+
+        def interrupted() -> str:
+            return "STOP_ALL" if self.store.get_task(task_id)["state"] == "CANCELLED" else "publication_paused"
+
+        try:
+            record = self.integrator.prepare_worktree(task_id, execution_id, candidate)
+            if self._git(record.path, "rev-parse", "HEAD").strip() != candidate:
+                return self._block(task, evidence=evidence, reason="pull_request_candidate_changed")
+            tests = self.verifier.run_required_tests(
+                task, stage="integration", candidate_sha=candidate, worktree=record.path, cancellation=token,
+            )
+            if not active():
+                return interrupted()
+            if not tests or any(test["status"] != "succeeded" for test in tests):
+                return self._retry_or_block(task, evidence=evidence, reason="integration_failed")
+            try:
+                pr = publish(
+                    self.repo_path, task, candidate=candidate, previous=self.store.get_pull_request(task_id),
+                    timeout=self.integrator.git_timeout_seconds, active=active,
+                )
+            except PullRequestError as error:
+                if not active():
+                    return interrupted()
+                return self._block(task, evidence=evidence, reason=f"{PULL_REQUEST_FAILURE_PREFIX}{error}")
+            if pr is None or not active():
+                return interrupted()
+            result = self.store.transition_task(
+                task_id, TaskState.DONE, evidence=evidence, unless_stopped=True, pull_request=pr,
+                reason="pull request published",
+            )
+            if result["state"] != TaskState.DONE.value:
+                return "STOP_ALL"
+            self._after_transition(TaskState.DONE)
+            return "done"
+        finally:
+            self._unregister_token(execution_id)
+            self.store.release_integration_lock(task_id, execution_id)
+
     def _integrate(self, task: Mapping[str, Any]) -> str | None:
+        if self._pull_request_mode(task["project_id"]):
+            return self._publish_pull_request(task)
         if self.offline_candidate is not None:
             self.offline_candidate.verify(task)
             self.offline_candidate.authorize_integration(task)
@@ -1421,6 +1656,260 @@ class TruthSliceSupervisor:
         self._after_transition(TaskState.DONE)
         return "done"
 
+    # -- reviewer chain (supervisor.review_fallback) ------------------------------------------------------------------
+
+    def _invoke_review_chain(
+        self,
+        task: Mapping[str, Any],
+        attempt: Mapping[str, Any],
+        candidate_sha: str,
+        execution_id: str,
+        review_worktree: Mapping[str, Any],
+        review_request_artifact: Mapping[str, Any],
+        packet: Mapping[str, Any],
+    ) -> tuple[str | None, tuple[dict[str, Any], WorkerOutput | None, dict[str, Any], str, dict[str, Any]] | None]:
+        """Run one review step on the first ready reviewer of the chain, falling over on a provider limit.
+
+        Returns ``(terminal_reason, None)`` when no reviewer could take the step, else ``(None, (normalized, output,
+        result artifact, invocation id, selection))`` for the attempt that settled it (a verdict, or any failure that is
+        not a provider limit, which the caller handles exactly as before). Replays durably: each slot's selection and
+        result are recorded, so a restart walks the same slots and resumes the in-flight one with the same reviewer."""
+
+        task_id = str(task["task_id"])
+        chain = list(self.review_selector.candidates())
+        tried: list[dict[str, Any]] = []
+        slot = 0
+        try:
+            while slot < MAX_REVIEW_SLOTS:
+                slot_id = slot_execution_id(execution_id, slot)
+                selection = self._recorded_review_selection(task_id, slot_id)
+                if selection is None:
+                    selected, skipped = self._select_reviewer(chain, {item["provider"] for item in tried})
+                    if selected is None:
+                        return self._no_reviewer_available(
+                            task, chain, tried, skipped, evidence=[self._artifact_evidence(review_request_artifact, "artifact")]
+                        ), None
+                    selection = self._record_review_selection(
+                        task, execution_id, slot, slot_id, candidate_sha, selected, skipped, tried
+                    )
+                replay = self.store.get_artifact(f"execution-result-{slot_id}") is not None
+                request = self._provider_request(
+                    task,
+                    execution_id=slot_id,
+                    role="review",
+                    attempt=int(attempt["attempt_number"]),
+                    branch=review_worktree["branch"],
+                    worktree=Path(review_worktree["path"]),
+                    input_sha=candidate_sha,
+                    candidate_sha=candidate_sha,
+                    context_path=Path(review_request_artifact["payload"]["context_path"]),
+                    packet=packet,
+                    provider=str(selection["provider"]),
+                )
+                normalized, output, artifact = self._invoke_or_recover(task, attempt_id=attempt["id"], request=request)
+                if not is_provider_outage(normalized) or self.store.get_task(task_id)["state"] != TaskState.REVIEW.value:
+                    return None, (normalized, output, artifact, request.invocation_id, selection)
+                record = self._observe_reviewer_limit(chain, selection, normalized, artifact)
+                failed = {
+                    "provider": str(selection["provider"]),
+                    "model": selection.get("model"),
+                    "execution_id": slot_id,
+                    "failure_reason": normalized.get("failure_reason") or normalized.get("failure_kind"),
+                    "retry_at": record,
+                }
+                tried.append(failed)
+                if not replay:
+                    self.availability.append_task_event(
+                        task_id, "reviewer_fallover", actor="supervisor",
+                        evidence=[self._artifact_evidence(artifact, "execution_result")],
+                        details={
+                            **failed,
+                            "reason": f"reviewer {selection['provider']}/{selection.get('model')} unavailable "
+                                      f"({failed['failure_reason']}); trying the next reviewer",
+                        },
+                    )
+                slot += 1
+            raise RuntimeError("review step exceeded the reviewer fallback bound")
+        finally:
+            for index in range(slot + 1):
+                self._review_reports.pop(slot_execution_id(execution_id, index), None)
+
+    def _recorded_review_selection(self, task_id: str, slot_id: str) -> dict[str, Any] | None:
+        """The reviewer recorded for this slot; for a review dispatched before the chain existed (an invocation but no
+        selection record), the provider that invocation names. Never re-picked."""
+
+        artifact = self.store.get_artifact(f"review-selection-{slot_id}")
+        if artifact is not None:
+            return {**dict(artifact["payload"]), "recorded": True}
+        invocation = self.store.get_artifact(f"invocation-{slot_id}")
+        if invocation is None:
+            return None
+        payload = self._read_json_hashed(Path(invocation["path"]), invocation["sha256"])
+        return {"provider": str(payload.get("provider")), "execution_id": slot_id, "recorded": False}
+
+    def _select_reviewer(
+        self, chain: list[ReviewerCandidate], used: set[str]
+    ) -> tuple[ReviewerCandidate | None, list[dict[str, Any]]]:
+        now = self.availability.now()
+        skipped: list[dict[str, Any]] = []
+        for candidate in chain:
+            entry = {"provider": candidate.provider, "model": candidate.model, "independence": candidate.independence}
+            if candidate.provider in used:
+                skipped.append({**entry, "reason": "already_tried_this_step"})
+                continue
+            until = limited_until(self.availability, candidate, now)
+            if until is not None:
+                skipped.append({**entry, "reason": "usage_limited", "retry_at": stamp(until)})
+                continue
+            try:
+                refusal = self.review_selector.refusal(candidate)
+            except Exception:
+                refusal = "selector_error"
+            if refusal:
+                skipped.append({**entry, "reason": str(refusal)})
+                continue
+            return candidate, skipped
+        return None, skipped
+
+    def _record_review_selection(
+        self,
+        task: Mapping[str, Any],
+        review_execution_id: str,
+        slot: int,
+        slot_id: str,
+        candidate_sha: str,
+        selected: ReviewerCandidate,
+        skipped: list[dict[str, Any]],
+        tried: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        task_id = str(task["task_id"])
+        selection = {
+            "contract_version": "1",
+            "review_execution_id": review_execution_id,
+            "slot": slot,
+            "execution_id": slot_id,
+            "candidate_sha": candidate_sha,
+            **selected.to_dict(),
+            "skipped": skipped,
+            "fallover_from": [dict(item) for item in tried],
+        }
+        path, digest = self._write_json_immutable(
+            self._task_artifacts(task_id) / slot_id / "reviewer-selection.json", selection
+        )
+        artifact = self.store.record_artifact(
+            artifact_id=f"review-selection-{slot_id}", task_id=task_id, kind=SELECTION_KIND, stage="review",
+            sha256=digest, path=str(path), payload=selection,
+        )
+        last_resort = selected.independence == SAME_FAMILY_LAST_RESORT
+        reason = f"reviewer {selected.label} selected ({selected.independence})"
+        if last_resort:
+            reason += ": no independent reviewer was ready; the implementer's model reviews in a new thread"
+        self.availability.append_task_event(
+            task_id, "reviewer_selected", actor="supervisor",
+            evidence=[self._artifact_evidence(artifact, "artifact")],
+            details={"reason": reason, **selected.to_dict(), "slot": slot, "execution_id": slot_id,
+                     "skipped": skipped},
+        )
+        return {**selection, "recorded": True}
+
+    def _observe_reviewer_limit(
+        self,
+        chain: list[ReviewerCandidate],
+        selection: Mapping[str, Any],
+        normalized: Mapping[str, Any],
+        artifact: Mapping[str, Any],
+    ) -> str | None:
+        """Record the reviewer's limit in the tracker (idempotent per result) and return its reset time, if known."""
+
+        candidate = next((item for item in chain if item.provider == selection.get("provider")), None)
+        if candidate is None or candidate.availability_key is None:
+            return None
+        raw = normalized.get("limit_signal")
+        signal = LimitSignal.from_dict(raw) if isinstance(raw, Mapping) else LimitSignal(LimitKind.USAGE_WINDOW, None, "review_fallback")
+        record = self.availability.get(*candidate.availability_key)
+        # The adapter may have recorded this very limit already (the T3 adapter does, under the same key): observe it
+        # again only when the tracker does not hold it yet, so the backoff count is not doubled.
+        current = limited_until(self.availability, candidate, self.availability.now())
+        if current is None or (signal.retry_at is not None and current < signal.retry_at):
+            record = self.availability.observe_limit(
+                candidate.availability_key[0], signal, account=candidate.availability_key[1],
+                observation_key=str(artifact["id"]),
+            )
+        return record.to_dict()["retry_at"]
+
+    def _no_reviewer_available(
+        self,
+        task: Mapping[str, Any],
+        chain: list[ReviewerCandidate],
+        tried: list[dict[str, Any]],
+        skipped: list[dict[str, Any]],
+        *,
+        evidence: list[dict[str, Any]],
+    ) -> str:
+        """No candidate can take the step: BLOCKED (no task retry is spent) with a reason naming that, and the earliest
+        known reset among the limited candidates as ``retry_at``."""
+
+        task_id = str(task["task_id"])
+        now = self.availability.now()
+        resets = [until for until in (limited_until(self.availability, item, now) for item in chain) if until is not None]
+        retry_at = stamp(min(resets)) if resets else None
+        reason = "no_reviewer_available" + (f":retry_at={retry_at}" if retry_at else "")
+        if self.store.get_task(task_id)["state"] == TaskState.REVIEW.value:
+            self.availability.append_task_event(
+                task_id, "reviewer_unavailable", actor="supervisor", evidence=evidence,
+                details={"reason": reason, "retry_at": retry_at, "skipped": skipped, "tried": tried},
+            )
+        return self._block(task, evidence=evidence, reason=reason)
+
+    def _reserve_review_report(self, execution_id: str) -> Path:
+        path = reserve_review_report(self.review_report_root)
+        self._review_reports[execution_id] = path
+        return path
+
+    def _is_review_report(self, path: Path | str | None) -> bool:
+        """``path`` is a review report destination under this supervisor's own report root."""
+
+        if not is_review_report_path(path):
+            return False
+        root = self.review_report_root.resolve()
+        return Path(os.path.normpath(str(path))).parent.parent == root
+
+    def _review_request_path(self, bound: Path | str | None) -> Path:
+        """The ``output_path`` of a review request rebuilt during recovery: the destination bound to the original
+        invocation when it is one of this supervisor's report directories, otherwise (an earlier version's path inside
+        the checkout, or no recorded invocation) a placeholder that is never written. Nothing in the checkout is resolved,
+        so a repository entry at ``.orchid`` cannot make the request invalid."""
+
+        if self._is_review_report(bound):
+            return Path(os.path.normpath(str(bound)))
+        return unreserved_review_report_path(self.review_report_root)
+
+    def _check_review_report_path(self, report_path: str, bound: Path | None) -> None:
+        """A persisted review result names either one of this supervisor's report directories or exactly the path its
+        invocation was bound to (a result an earlier version wrote under the ticket's path)."""
+
+        if self._is_review_report(report_path):
+            return
+        if bound is None or os.path.realpath(report_path) != os.path.realpath(bound):
+            raise RuntimeError("persisted review report path does not match its invocation")
+
+    def review_report_path(self, execution_id: str) -> Path:
+        """The report destination reserved for the dispatch of review ``execution_id`` now in progress."""
+
+        try:
+            return self._review_reports[execution_id]
+        except KeyError:
+            raise RuntimeError(f"no review report destination is reserved for {execution_id!r}") from None
+
+    def _bound_report_path(self, invocation_artifact_id: str) -> Path | None:
+        """The ``output_path`` persisted with an invocation, if that invocation was recorded."""
+
+        artifact = self.store.get_artifact(invocation_artifact_id)
+        if artifact is None:
+            return None
+        value = self._read_json_hashed(Path(artifact["path"]), artifact["sha256"]).get("output_path")
+        return Path(value) if isinstance(value, str) and value else None
+
     def _provider_request(
         self,
         task: Mapping[str, Any],
@@ -1452,7 +1941,13 @@ class TruthSliceSupervisor:
             f"invoke-{execution_id}",
             worker,
             provider,
-            output_path=worktree / task["required_report"]["relative_path"],
+            # A review dispatch binds its own reserved destination outside the checkout (``_invoke_or_recover``); until
+            # then the request names a placeholder there that is never created.
+            output_path=(
+                unreserved_review_report_path(self.review_report_root)
+                if role == "review"
+                else worktree / task["required_report"]["relative_path"]
+            ),
         )
 
     def _worker_input(
@@ -1508,7 +2003,11 @@ class TruthSliceSupervisor:
         service = self.configured_execution
         assert service is not None
         task_id = str(task["task_id"])
-        output_path = worktree / task["required_report"]["relative_path"]
+        # Implementation and revision write the ticket's report path. A review report goes to a private directory the
+        # supervisor reserves per dispatch outside every worktree; recovery reads the path persisted with the invocation.
+        output_path: Path | None = (
+            None if role == "review" else worktree / task["required_report"]["relative_path"]
+        )
         artifacts = self.store.list_artifacts(task_id)
         result_artifacts = [
             artifact
@@ -1575,8 +2074,15 @@ class TruthSliceSupervisor:
                 candidate_sha=candidate_sha,
                 packet=packet,
             )
+            bound = (
+                self._bound_report_path(f"invocation-{unresolved_invocations[-1]['payload']['invocation_id']}")
+                if unresolved_invocations
+                else None
+            )
             request = service.provider_request_from_snapshot(
-                snapshot, worker, output_path=output_path
+                snapshot,
+                worker,
+                output_path=self._review_request_path(bound) if role == "review" else bound or output_path,
             )
             target = selected_target_from_snapshot(snapshot)
             raw = ProviderExecutionResult(
@@ -1655,6 +2161,10 @@ class TruthSliceSupervisor:
             budget_stop = self._block_for_budget(task, role)
             if budget_stop is not None:
                 return _ConfiguredCallOutcome(None, None, None, budget_stop=budget_stop)
+            if role == "review":
+                # A fresh destination per dispatch, before anything of this invocation is persisted.
+                output_path = self._reserve_review_report(execution_id)
+            assert output_path is not None
             routing_request = service.routing_request(
                 execution_id=execution_id,
                 project_id=str(task["project_id"]),
@@ -1687,7 +2197,7 @@ class TruthSliceSupervisor:
                         or target.provider_family.value != 'deepseek' or target.adapter_alias != 'opencode_v1'
                         or target.billing_mode.value != 'api' or prepared.invocation_id != execution_id
                         or {c.snapshot_id for c in contributors} != {continuation['details']['contributor_snapshot_id']}
-                        or any(c.independence_group == target.independence_group for c in contributors)):
+                        or any(_org_key(c.independence_group) == _org_key(target.independence_group) for c in contributors)):
                     raise CandidateError('review_continuation_selected_snapshot_invalid')
             worker = self._worker_input(
                 task,
@@ -1794,7 +2304,7 @@ class TruthSliceSupervisor:
         input_sha: str,
         candidate_sha: str | None,
         packet: Mapping[str, Any],
-        output_path: Path,
+        output_path: Path | None,
         artifact: Mapping[str, Any],
     ) -> _ConfiguredCallOutcome:
         service = self.configured_execution
@@ -1804,6 +2314,18 @@ class TruthSliceSupervisor:
             raise RuntimeError("configured execution result has no snapshot reference")
         snapshot = service.load_verified_snapshot(snapshot_id)
         target = selected_target_from_snapshot(snapshot)
+        payload = self._read_json_hashed(Path(artifact["path"]), artifact["sha256"])
+        report = payload["worker_report"]
+        # The report path bound to the original invocation (persisted before dispatch), so a result written by an earlier
+        # version, or for a review dispatched to a reserved directory, is read where it was written.
+        bound = self._bound_report_path(f"invocation-{snapshot.invocation_id}")
+        if role == "review":
+            self._check_review_report_path(report["path"], bound)
+            output_path = self._review_request_path(report["path"])
+        else:
+            output_path = bound or output_path or Path(report["path"])
+            if Path(report["path"]).resolve() != output_path.resolve():
+                raise RuntimeError("persisted configured worker report path mismatch")
         worker = self._worker_input(
             task,
             execution_id=execution_id,
@@ -1819,7 +2341,6 @@ class TruthSliceSupervisor:
         request = service.provider_request_from_snapshot(
             snapshot, worker, output_path=output_path
         )
-        payload = self._read_json_hashed(Path(artifact["path"]), artifact["sha256"])
         if any(
             (
                 payload.get("invocation_id") != snapshot.invocation_id,
@@ -1833,9 +2354,6 @@ class TruthSliceSupervisor:
         ):
             raise RuntimeError("persisted configured execution result identity mismatch")
         output = None
-        report = payload["worker_report"]
-        if Path(report["path"]).resolve() != output_path.resolve():
-            raise RuntimeError("persisted configured worker report path mismatch")
         if report["schema_valid"]:
             output = validate_worker_output(
                 self._read_json_hashed(Path(report["path"]), report["sha256"]),
@@ -2334,8 +2852,16 @@ class TruthSliceSupervisor:
                 raise RuntimeError("persisted execution result identity does not match recovery request")
             output = None
             report_path = payload["worker_report"]["path"]
-            if Path(report_path).resolve() != Path(request.output_path):
-                raise RuntimeError("persisted worker report path does not match recovery request")
+            # Read the report where the original invocation was told to write it (an earlier version's path, or this
+            # review's reserved directory), not where this request would put a new one.
+            bound = self._bound_report_path(f"invocation-{request.worker.execution_id}")
+            if request.worker.role == "review":
+                self._check_review_report_path(report_path, bound)
+                request = _replace(request, output_path=self._review_request_path(report_path))
+            else:
+                request = _replace(request, output_path=bound or Path(report_path))
+                if Path(report_path).resolve() != Path(request.output_path):
+                    raise RuntimeError("persisted worker report path does not match recovery request")
             if payload["worker_report"]["schema_valid"]:
                 report_payload = self._read_json_hashed(
                     Path(report_path), payload["worker_report"]["sha256"]
@@ -2351,6 +2877,11 @@ class TruthSliceSupervisor:
             )
             if invocation_payload.get("invocation_id") != request.invocation_id:
                 raise RuntimeError("persisted invocation identity does not match recovery request")
+            bound_output = invocation_payload.get("output_path")
+            if request.worker.role == "review":
+                request = _replace(request, output_path=self._review_request_path(bound_output))
+            elif isinstance(bound_output, str):
+                request = _replace(request, output_path=Path(bound_output))
             identity = self.gateway.identity(request.provider_name)
             audit = (
                 AuditMetadata.for_request(request, identity)
@@ -2365,14 +2896,27 @@ class TruthSliceSupervisor:
                     "none",
                 )
             )
+            # A remote worker of this invocation (a T3 thread) may still be running after the restart: it is interrupted and
+            # confirmed stopped before the attempt counts as failed; otherwise the attempt needs a human (BLOCKED).
+            stopped = confirm_remote_runs_stopped(
+                self.store, task_id, self.remote_run_prober, stage=request.worker.role,
+                execution_ids=[request.worker.execution_id],
+            )
             raw = ProviderExecutionResult(
-                NormalizedOutcome.FAILED,
+                NormalizedOutcome.FAILED if stopped else NormalizedOutcome.NEEDS_HUMAN,
                 audit,
-                failure_reason="invocation_outcome_missing_after_restart",
+                failure_reason="invocation_outcome_missing_after_restart" if stopped else "remote_run_unconfirmed",
+                # Surfaced (execution result, BLOCKED reason) only when a human is needed: why the attempt is held.
+                failure_code=None if stopped else "remote_run_unconfirmed",
             )
             output = None
             normalized = self._normalized_payload(task, request, raw, output)
         else:
+            if request.worker.role == "review":
+                request = _replace(
+                    request,
+                    output_path=self._reserve_review_report(request.worker.execution_id),
+                )
             invocation_path, invocation_hash = self._write_json_immutable(
                 self._task_artifacts(task_id) / request.worker.execution_id / "invocation.json",
                 {
@@ -2397,14 +2941,32 @@ class TruthSliceSupervisor:
                 path=str(invocation_path),
                 payload={"invocation_id": request.invocation_id},
             )
-            token = CancellationToken()
-            self._register_token(request.worker.execution_id, token)
-            try:
-                if token.cancelled:
-                    raise ClaimUnavailableError('provider dispatch stopped')
-                raw = self.gateway.invoke(request, token)
-            finally:
-                self._unregister_token(request.worker.execution_id)
+            others = {
+                str(run["execution_id"]) for run in unresolved_remote_runs(self.store, task_id)
+            } - {request.worker.execution_id}
+            if others and not confirm_remote_runs_stopped(
+                self.store, task_id, self.remote_run_prober, stage=request.worker.role, execution_ids=others
+            ):
+                # Never a second worker beside one that may still run: no dispatch, a result that needs a human.
+                identity = self.gateway.identity(request.provider_name)
+                raw = ProviderExecutionResult(
+                    NormalizedOutcome.NEEDS_HUMAN,
+                    AuditMetadata.for_request(request, identity) if identity is not None else AuditMetadata(
+                        request.invocation_id, request.worker.execution_id, request.provider_name,
+                        "unconfigured", "unconfigured", request.model_class, "none",
+                    ),
+                    failure_reason="remote_run_unconfirmed",
+                    failure_code="remote_run_unconfirmed",
+                )
+            else:
+                token = CancellationToken()
+                self._register_token(request.worker.execution_id, token)
+                try:
+                    if token.cancelled:
+                        raise ClaimUnavailableError('provider dispatch stopped')
+                    raw = self.gateway.invoke(request, token)
+                finally:
+                    self._unregister_token(request.worker.execution_id)
             output = raw.worker_output
             normalized = self._normalized_payload(task, request, raw, output)
 
@@ -2500,6 +3062,15 @@ class TruthSliceSupervisor:
                 None,
                 "adapter_status",
             )
+        failure_facts: dict[str, Any] = {}
+        if status != "succeeded" and result is not None and result.failure_code:
+            # The adapter's safe code (``t3_version_not_pinned``, ``t3_thread_may_be_running``...) and its bounded detail:
+            # the owner's answer to "why", which ``failure_kind`` (a routing class) does not carry. Never native text. Only
+            # adapters that opt in set ``failure_code``; every other result (and one rebuilt from an older record during
+            # recovery) keeps the exact bytes earlier versions wrote, which the immutable writer compares.
+            failure_facts["failure_reason"] = result.failure_code
+            if result.failure_detail:
+                failure_facts["failure_detail"] = dict(result.failure_detail)
         started_at = audit.started_at if audit else datetime.now(UTC).isoformat().replace("+00:00", "Z")
         finished_at = audit.finished_at if audit and audit.finished_at else datetime.now(UTC).isoformat().replace("+00:00", "Z")
         return {
@@ -2512,6 +3083,7 @@ class TruthSliceSupervisor:
             "attempt": request.worker.attempt,
             "status": status,
             "failure_kind": failure_kind,
+            **failure_facts,
             "provider": provider or audit.provider,
             "provider_org": provider_org or audit.provider_org,
             "model": model or audit.model,
@@ -2600,12 +3172,16 @@ class TruthSliceSupervisor:
         *,
         evidence: list[dict[str, Any]],
         reason: str,
+        block_note: str = "",
     ) -> str:
+        """``block_note`` (``_failure_note``: the opted-in adapter's safe code, else empty) is appended to the reason only
+        when the task is blocked, so the owner sees why; a RETRYABLE reason stays as it was."""
+
         durable = self.store.get_task(str(task["task_id"]))
         if durable["state"] == TaskState.CANCELLED.value:
             return "STOP_ALL"
         if self.store.review_continuation(str(task['task_id'])) is not None:
-            return self._block(task, evidence=evidence, reason='review_continuation:' + reason)
+            return self._block(task, evidence=evidence, reason='review_continuation:' + reason + block_note)
         if durable["retry_count"] < durable["max_retries"]:
             transitioned = self.store.transition_task(
                 str(task["task_id"]),
@@ -2618,7 +3194,7 @@ class TruthSliceSupervisor:
                 return "STOP_ALL"
             self._after_transition(TaskState.RETRYABLE)
             return reason
-        return self._block(task, evidence=evidence, reason=f"retry_exhausted:{reason}")
+        return self._block(task, evidence=evidence, reason=f"retry_exhausted:{reason}{block_note}")
 
     def _block(
         self,

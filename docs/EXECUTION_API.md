@@ -23,7 +23,7 @@ curl -H "Authorization: Bearer $(cat ~/.orchid-api-token)" http://127.0.0.1:8765
 | `--port` | Default 8765; `0` picks a free port (printed on start; one `{"kind":"server","url":…}` line with `--json`). |
 | `--token-file` | The token file. Else `$ORCHID_API_TOKEN_FILE`, else `$ORCHID_API_TOKEN`. |
 | `--slots` | Worker slots reported by `/v1/capacity` (default 1). |
-| `--loop`, `--loop-plan`, `--loop-interval`, `--loop-grace` | Opt-in supervisor reconcile loop (off by default): [SUPERVISOR_LOOP.md](SUPERVISOR_LOOP.md). |
+| `--loop`, `--loop-plan`, `--t3-config`, `--loop-interval`, `--loop-grace` | Opt-in supervisor reconcile loop (off by default): [SUPERVISOR_LOOP.md](SUPERVISOR_LOOP.md); `--t3-config` selects the T3 Code engine ([T3_ENGINE.md](T3_ENGINE.md)). |
 | `--root`, `--db` | As for every `orchidctl` command. |
 
 ### Security
@@ -103,7 +103,7 @@ The request is an `action_request` (`idempotency_key`, `action`, plus `gate`/`de
 | `approve {gate, decision[, reason]}` | Done for **`scope_amendment:<id>` gates** (see [Approve](#approve-scope-amendments) and [SCOPE_AMENDMENTS.md](SCOPE_AMENDMENTS.md)): intake, `200` with `status: "pending"`, `409` refused when the gate is not pending. Any other `gate` is `501`: no other human gate exists. |
 | `continue_review` | `501`: not exposed through the API yet (it exists as an internal supervisor operation). |
 | `pause`, `resume` | Done, per task (see [Pause and resume](#pause-and-resume)). Orchid's global control mode stays `orchidctl pause`/`resume` without `--task`. |
-| `retry` | Done, as intake for `BLOCKED` and `RETRYABLE` tasks (see [SUPERVISOR_LOOP.md](SUPERVISOR_LOOP.md#the-retry-action)): `200` with `status: "pending"`, the supervisor applies it as `→ READY`; `409` with `accepted: false` for any other state. |
+| `retry` | Done, as intake for `BLOCKED` and `RETRYABLE` tasks (see [SUPERVISOR_LOOP.md](SUPERVISOR_LOOP.md#the-retry-action)): `200` with `status: "pending"`, the supervisor applies it as `→ READY` or resumes failed publication at `INTEGRATION`; `409` with `accepted: false` for any other state. |
 
 A `501` changes nothing. `cancel`, `revise`, `retry`, `pause`, `resume` and `approve` use an **action idempotency ledger**
 (`api_action_ledger`, migration 0005), keyed by `(task, idempotency_key)` and the digest of the request: a replay of the
@@ -206,14 +206,40 @@ contract form. Revise and per-task pause/resume are visible as `state_changed` e
 | Type | Source | Notes |
 |---|---|---|
 | `accepted`, `state_changed`, `done`, `blocked`, `failed` | task state transitions | as before |
+| `pr_opened`, `pr_updated` | successful pull request publication | `{url, number, branch, head_sha, draft}` |
 | `gate_result` | the review verdict; and the outcome of a test whose failure was **rerun** | gate `test_rerun:<test_id>`, same payload shape as any gate (below) |
 | `artifact` | every artifact recorded after this change, with a content hash and a regular file on disk | `{kind, sha256, bytes}`; `bytes` is the file's real size. Kinds: `test_result` and `flaky_test` → `test_report`, `diff` → `diff`, `execution_result`/`review`/`integration_result` → `other`. Internal artifacts (routing, policy authorisation, snapshots, context) and ones without a hash or file are not announced. No `url`: nothing serves artifacts yet. Artifacts recorded before this change have no event. |
 | `scope_amendment_requested`, `scope_amendment_approved`, `scope_amendment_denied` | a request to widen a task's `owned_files`, and its decision ([SCOPE_AMENDMENTS.md](SCOPE_AMENDMENTS.md)) | new output-only event types, additive in v1. `{amendment_id, paths, source: "explicit" \| "implicit", reason?}`; `approved`/`denied` add `decided_by: {kind: "policy" \| "owner", rule?}` and `decision_reason?`. Only for projects whose standing policy has a `scope_amendment` section; consumers MUST ignore event types and fields they do not know. |
 | `approval_required` | a scope amendment waiting for the owner | `{gate: "scope_amendment:<id>", summary, decisions: ["approve", "reject"], reason_code: "scope_amendment_required"}`; `reason_code` is a new optional field. A denial also appears as `blocked` with `reason_code: "scope_amendment_denied"`. |
 | `cost` | a provider execution whose **provider reported** a dollar figure | `{usd, provider, model, input_tokens, output_tokens}`; `model` is the configured model **alias**, never the native model id, and `usd` is finite and non-negative. The event commits in the same transaction as the execution result it comes from, and recovery re-announces it from the hashed result (idempotent). Mock providers and subscription CLIs report none, so nothing is emitted: no estimate, no zero. |
 
-Still **not emitted**: `pr_opened` and `pr_updated` (Orchid has no `pull_request` integration mode yet, so no PR exists to
-announce; it integrates by fast-forwarding a local branch) and `question` (no worker questions exist yet). They stay in the schema.
+The schema also reserves `question` for worker questions (none exist yet).
+
+### Pull request integration
+
+Set `"integration_mode": "pull_request"` in the repository's existing [standing policy](POLICY.md)
+with `orchidctl policy set --project <project-id> <policy.json>`. Use the submission's `project_id`.
+For supervisors using the control-plane YAML, set `projects.entries.<project-id>.integration_mode: pull_request`.
+An explicit standing-policy value takes precedence in the service loop. The default is `local_ff`.
+
+The supervisor runs the existing candidate gates and independent review, then reruns required tests at
+the approved commit. It pushes that exact SHA to `origin` on branch `orchid/<task_id>` and opens a GitHub PR
+against the project's `default_branch`. It leaves merging to the repository's review process. A `revise` on
+the same Orchid task publishes to the same branch and PR. The push lease protects remote edits made since
+the prior publication. Closing or merging the PR ends its life as a revision target.
+
+Run the supervisor with `gh` on its path and `GH_TOKEN` or `GITHUB_TOKEN` in its environment. The token
+needs repository access to open PRs and, for HTTPS, push branches. SSH origins use non-interactive SSH
+authentication for the push. Publication supports `github.com` origins. GitHub Enterprise Server hosts
+are unsupported. The offline candidate route requires local integration.
+
+A successful publication emits `pr_opened` or `pr_updated` with `{url, number, branch, head_sha, draft}`,
+followed by `done`. Both events commit together with the `DONE` transition. Publication failures park
+the task in `BLOCKED` with a stage-specific
+`pull_request_failed` reason. After resolving the problem, use `orchidctl retry <task-id>` to resume
+publication of the same approved commit. Orchid also recovers a push or PR creation that succeeded
+before its response was lost.
+
 
 **Flaky tests.** With `flaky_reruns: N` in the project's standing policy ([POLICY.md](POLICY.md)), a required test that fails
 (a plain non-zero exit; timeouts, cancellation and start failures are not retried) is rerun, at most `N` times (`N` ≤ 5;
