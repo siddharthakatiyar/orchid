@@ -1047,3 +1047,113 @@ def test_a_raw_byte_and_a_literal_escape_sequence_are_different_changed_files(tm
     changed = DeterministicVerifier.__new__(DeterministicVerifier).changed_files(repo, base, head)
     assert len(changed) == len(set(changed)) == 2  # backslashreplace folded both into ``docs/\\xff.md``
     assert "docs/\\xff.md" in changed and b"docs/\xff.md".decode("utf-8", "surrogateescape") in changed
+
+
+# --- R5. a gate lives exactly as long as its attempt's SELF_TEST, and a restart re-checks it ----------------------------------
+def _leave_self_test(ctx: Any, target: str = "BLOCKED", reason: str = "recovery:remote_run_unconfirmed") -> None:
+    """Move the task out of SELF_TEST without the gate deciding, as start-up recovery does when a remote worker (T3
+    thread) is not confirmed stopped."""
+
+    from orchidctl.loop import _evidence_of
+
+    ctx.store.transition_task(TASK, target, evidence=_evidence_of(ctx.store, TASK), actor="recovery", reason=reason)
+
+
+def test_a_gate_left_unanswered_when_its_attempt_left_self_test_is_closed_with_it(rig: Rig) -> None:
+    policy(rig)  # the owner decides
+    worker(rig, {LIB: "X = 1\n"}, amendment={"paths": [LIB], "reason": "needed"})
+    submit(rig)
+    loop(rig).tick()
+    old_gate = gate_of(rig.ctx)
+    _leave_self_test(rig.ctx)
+    (row,) = amendment_rows(rig.ctx)
+    # closed in the same transaction that moved the task: no gate outlives the attempt it was asked for
+    assert row["status"] == "denied" and row["decided_by"] == "policy" and row["decision_rule"] == "void:task_blocked"
+    assert [e["payload"]["amendment_id"] for e in events(rig.ctx, "scope_amendment_denied")] == [row["id"]]
+    assert rig.ctx.store.awaiting_owner_amendment(TASK) is False
+    # the owner retries; the next attempt edits the same file and opens a gate of its own
+    assert service.retry(rig.ctx, TASK, idempotency_key="r-1")["accepted"]
+    loop(rig).tick()
+    assert state(rig.ctx)["state"] == "SELF_TEST" and len(amendment_rows(rig.ctx)) == 2
+    # the earlier attempt's gate cannot be answered any more, so it can never widen the scope of this attempt
+    late = decision(rig.ctx, old_gate, "approve", key="old")
+    assert late["accepted"] is False and "already denied" in late["reason"]
+    loop(rig).tick()
+    assert rig.ctx.store.approved_amendment_paths(TASK) == [] and events(rig.ctx, "scope_amendment_approved") == []
+
+
+def test_a_later_attempt_is_not_mistaken_for_one_waiting_on_an_earlier_gate(rig: Rig) -> None:
+    policy(rig)
+    worker(rig, {LIB: "X = 1\n"}, amendment={"paths": [LIB], "reason": "needed"})
+    submit(rig)
+    loop(rig).tick()
+    _leave_self_test(rig.ctx)
+    assert service.retry(rig.ctx, TASK, idempotency_key="r-1")["accepted"]
+    worker(rig, {})  # the next attempt edits only what it owns: nothing to amend
+    base = rig.options
+    rig.options = lambda ctx, project_id: {**base(ctx, project_id), "crash_after_state": "SELF_TEST"}
+    loop(rig).tick()  # the process dies right after the next attempt reached SELF_TEST
+    assert state(rig.ctx)["state"] == "SELF_TEST"
+    rig.options = base
+    fresh = service.open_context(rig.root)
+    runner = loop(rig, fresh)
+    assert [task["id"] for task in runner.pending()] == [TASK]  # work, not "waiting for the owner"
+    assert runner.tick() == 1 and state(fresh)["state"] == "DONE"
+
+
+def test_no_gate_is_opened_for_a_task_that_left_self_test_while_the_gate_was_deciding(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import supervisor.supervisor as module
+
+    policy(rig)
+    worker(rig, {LIB: "X = 1\n"}, amendment={"paths": [LIB], "reason": "needed"})
+    submit(rig)
+    real = module.decide_scope_amendment
+
+    def stopped_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        verdict = real(*args, **kwargs)
+        if state(rig.ctx)["state"] == "SELF_TEST":  # stop_all from another thread lands while the gate decides
+            _leave_self_test(rig.ctx, target="CANCELLED", reason="operator_stop_all")
+        return verdict
+
+    monkeypatch.setattr(module, "decide_scope_amendment", stopped_meanwhile)
+    loop(rig).tick()
+    monkeypatch.undo()
+    assert state(rig.ctx)["state"] == "CANCELLED"
+    assert amendment_rows(rig.ctx) == []  # nothing recorded for a task that is no longer at the gate
+    assert events(rig.ctx, "approval_required", "scope_amendment_requested") == []
+
+
+def test_recovery_closes_a_waiting_gate_whose_candidate_moved_while_orchid_was_down(rig: Rig) -> None:
+    policy(rig)
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    loop(rig).tick()
+    gate = gate_of(rig.ctx)
+    _git(_worktree_of(rig.ctx), "commit", "-q", "--allow-empty", "-m", "moved while the supervisor was down")
+    fresh = service.open_context(rig.root)
+    service.recover(fresh)  # what `serve --loop` runs at start-up
+    (row,) = amendment_rows(fresh)
+    assert row["status"] == "denied" and row["decided_by"] == "policy" and row["decision_rule"] == "void:candidate_drift"
+    runner = loop(rig, fresh)
+    assert runner.tick() == 1  # not stranded as "waiting for the owner" on a commit that no longer exists
+    task = state(fresh)
+    assert task["state"] == "BLOCKED" and "scope_amendment_denied" in task["state_reason"]
+    assert decision(fresh, gate, "approve", key="late")["accepted"] is False
+    assert fresh.store.approved_amendment_paths(TASK) == [] and integrated(rig) == set()
+
+
+def test_recovery_never_applies_a_queued_approval_itself(rig: Rig) -> None:
+    policy(rig)
+    worker(rig, {DOCS: "notes\n"}, amendment={"paths": [DOCS], "reason": "needed"})
+    submit(rig)
+    loop(rig).tick()
+    gate = gate_of(rig.ctx)
+    assert decision(rig.ctx, gate, "approve", key="q-1")["status"] == "pending"
+    fresh = service.open_context(rig.root)
+    service.recover(fresh)
+    (row,) = amendment_rows(fresh)
+    assert row["status"] == "pending" and row["owner_decision"] == "approve"  # the supervisor applies it, with its checks
+    assert loop(rig, fresh).tick() == 1 and state(fresh)["state"] == "DONE"
+    assert [e["payload"]["amendment_id"] for e in events(fresh, "scope_amendment_approved")] == [row["id"]]

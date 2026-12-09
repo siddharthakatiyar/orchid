@@ -132,6 +132,18 @@ A request the policy neither approves nor denies waits for the owner:
 - **The approval is bound to the candidate commit.** If the worktree's `HEAD` is no longer the `candidate_sha` the
   amendment was recorded for (an empty commit, anything), the amendment is denied (`decided_by: policy`, rule
   `void:candidate_drift`) instead of widening, answered or not, and the task blocks; it is never left in `SELF_TEST`.
+- **A gate lives exactly as long as its attempt's `SELF_TEST`.** If the task leaves `SELF_TEST` any other way than
+  through the gate (cancel, `stop_all`, a recovery block such as `recovery:remote_run_unconfirmed`, an operator's
+  transition), the open amendment is denied in the **same transaction** (`decided_by: policy`, rule
+  `void:task_<new state>`, e.g. `void:task_blocked`), with its `scope_amendment_denied` event; a queued approval is then
+  `refused`. So an earlier attempt's gate can never be answered after a `retry` or `revise` and widen the scope of a later
+  attempt, and `serve --loop` never mistakes a later attempt in `SELF_TEST` for one waiting on its owner. Likewise, a gate
+  is not opened at all (no row, no `approval_required`) when the task left `SELF_TEST` while the gate was deciding.
+- **A restart re-checks a waiting gate.** `serve --loop` does not drive a task that only waits for its owner, so start-up
+  recovery (`orchidctl recover`, run by `serve --loop` at start) looks at every waiting gate: one whose candidate did not
+  survive (the worktree moved, `void:candidate_drift`, or is gone, `void:candidate_unavailable`) is denied, and the next
+  pass blocks the task instead of leaving it waiting on an answer that could never be applied. Recovery never applies a
+  queued answer itself; the supervisor does, with the checks above.
 - **Approval** widens the task's effective `owned_files` durably and the gate runs with it: review, integration, `DONE`.
   **Rejection blocks** the task with `scope_amendment_denied: <paths> (owner)`; the owner then decides: `retry` (a new
   attempt, which is told what was denied and approved, and may ask again, narrower) or `revise` with feedback. The other
@@ -148,7 +160,8 @@ reason (`scope_amendment_denied: .github/workflows/ci.yml (policy never:.github/
 after the answer was queued or applied is refused. Creating the amendment is idempotent per `(task, execution)`; blocking uses
 the same version-keyed `BLOCK_TASK` action as every other block. A crash after the amendment is recorded, after a denial is
 recorded, or between the owner's answer and the supervisor's pass resumes from the row: one amendment, one request event, one
-decision event.
+decision event. At most one amendment of a task is ever pending, and only while the task is in `SELF_TEST` for the
+attempt it belongs to.
 
 ## What is durable, and where
 

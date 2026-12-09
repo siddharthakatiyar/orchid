@@ -564,6 +564,11 @@ class StateStore:
                 conn.execute("UPDATE supervisor_actions SET status = 'applied', applied_at = ? WHERE id = ?",
                              (now, continuation['id']))
             self._close_active_claim_if_needed(conn, task_id, source, target, now)
+            if source is TaskState.SELF_TEST and target is not TaskState.SELF_TEST:
+                # A scope amendment's gate lives exactly as long as the SELF_TEST of the attempt it was asked for. Leaving
+                # SELF_TEST any other way than through the gate (cancel, stop, recovery, an operator) closes it here, in the
+                # same transaction, so it can never be answered later and widen the scope of another attempt.
+                self._void_open_scope_amendments(conn, task, source, f"void:task_{target.value.lower()}", now)
             if pull_request is not None:
                 previous = self._latest_pull_request(conn, task_id)
                 self._append_event(
@@ -2335,23 +2340,29 @@ class StateStore:
         self, task_id: str, *, execution_id: str, candidate_sha: str | None, source: str, paths: Sequence[str],
         unmatched: Sequence[str], reason: str | None, outcome: str, decided_by: str | None, rule: str | None,
         decision_reason: str, path_decisions: Mapping[str, Any],
-    ) -> tuple[dict[str, Any], bool]:
+    ) -> tuple[dict[str, Any] | None, bool]:
         """Record one amendment of a candidate and its decision (``outcome``: ``approved``, ``denied`` or ``pending``)
         with its events, in one transaction. Idempotent per ``(task, execution)``: a repeat after a restart returns the
-        stored row and writes nothing (``created`` False). A pending one also announces ``approval_required``."""
+        stored row and writes nothing (``created`` False). A pending one also announces ``approval_required``.
+
+        ``(None, False)`` when the task is no longer in ``SELF_TEST`` (it was stopped or moved while the gate decided):
+        nothing is recorded, so no gate is opened that nobody could close."""
 
         if outcome not in {"approved", "denied", "pending"} or source not in {"explicit", "implicit"}:
             raise ValidationError("invalid scope amendment")
         if not paths:
             raise ValidationError("a scope amendment needs at least one path")
 
-        def operation(conn: sqlite3.Connection) -> tuple[dict[str, Any], bool]:
+        def operation(conn: sqlite3.Connection) -> tuple[dict[str, Any] | None, bool]:
             task = self._task_row(conn, task_id)
             existing = conn.execute(
                 "SELECT * FROM scope_amendments WHERE task_id = ? AND execution_id = ?", (task_id, execution_id)
             ).fetchone()
             if existing is not None:
                 return self._amendment(existing), False
+            if self._parse_state(task["state"]) is not TaskState.SELF_TEST:
+                # The task left the gate while it was deciding (stop_all, an operator): open nothing, announce nothing.
+                return None, False
             now = _utc_now()
             decided = outcome != "pending"
             cursor = conn.execute(
@@ -2520,11 +2531,38 @@ class StateStore:
 
         return self._write(operation)
 
+    def _void_open_scope_amendments(
+        self, conn: sqlite3.Connection, task: sqlite3.Row, state: TaskState, rule: str, now: str
+    ) -> None:
+        """Deny (``decided_by: policy``, ``rule``) every still-pending amendment of ``task``, with its event, inside the
+        caller's transaction. A queued owner answer is not applied: its receipt then reads ``refused``."""
+
+        for row in conn.execute(
+            "SELECT * FROM scope_amendments WHERE task_id = ? AND status = 'pending' ORDER BY id", (task["id"],)
+        ).fetchall():
+            queued = row["owner_decision"] is not None
+            note = f"the owner's approval was not applied: {rule}" if row["owner_decision"] == "approve" else (
+                f"not decided: {rule}" if not queued else f"closed: {rule}")
+            conn.execute(
+                "UPDATE scope_amendments SET status = 'denied', decided_by = 'policy', decision_rule = ?,"
+                " decision_reason = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+                (rule, note, now, row["id"]),
+            )
+            details = {"amendment_id": row["id"], "paths": _json_from_db(row["paths_json"]), "source": row["source"],
+                       "decided_by": "policy", "rule": rule, "decision_reason": note}
+            if row["reason"]:
+                details["reason"] = row["reason"]
+            self._append_event(
+                conn, task_id=task["id"], event_type="scope_amendment_denied", from_state=state, to_state=state,
+                actor="supervisor", evidence=self._task_evidence(task), details=details,
+            )
+
     def reconcile_scope_amendments(
         self, task_id: str, *,
         veto: Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], str | None] | None = None,
         stale: Callable[[Mapping[str, Any]], str | None] | None = None,
         actor: str = "supervisor",
+        apply_answers: bool = True,
     ) -> list[dict[str, Any]]:
         """Apply every queued owner decision of ``task_id`` (``pending`` -> ``approved``/``denied``), oldest first, with
         the ``scope_amendment_approved``/``scope_amendment_denied`` event in the same transaction. Idempotent: a row
@@ -2542,7 +2580,10 @@ class StateStore:
         the vetoing rule) and nothing widens. A pending row nobody has answered yet is also denied when ``stale`` says its
         candidate moved (the gate is invalidated, the task blocks instead of waiting on an owner for a commit that no
         longer exists). A rejection is always applied. The update is a compare-and-set on the row it read (status, owner
-        answer, paths and candidate)."""
+        answer, paths and candidate).
+
+        ``apply_answers=False`` (start-up recovery) only closes rows whose candidate ``stale`` says is gone, answered or
+        not, and never applies an owner's answer: that stays queued for the supervisor and its checks."""
 
         conn = self._connect()
         try:  # a cheap read: nothing pending means no write lock is taken (the transaction below re-reads everything)
@@ -2564,7 +2605,13 @@ class StateStore:
                 queued = row["owner_decision"] is not None
                 asked_approve = row["owner_decision"] == "approve"
                 refusal = None
-                if asked_approve:
+                if not apply_answers:
+                    if stale is None or state is not TaskState.SELF_TEST:
+                        continue
+                    refusal = stale(self._amendment(row))
+                    if refusal is None:
+                        continue
+                elif asked_approve:
                     if state is not TaskState.SELF_TEST:
                         refusal = f"void:task_{state.value.lower()}"
                     else:
@@ -2586,7 +2633,8 @@ class StateStore:
                 approved = asked_approve and refusal is None
                 now = _utc_now()
                 if refusal is not None:
-                    note = f"the owner's approval was not applied: {refusal}" if queued else f"not decided: {refusal}"
+                    note = (f"the owner's approval was not applied: {refusal}" if asked_approve
+                            else f"closed: {refusal}" if queued else f"not decided: {refusal}")
                     by, rule = "policy", refusal
                 else:
                     note = row["owner_reason"] or ("approved by the owner" if approved else "rejected by the owner")

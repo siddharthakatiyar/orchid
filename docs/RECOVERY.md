@@ -35,6 +35,12 @@ For every task in `RUNNING`:
 Each decision is written as a `recovery_report` artifact and cited as evidence on the transition, whose event actor is
 `recovery`.
 
+A `SELF_TEST` task waiting for its owner's answer to a scope amendment ([SCOPE_AMENDMENTS.md](SCOPE_AMENDMENTS.md)) is
+not driven by `serve --loop` until the owner answers, so recovery re-checks its gate: if the amendment's worktree no longer
+sits at the recorded candidate commit (`void:candidate_drift`) or is gone (`void:candidate_unavailable`), the amendment
+is denied (`scope_amendment_closed` in the report) and the next pass blocks the task. A queued owner answer is never
+applied by recovery; the supervisor applies it with its own checks.
+
 For every `active` worktree whose task no longer owns it (`RUNNING`, `SELF_TEST`, `REVIEW` and `INTEGRATION` do):
 
 - clean checkout: removed (`git worktree remove`), branch kept for forensics, record `retired`;

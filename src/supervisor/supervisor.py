@@ -64,6 +64,7 @@ from state.store import PULL_REQUEST_FAILURE_PREFIX
 
 from .context import ContextBuildError, ContextBuilder, scope_amendment_context, wrap_operator_feedback
 from .remote_runs import confirm_remote_runs_stopped, unresolved_remote_runs
+from .scope_binding import candidate_problem
 from .configured_execution import (
     ConfiguredExecutionService,
     PreparedInvocation,
@@ -996,15 +997,7 @@ class TruthSliceSupervisor:
             return str(decision.rule or decision.reason) if decision.outcome == "denied" else None
 
         def stale(row: Mapping[str, Any]) -> str | None:
-            candidate = row["candidate_sha"]
-            record = self.store.get_worktree(str(row["execution_id"]))
-            if not candidate or record is None:
-                return "void:candidate_unbound"
-            try:
-                head = self.verifier._git(Path(record["path"]), "rev-parse", "HEAD").strip()
-            except RuntimeError:
-                return "void:candidate_unavailable"
-            return None if head == candidate else "void:candidate_drift"
+            return candidate_problem(self.store, row)
 
         self.store.reconcile_scope_amendments(task_id, veto=veto, stale=stale)
 
@@ -1057,6 +1050,10 @@ class TruthSliceSupervisor:
                 decided_by=None if decision.outcome == "owner" else "policy", rule=decision.rule,
                 decision_reason=decision.reason, path_decisions=decision.per_path(),
             )
+            if amendment is None:
+                # The task left SELF_TEST while the gate decided (stop_all, an operator): nothing was recorded, and
+                # this pass stops here; the next one reads the task's new state.
+                return "scope_amendment_gate_closed"
         if amendment["status"] == "pending":
             # An answer may have been queued after this pass began; apply it now rather than waiting for the next one.
             self._reconcile_amendments(task)
