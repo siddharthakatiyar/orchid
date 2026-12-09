@@ -18,11 +18,14 @@ code.
 - Affected-test selection through ContextOS impact (roadmap Phase 2 brownfield readiness; [docs/POLICY.md](docs/POLICY.md)):
   opt-in per project via `test_selection: {"mode": "affected", "fallback": "full"}` (with optional `always_run`,
   `full_run_patterns` and `depth`). In `SELF_TEST`, when `context_provider` is enabled, Orchid queries
-  `contextos impact --json` for the candidate diff and runs only the affected pytest test files/node ids (verified
-  against the worktree and Python AST) plus any `always_run` tests/selectors. Falls back fail-closed to the full
-  required test command whenever ContextOS is disabled/unavailable, the impact report is partial/truncated/warned or
-  covers unindexed files, config/build/test-infrastructure files changed, an `always_run` selector is missing, or the
-  mapping is empty. `INTEGRATION` always runs the full suite. Mode, reason and selectors are recorded in
+  `contextos impact --json` for the candidate diff (using the same hardened `--no-renames`, NUL-delimited,
+  `--ignore-submodules=none` changed-file list as scope verification) and runs only the affected pytest test files/node
+  ids (verified against the worktree and Python AST) plus any `always_run` tests/selectors. Falls back fail-closed to
+  the full required test command whenever ContextOS is disabled/unavailable, the impact report is
+  partial/truncated/warned or covers unindexed non-test files (including changed helper modules under `tests/`),
+  config/build/test-infrastructure or submodule/gitlink entries changed, pytest CLI options or config `addopts` enable
+  doctests or other collection-widening options, an `always_run` selector is missing, or the impact mapping is empty.
+  `INTEGRATION` always runs the full suite. Mode, reason and selectors are recorded in
   `verification.json`, a durable `test_selection` artifact (reused on recovery), and a `test_selection` event. Default
   off: existing behaviour and artifacts are byte-identical when not opted in.
 - Shared per-project dependency caches for worktree test runs (roadmap Phase 2 brownfield readiness;

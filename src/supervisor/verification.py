@@ -187,6 +187,7 @@ class DeterministicVerifier:
                 candidate_sha=head_sha,
                 worktree=worktree,
                 cancellation=cancellation,
+                changed_files=changed_files,
             )
             if structural_passed
             else []
@@ -595,15 +596,14 @@ class DeterministicVerifier:
         if changed_files is not None:
             changed = tuple(changed_files)
         elif stage == "candidate":
-            changed = tuple(
-                line
-                for line in self._git(
-                    worktree, "diff", "--no-renames", "--name-only", str(task["base_sha"]), candidate_sha
-                ).splitlines()
-                if line
-            )
+            changed = self.changed_files(worktree, str(task["base_sha"]), candidate_sha)
         else:
             changed = ()
+        gitlinks = (
+            self.changed_gitlinks(worktree, str(task["base_sha"]), candidate_sha)
+            if stage == "candidate"
+            else ()
+        )
 
         provider = self.context_provider if self.context_provider is not None else provider_from_policy(policy)
         plan = select_tests(
@@ -612,6 +612,7 @@ class DeterministicVerifier:
             candidate_sha=candidate_sha,
             worktree=worktree,
             changed_files=changed,
+            changed_gitlinks=gitlinks,
             policy=policy,
             settings=policy.test_selection,
             context_provider=provider,
@@ -765,6 +766,38 @@ class DeterministicVerifier:
             "--ignore-submodules=none", "--no-ext-diff", base_sha, head,
         )
         return tuple(name.decode("utf-8", errors="surrogateescape") for name in raw.split(b"\0") if name)
+
+    def changed_gitlinks(
+        self, worktree: Path, base_sha: str, head_sha: str | None = None
+    ) -> tuple[str, ...]:
+        """Return paths whose tree entry is a gitlink (mode ``160000``) on either side of ``base_sha..head_sha``."""
+
+        head = head_sha or self._git(worktree, "rev-parse", "HEAD").strip()
+        raw = self._git_bytes(
+            worktree, "-c", "diff.ignoreSubmodules=none", "diff", "--raw", "-z", "--no-renames",
+            "--ignore-submodules=none", "--no-ext-diff", base_sha, head,
+        )
+        tokens = raw.split(b"\0")
+        gitlinks: list[str] = []
+        i = 0
+        while i < len(tokens):
+            header = tokens[i]
+            if not header:
+                i += 1
+                continue
+            parts = header[1:].split(b" ") if header.startswith(b":") else ()
+            if len(parts) < 5:
+                i += 1
+                continue
+            old_mode, new_mode, status = parts[0], parts[1], parts[4]
+            path_count = 2 if status.startswith((b"R", b"C")) else 1
+            paths = tokens[i + 1 : i + 1 + path_count]
+            i += 1 + path_count
+            if old_mode == b"160000" or new_mode == b"160000":
+                for raw_path in paths:
+                    if raw_path:
+                        gitlinks.append(raw_path.decode("utf-8", errors="surrogateescape"))
+        return tuple(dict.fromkeys(gitlinks))
 
     @staticmethod
     def _git_bytes(worktree: Path, *args: str) -> bytes:

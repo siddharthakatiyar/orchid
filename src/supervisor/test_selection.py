@@ -15,6 +15,7 @@ import configparser
 import fnmatch
 import os
 import re
+import shlex
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -97,12 +98,13 @@ DEFAULT_FULL_RUN_PATTERNS: tuple[str, ...] = (
     ".github/**",
     ".gitlab-ci.yml",
     ".circleci/**",
+    ".gitmodules",
 )
 
 _PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
 _MAX_PYTEST_CONFIG_BYTES = 1024 * 1024
 _PYTEST_SHORT_FLAGS = frozenset("vqxslhV")
-_PYTEST_SHORT_VALUED = frozenset("kmrWpcon")
+_PYTEST_SHORT_VALUED = frozenset("kmrWpon")
 _PYTEST_LONG_FLAGS = frozenset(
     {
         "verbose",
@@ -142,11 +144,7 @@ _PYTEST_LONG_FLAGS = frozenset(
         "markers",
         "version",
         "help",
-        "doctest-modules",
-        "doctest-ignore-import-errors",
-        "doctest-continue-on-failure",
         "keep-duplicates",
-        "collect-in-virtualenv",
         "noconftest",
     }
 )
@@ -165,8 +163,6 @@ _PYTEST_LONG_VALUED = frozenset(
         "resultlog",
         "report-log",
         "override-ini",
-        "config-file",
-        "inifile",
         "rootdir",
         "confcutdir",
         "pythonwarnings",
@@ -190,6 +186,143 @@ _PYTEST_LONG_VALUED = frozenset(
         "dist",
     }
 )
+# Options that widen pytest collection beyond standard test modules (e.g. doctests in source modules,
+# doc/notebook files, or package/linter collectors). Narrowing to test-file selectors would silently drop them.
+_PYTEST_COLLECTION_WIDENING_PREFIXES: tuple[str, ...] = (
+    "doctest",
+    "xdoctest",
+    "nbval",
+)
+_PYTEST_COLLECTION_WIDENING_OPTIONS = frozenset(
+    {
+        "pyargs",
+        "collect-in-virtualenv",
+        "nbmake",
+        "mypy",
+        "flake8",
+        "ruff",
+        "black",
+        "isort",
+        "pylint",
+        "pycodestyle",
+        "pydocstyle",
+        "flakes",
+        "sybil",
+        "markdown-docs",
+    }
+)
+_COLLECTION_INI_KEYS = frozenset(
+    {
+        "addopts",
+        "python_files",
+        "python_classes",
+        "python_functions",
+        "collect_imported_tests",
+        "testpaths",
+        "norecursedirs",
+    }
+)
+
+
+_PYTEST_COLLECTION_ABBREV_TARGETS: tuple[str, ...] = (
+    "doctest",
+    "xdoctest",
+    "nbval",
+    "pyargs",
+    "collect-in-virtualenv",
+    "override-ini",
+    "config-file",
+    "inifile",
+)
+
+
+def _is_collection_widening_option(name: str, *, allow_prefix: bool = False) -> bool:
+    lowered = name.lower()
+    if lowered in _PYTEST_COLLECTION_WIDENING_OPTIONS or lowered.startswith(_PYTEST_COLLECTION_WIDENING_PREFIXES):
+        return True
+    if allow_prefix and len(lowered) >= 2 and lowered not in _PYTEST_LONG_FLAGS and lowered not in _PYTEST_LONG_VALUED:
+        return any(target.startswith(lowered) for target in _PYTEST_COLLECTION_ABBREV_TARGETS)
+    return False
+
+
+def _override_ini_widens_collection(expr: str) -> bool:
+    key, eq, _ = expr.partition("=")
+    if not eq:
+        return True
+    norm = key.strip().lower()
+    return norm in _COLLECTION_INI_KEYS or norm.startswith("doctest")
+
+
+def _parse_bool_ini(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"true", "1", "yes", "on"}
+    return False
+
+
+def _parse_addopts(raw: Any) -> tuple[list[str], bool]:
+    """Return ``(tokens, parse_failed)`` for a pytest ``addopts`` value."""
+
+    if raw is None:
+        return [], False
+    if isinstance(raw, str):
+        try:
+            return shlex.split(raw), False
+        except ValueError:
+            return [], True
+    if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+        tokens: list[str] = []
+        for item in raw:
+            try:
+                tokens.extend(shlex.split(item))
+            except ValueError:
+                return [], True
+        return tokens, False
+    return [], True
+
+
+def _addopts_widens_collection(raw: Any) -> str | None:
+    """Return a short reason if pytest ``addopts`` enables doctests or collection-widening options."""
+
+    tokens, failed = _parse_addopts(raw)
+    if failed:
+        return "pytest addopts could not be parsed safely"
+    i, n = 0, len(tokens)
+    while i < n:
+        token = tokens[i]
+        if token.startswith("--"):
+            name, eq, value = token[2:].partition("=")
+            if not name or _is_collection_widening_option(name):
+                return f"pytest addopts enables collection-widening option --{name}"
+            if name in {"config-file", "inifile"}:
+                return f"pytest addopts sets --{name}"
+            if name == "override-ini":
+                expr = value if eq else (tokens[i + 1] if i + 1 < n else "")
+                if _override_ini_widens_collection(expr):
+                    return "pytest addopts overrides collection ini settings"
+                if not eq and i + 1 < n:
+                    i += 1
+        elif token.startswith("-") and token != "-":
+            k = 1
+            while k < len(token):
+                letter = token[k]
+                if letter == "c":
+                    return "pytest addopts sets -c"
+                if letter == "o":
+                    expr = token[k + 1 :] if k + 1 < len(token) else (tokens[i + 1] if i + 1 < n else "")
+                    if _override_ini_widens_collection(expr):
+                        return "pytest addopts overrides collection ini settings"
+                    if k + 1 >= len(token) and i + 1 < n:
+                        i += 1
+                    break
+                if letter in _PYTEST_SHORT_VALUED:
+                    if k + 1 >= len(token) and i + 1 < n:
+                        i += 1
+                    break
+                k += 1
+        i += 1
+    return None
 
 
 @dataclass(frozen=True)
@@ -325,8 +458,29 @@ def _read_small_worktree_text(worktree: Path, rel_path: str) -> str | None:
         return None
 
 
-def read_pytest_python_files(worktree: Path) -> tuple[str, ...] | None:
-    """Cheaply read ``python_files`` from the worktree's pytest config (no code execution), or ``None`` if unset."""
+@dataclass(frozen=True)
+class PytestConfig:
+    python_files: tuple[str, ...] | None = None
+    collection_widening: bool = False
+    widening_detail: str = ""
+
+
+def _pytest_config_from_mapping(section: Mapping[str, Any]) -> PytestConfig:
+    python_files = _parse_python_files_value(section.get("python_files"))
+    if _parse_bool_ini(section.get("collect_imported_tests")):
+        return PytestConfig(
+            python_files=python_files,
+            collection_widening=True,
+            widening_detail="pytest config enables collect_imported_tests",
+        )
+    widening = _addopts_widens_collection(section.get("addopts"))
+    if widening is not None:
+        return PytestConfig(python_files=python_files, collection_widening=True, widening_detail=widening)
+    return PytestConfig(python_files=python_files)
+
+
+def read_pytest_config(worktree: Path) -> PytestConfig:
+    """Cheaply read ``python_files`` and collection-widening settings from the worktree's pytest config."""
 
     # Precedence follows pytest: pytest.toml, .pytest.toml, pytest.ini, pyproject.toml, tox.ini, setup.cfg.
     for toml_name in ("pytest.toml", ".pytest.toml"):
@@ -336,11 +490,11 @@ def read_pytest_python_files(worktree: Path) -> tuple[str, ...] | None:
         try:
             data = tomllib.loads(text)
         except (tomllib.TOMLDecodeError, ValueError):
-            return None
+            return PytestConfig()
         section = data.get("pytest")
         if isinstance(section, Mapping):
-            return _parse_python_files_value(section.get("python_files"))
-        return None
+            return _pytest_config_from_mapping(section)
+        return PytestConfig()
 
     ini_text = _read_small_worktree_text(worktree, "pytest.ini")
     if ini_text is not None:
@@ -348,26 +502,26 @@ def read_pytest_python_files(worktree: Path) -> tuple[str, ...] | None:
         try:
             parser.read_string(ini_text)
         except configparser.Error:
-            return None
+            return PytestConfig()
         if parser.has_section("pytest"):
-            return _parse_python_files_value(parser.get("pytest", "python_files", fallback=None))
-        return None
+            return _pytest_config_from_mapping(parser["pytest"])
+        return PytestConfig()
 
     pyproject_text = _read_small_worktree_text(worktree, "pyproject.toml")
     if pyproject_text is not None:
         try:
             data = tomllib.loads(pyproject_text)
         except (tomllib.TOMLDecodeError, ValueError):
-            return None
+            return PytestConfig()
         tool = data.get("tool")
         pytest_tbl = tool.get("pytest") if isinstance(tool, Mapping) else None
         if isinstance(pytest_tbl, Mapping):
             ini_opts = pytest_tbl.get("ini_options")
             if isinstance(ini_opts, Mapping):
-                return _parse_python_files_value(ini_opts.get("python_files"))
-            if "python_files" in pytest_tbl:
-                return _parse_python_files_value(pytest_tbl.get("python_files"))
-            return None
+                return _pytest_config_from_mapping(ini_opts)
+            if any(k in pytest_tbl for k in ("python_files", "addopts", "collect_imported_tests")):
+                return _pytest_config_from_mapping(pytest_tbl)
+            return PytestConfig()
 
     for ini_name, section_name in (("tox.ini", "pytest"), ("setup.cfg", "tool:pytest")):
         text = _read_small_worktree_text(worktree, ini_name)
@@ -379,22 +533,28 @@ def read_pytest_python_files(worktree: Path) -> tuple[str, ...] | None:
         except configparser.Error:
             continue
         if parser.has_section(section_name):
-            return _parse_python_files_value(parser.get(section_name, "python_files", fallback=None))
+            return _pytest_config_from_mapping(parser[section_name])
 
-    return None
+    return PytestConfig()
+
+
+def read_pytest_python_files(worktree: Path) -> tuple[str, ...] | None:
+    """Cheaply read ``python_files`` from the worktree's pytest config (no code execution), or ``None`` if unset."""
+
+    return read_pytest_config(worktree).python_files
 
 
 def is_test_file(
     path: str,
     *,
     patterns: Sequence[str] | None = None,
-    allow_tests_dir: bool = False,
 ) -> bool:
     """True for Python/pytest test modules (excluding conftest.py).
 
     When ``patterns`` (from pytest's ``python_files``) is given, matches against those patterns.
-    Otherwise matches ``test_*.py`` / ``*_test.py``, and when ``allow_tests_dir=True``, any non-``__init__.py``
-    ``.py`` module under a ``test``/``tests`` directory.
+    Otherwise matches pytest's default ``test_*.py`` / ``*_test.py`` conventions. Helper modules under
+    ``tests/`` (such as ``tests/helpers.py`` or ``tests/factories/x.py``) are NOT test files and remain
+    subject to ContextOS per-file impact coverage checks.
     """
 
     if not _valid_path(path) or not path.endswith(".py"):
@@ -410,14 +570,7 @@ def is_test_file(
             elif fnmatch.fnmatchcase(basename, pat):
                 return True
         return False
-    if basename.startswith("test_") or basename.endswith("_test.py"):
-        return True
-    if allow_tests_dir:
-        if basename == "__init__.py":
-            return False
-        parts = path.split("/")
-        return any(segment in {"test", "tests"} for segment in parts[:-1])
-    return False
+    return basename.startswith("test_") or basename.endswith("_test.py")
 
 
 def _safe_worktree_file(worktree: Path, rel_path: str) -> Path | None:
@@ -528,10 +681,21 @@ def split_pytest_command(argv: Sequence[str]) -> tuple[list[str], list[str]] | N
         if token == "--":
             return None  # end-of-options marker: do not rewrite
         if token.startswith("--"):
-            name, eq, _ = token[2:].partition("=")
-            if not name:
+            name, eq, value = token[2:].partition("=")
+            if not name or _is_collection_widening_option(name, allow_prefix=bool(eq)) or name in {"config-file", "inifile"}:
                 return None
-            if eq:
+            if name == "override-ini":
+                if eq:
+                    if _override_ini_widens_collection(value):
+                        return None
+                    options.append(token)
+                else:
+                    if i + 1 >= n or _override_ini_widens_collection(argv[i + 1]):
+                        return None
+                    options.append(token)
+                    i += 1
+                    options.append(argv[i])
+            elif eq:
                 options.append(token)
             elif name in _PYTEST_LONG_VALUED:
                 if i + 1 >= n:
@@ -552,9 +716,13 @@ def split_pytest_command(argv: Sequence[str]) -> tuple[list[str], list[str]] | N
                     continue
                 if letter in _PYTEST_SHORT_VALUED:
                     if k + 1 < len(token):
+                        if letter == "o" and _override_ini_widens_collection(token[k + 1 :]):
+                            return None
                         options.append(token)
                     else:
                         if i + 1 >= n:
+                            return None
+                        if letter == "o" and _override_ini_widens_collection(argv[i + 1]):
                             return None
                         options.append(token)
                         i += 1
@@ -662,6 +830,7 @@ def select_tests(
     policy: ProjectPolicy,
     settings: TestSelectionSettings,
     context_provider: ContextOSProvider | None,
+    changed_gitlinks: Sequence[str] = (),
 ) -> TestSelectionPlan:
     """Decide which test commands run for ``stage`` when ``test_selection`` is opted in."""
 
@@ -673,6 +842,19 @@ def select_tests(
             requested_mode=settings.mode,
             reason="integration_stage_always_full",
             detail="INTEGRATION always runs the full required test suite",
+            changed_files=changed_files,
+            always_run=settings.always_run,
+        )
+
+    gitlink_triggers = tuple(changed_gitlinks)
+    if gitlink_triggers:
+        return _full_plan(
+            task,
+            stage=stage,
+            candidate_sha=candidate_sha,
+            requested_mode=settings.mode,
+            reason="submodule_or_gitlink_changed",
+            detail=f"change touches submodule/gitlink(s): {', '.join(gitlink_triggers[:5])}",
             changed_files=changed_files,
             always_run=settings.always_run,
         )
@@ -738,11 +920,24 @@ def select_tests(
             )
         always_run_selectors.append(item)
 
-    python_files = read_pytest_python_files(worktree)
+    pytest_cfg = read_pytest_config(worktree)
+    if pytest_cfg.collection_widening:
+        return _full_plan(
+            task,
+            stage=stage,
+            candidate_sha=candidate_sha,
+            requested_mode=settings.mode,
+            reason="collection_widening_option",
+            detail=pytest_cfg.widening_detail or "pytest configuration widens collection; falling back to full suite",
+            changed_files=changed_files,
+            always_run=settings.always_run,
+        )
+
+    python_files = pytest_cfg.python_files
     non_test_changed = tuple(
         path
         for path in changed_files
-        if not is_test_file(path, patterns=python_files, allow_tests_dir=(python_files is None))
+        if not is_test_file(path, patterns=python_files)
     )
 
     impact = context_provider.impact(
@@ -805,19 +1000,33 @@ def select_tests(
             impact={**impact.diagnostic, "code": "unindexed_changed_file", "detail": unindexed_non_test[0]},
         )
 
-    raw_affected: list[str] = []
+    changed_test_selectors: list[str] = []
     for path in changed_files:
-        if is_test_file(path, patterns=python_files, allow_tests_dir=(python_files is None)):
+        if is_test_file(path, patterns=python_files):
             selector = resolve_pytest_selector(worktree, path)
             if selector is not None:
-                raw_affected.append(selector)
+                changed_test_selectors.append(selector)
+    impacted_test_selectors: list[str] = []
     for entry in impact.impacted:
         if is_test_file(entry.file, patterns=python_files):
             selector = resolve_pytest_selector(worktree, entry.file, entry.symbol)
             if selector is not None:
-                raw_affected.append(selector)
+                impacted_test_selectors.append(selector)
 
-    affected_selectors = _dedupe_selectors(raw_affected)
+    if non_test_changed and not impacted_test_selectors:
+        return _full_plan(
+            task,
+            stage=stage,
+            candidate_sha=candidate_sha,
+            requested_mode=settings.mode,
+            reason="empty_mapping",
+            detail="ContextOS impact mapped changed non-test file(s) to no test selectors; falling back to full suite",
+            changed_files=changed_files,
+            always_run=settings.always_run,
+            impact=impact.diagnostic,
+        )
+
+    affected_selectors = _dedupe_selectors([*changed_test_selectors, *impacted_test_selectors])
     if not affected_selectors:
         return _full_plan(
             task,

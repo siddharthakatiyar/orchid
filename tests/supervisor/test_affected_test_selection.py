@@ -1000,13 +1000,15 @@ def test_finding4_pytest_python_files_config_and_tests_dir_and_pytest_toml(tmp_p
     by_role = _stage_runs(_read_run_log(runs_log), ctx.store, fixture.ticket["task_id"])
     assert by_role["implement"] == ["test_check_alpha"]
 
-    # Without python_files config, a changed .py file under tests/ is treated as a test.
-    wt_plain = tmp_path / "plain_wt"
-    wt_plain.mkdir()
-    assert is_test_file("tests/spec_alpha.py", allow_tests_dir=True)
-    assert not is_test_file("tests/conftest.py", allow_tests_dir=True)
-    assert not is_test_file("tests/__init__.py", allow_tests_dir=True)
-    assert not is_test_file("src/alpha.py", allow_tests_dir=True)
+    # Without python_files config, only pytest default test_* / *_test modules are treated as test files;
+    # helper modules under tests/ (e.g. tests/helpers.py, tests/factories/x.py) are NOT exempted as test files.
+    assert is_test_file("tests/test_alpha.py")
+    assert is_test_file("tests/alpha_test.py")
+    assert not is_test_file("tests/helpers.py")
+    assert not is_test_file("tests/factories/x.py")
+    assert not is_test_file("tests/conftest.py")
+    assert not is_test_file("tests/__init__.py")
+    assert not is_test_file("src/alpha.py")
 
 
 def test_finding8_recovered_plan_rechecked_against_policy_and_malformed_payload_recovers(tmp_path, monkeypatch) -> None:
@@ -1145,3 +1147,378 @@ def test_finding9_contextos_impact_runs_from_neutral_cwd_not_worktree(tmp_path, 
     assert len(impact_cwds) == 1
     for wt in worktrees:
         assert impact_cwds[0] != wt and wt not in impact_cwds[0].parents
+
+
+# --- 7. Second-review regression tests (MEDIUM 1, MEDIUM 2, MEDIUM 3) ------------------------------------
+
+
+def test_medium1_submodule_bump_hidden_by_ignore_all_forces_full_suite(tmp_path, monkeypatch) -> None:
+    assert is_config_or_build_file(".gitmodules")
+
+    fixture, runs_log = _multi_test_fixture(tmp_path)
+    repo = fixture.repo
+
+    inner = tmp_path / "inner_sub"
+    inner.mkdir()
+    _git(inner, "init", "-q", "-b", "main")
+    _git(inner, "config", "user.name", "Test")
+    _git(inner, "config", "user.email", "test@example.invalid")
+    (inner / "lib.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(inner, "add", "lib.py")
+    _git(inner, "commit", "-q", "-m", "init submodule")
+
+    _git(repo, "checkout", fixture.ticket["default_branch"])
+    _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(inner), "vendor/sub")
+    # Hide submodule changes via .gitmodules, .git/config, and global diff.ignoreSubmodules.
+    for scope in ((), ("-f", ".gitmodules")):
+        _git(repo, "config", *scope, "submodule.vendor/sub.ignore", "all")
+    _git(repo, "config", "diff.ignoreSubmodules", "all")
+    _git(repo, "add", ".gitmodules", "vendor/sub")
+    _git(repo, "commit", "-q", "-m", "Add ignored submodule")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "fixture-control")
+
+    # Advance the submodule to a newer commit and build a candidate commit touching alpha.py + vendor/sub.
+    (inner / "lib.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _git(inner, "add", "lib.py")
+    _git(inner, "commit", "-q", "-m", "bump submodule")
+    newer_sub_sha = _git(inner, "rev-parse", "HEAD")
+
+    task_id = fixture.ticket["task_id"]
+    exec_id = "exec-medium1"
+    fixture.ticket["base_sha"] = base_sha
+    fixture.ticket["owned_files"] = sorted(set(fixture.ticket["owned_files"]) | {"alpha.py", "vendor/sub"})
+
+    _git(repo, "checkout", "-q", "-b", "candidate-medium1", base_sha)
+    (repo / "alpha.py").write_text("def add(a: int, b: int) -> int:\n    return int(a) + int(b)\n", encoding="utf-8")
+    _git(repo, "add", "alpha.py")
+    _git(repo, "update-index", "--cacheinfo", f"160000,{newer_sub_sha},vendor/sub")
+    _git(
+        repo,
+        "commit",
+        "-q",
+        "-m",
+        fixture.ticket["required_commit"]["message_subject"],
+        "-m",
+        f"Orchid-Task: {task_id}\nOrchid-Execution: {exec_id}",
+    )
+    candidate_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Confirm the fixture truly hides vendor/sub from a plain `git diff --no-renames --name-only`.
+    plain_diff = _git(repo, "diff", "--no-renames", "--name-only", base_sha, candidate_sha).splitlines()
+    assert plain_diff == ["alpha.py"]
+
+    # Even if ContextOS would return an affected test for alpha.py (and even if vendor/sub had refs),
+    # a gitlink/submodule change MUST force the full suite without relying on affected selection.
+    impact = _impact_ok(
+        [{"file": "test_alpha.py", "symbol": "test_alpha_one"}],
+        changed_files=["alpha.py", "vendor/sub"],
+    )
+    cli, cli_log, _ = _fake_contextos(tmp_path, impact_response=impact)
+    ctx = _ctx(fixture, tmp_path, monkeypatch)
+    cmd = shlex.join(fixture.ticket["required_tests"][0]["command"])
+    service.policy_set(
+        ctx,
+        PROJECT,
+        _base_policy(
+            [cmd],
+            context_provider={"enabled": True, "binary": str(cli), "project": "p"},
+            test_selection={"mode": "affected", "fallback": "full"},
+        ),
+    )
+
+    sup = _build(ctx, fixture)
+    sup._create_or_load(fixture.ticket)
+    from contracts import WorkerOutput
+
+    worker_output = WorkerOutput(
+        execution_id=exec_id,
+        task_id=task_id,
+        role="implement",
+        status="completed",
+        input_sha=base_sha,
+        head_sha=candidate_sha,
+        commit_shas=(candidate_sha,),
+        files_changed=("alpha.py", "vendor/sub"),
+        summary="bump submodule and update alpha",
+    )
+    result = sup.verifier.verify_candidate(
+        fixture.ticket,
+        execution_id=exec_id,
+        worktree=repo,
+        worker_output=worker_output,
+        cancellation=CancellationToken(),
+    )
+    assert result.passed is True
+    assert result.changed_files == ("alpha.py", "vendor/sub")
+    sel = result.test_selection
+    assert sel is not None
+    assert sel["mode"] == "full"
+    assert sel["reason"] == "submodule_or_gitlink_changed"
+    assert sel["changed_files"] == ["alpha.py", "vendor/sub"]
+    impact_calls = (
+        [json.loads(line) for line in cli_log.read_text().splitlines() if json.loads(line)[:1] == ["impact"]]
+        if cli_log.exists()
+        else []
+    )
+    assert impact_calls == []
+    ran_tests = sorted(entry["test"] for entry in _read_run_log(runs_log))
+    assert ran_tests == ["test_alpha_one", "test_alpha_two", "test_beta_one", "test_smoke_boot"]
+
+    # Direct `_resolve_test_selection` with `changed_files=None` must also use the hardened diff and detect gitlinks.
+    assert sup.verifier.changed_files(repo, base_sha, candidate_sha) == ("alpha.py", "vendor/sub")
+    assert sup.verifier.changed_gitlinks(repo, base_sha, candidate_sha) == ("vendor/sub",)
+    direct_ticket = {**fixture.ticket, "task_id": f"{task_id}-direct"}
+    sup._create_or_load(direct_ticket)
+    direct_plan = sup.verifier._resolve_test_selection(
+        direct_ticket,
+        stage="candidate",
+        candidate_sha=candidate_sha,
+        worktree=repo,
+        changed_files=None,
+        policy=sup.verifier._project_policy(direct_ticket).policy,
+    )
+    assert direct_plan.mode == "full"
+    assert direct_plan.reason == "submodule_or_gitlink_changed"
+    assert direct_plan.changed_files == ("alpha.py", "vendor/sub")
+
+
+def test_medium2_doctest_and_collection_widening_options_force_full_suite(tmp_path, monkeypatch) -> None:
+    policy = parse_policy(_base_policy(["pytest -q"]))
+
+    # Any doctest or collection-widening option MUST make split_pytest_command / narrow_pytest_command return None.
+    for bad_cmd in (
+        ["pytest", "-q", "--doctest-modules"],
+        ["pytest", "-q", "--doctest-glob=*.rst"],
+        ["pytest", "-q", "--doctest-glob", "*.rst"],
+        ["pytest", "-q", "--doctest-ignore-import-errors"],
+        ["pytest", "-q", "--doctest-continue-on-failure"],
+        ["pytest", "-q", "--doctest-report=udiff"],
+        ["pytest", "-q", "--collect-in-virtualenv"],
+        ["pytest", "-q", "--pyargs", "pkg"],
+        ["pytest", "-q", "-o", "addopts=--doctest-modules"],
+        ["pytest", "-q", "--override-ini=python_files=*.py"],
+    ):
+        assert split_pytest_command(bad_cmd) is None, bad_cmd
+        assert (
+            narrow_pytest_command(bad_cmd, ["tests/test_a.py"], worktree=tmp_path, policy=policy) is None
+        ), bad_cmd
+
+    # End-to-end Case A: required test passes --doctest-modules; a broken doctest in alpha.py MUST fail SELF_TEST
+    # instead of being silently dropped by narrowing to test_alpha.py::test_alpha_one.
+    fixture_a, runs_a = _multi_test_fixture(
+        tmp_path / "cli_doctest",
+        change_files={
+            "alpha.py": (
+                'def add(a: int, b: int) -> int:\n'
+                '    """Add two integers.\n\n'
+                '    >>> add(1, 2)\n'
+                '    999\n'
+                '    """\n'
+                '    return int(a) + int(b)\n'
+            ),
+        },
+    )
+    fixture_a.ticket["required_tests"] = [
+        {
+            "test_id": "unit",
+            "command": [sys.executable, "-m", "pytest", "-q", "--doctest-modules"],
+            "required": True,
+            "timeout_seconds": 30,
+        }
+    ]
+    impact_a = _impact_ok([{"file": "test_alpha.py", "symbol": "test_alpha_one"}], changed_files=["alpha.py"])
+    cli_a, _, _ = _fake_contextos(tmp_path / "cli_doctest", impact_response=impact_a)
+    ctx_a = _ctx(fixture_a, tmp_path / "cli_doctest", monkeypatch)
+    cmd_a = shlex.join(fixture_a.ticket["required_tests"][0]["command"])
+    service.policy_set(
+        ctx_a,
+        PROJECT,
+        _base_policy(
+            [cmd_a],
+            context_provider={"enabled": True, "binary": str(cli_a), "project": "p"},
+            test_selection={"mode": "affected", "fallback": "full"},
+        ),
+    )
+
+    outcome_a = _build(ctx_a, fixture_a).run(fixture_a.ticket)
+    assert outcome_a.state == "RETRYABLE"
+    verif_a = _verification_json(fixture_a, ctx_a.store)
+    assert verif_a["passed"] is False
+    assert verif_a["test_selection"]["mode"] == "full"
+    assert verif_a["test_selection"]["reason"] == "unsupported_runner_full"
+    by_role_a = _stage_runs(_read_run_log(runs_a), ctx_a.store, fixture_a.ticket["task_id"])
+    assert sorted(by_role_a["implement"]) == ["test_alpha_one", "test_alpha_two", "test_beta_one", "test_smoke_boot"]
+
+    # End-to-end Case B: pyproject.toml sets addopts = "--doctest-modules" while command is plain `pytest -q`.
+    fixture_b, runs_b = _multi_test_fixture(tmp_path / "cfg_doctest")
+    repo_b = fixture_b.repo
+    _git(repo_b, "checkout", fixture_b.ticket["default_branch"])
+    (repo_b / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n\n[tool.pytest.ini_options]\naddopts = "--doctest-modules"\n',
+        encoding="utf-8",
+    )
+    _git(repo_b, "add", "pyproject.toml")
+    _git(repo_b, "commit", "-m", "Enable doctest-modules in addopts")
+    fixture_b.ticket["base_sha"] = _git(repo_b, "rev-parse", "HEAD")
+    _git(repo_b, "checkout", "fixture-control")
+
+    impact_b = _impact_ok([{"file": "test_alpha.py", "symbol": "test_alpha_one"}], changed_files=["alpha.py"])
+    cli_b, cli_log_b, _ = _fake_contextos(tmp_path / "cfg_doctest", impact_response=impact_b)
+    ctx_b = _ctx(fixture_b, tmp_path / "cfg_doctest", monkeypatch)
+    cmd_b = shlex.join(fixture_b.ticket["required_tests"][0]["command"])
+    service.policy_set(
+        ctx_b,
+        PROJECT,
+        _base_policy(
+            [cmd_b],
+            context_provider={"enabled": True, "binary": str(cli_b), "project": "p"},
+            test_selection={"mode": "affected", "fallback": "full"},
+        ),
+    )
+
+    assert _build(ctx_b, fixture_b).run(fixture_b.ticket).state == "DONE"
+    verif_b = _verification_json(fixture_b, ctx_b.store)
+    assert verif_b["test_selection"]["mode"] == "full"
+    assert verif_b["test_selection"]["reason"] == "collection_widening_option"
+    by_role_b = _stage_runs(_read_run_log(runs_b), ctx_b.store, fixture_b.ticket["task_id"])
+    assert sorted(by_role_b["implement"]) == ["test_alpha_one", "test_alpha_two", "test_beta_one", "test_smoke_boot"]
+
+
+def test_medium3_tests_dir_helpers_require_impact_refs_and_test_mapping(tmp_path, monkeypatch) -> None:
+    def _setup_helper_fixture(base: Path, writes: dict[str, str]):
+        fixture, runs_log = _multi_test_fixture(base)
+        repo = fixture.repo
+        (repo / "tests" / "factories").mkdir(parents=True)
+        (repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (repo / "tests" / "helpers.py").write_text("def make_num() -> int:\n    return 2\n", encoding="utf-8")
+        (repo / "tests" / "factories" / "__init__.py").write_text("", encoding="utf-8")
+        (repo / "tests" / "factories" / "x.py").write_text("def make_factor() -> int:\n    return 3\n", encoding="utf-8")
+        (repo / "tests" / "test_consumer.py").write_text(
+            textwrap.dedent(
+                f"""\
+                import json
+                from pathlib import Path
+                from tests.helpers import make_num
+                from tests.factories.x import make_factor
+
+                def test_uses_helper():
+                    with Path({str(runs_log)!r}).open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({{"test": "test_uses_helper", "cwd": str(Path.cwd())}}) + "\\n")
+                    assert make_num() + make_factor() == 5
+                """
+            ),
+            encoding="utf-8",
+        )
+        _git(repo, "checkout", fixture.ticket["default_branch"])
+        _git(repo, "add", "tests")
+        _git(repo, "commit", "-m", "Add tests helpers and consumer")
+        fixture.ticket["base_sha"] = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "checkout", "fixture-control")
+
+        task_id = fixture.ticket["task_id"]
+        fixture.ticket["owned_files"] = sorted(set(fixture.ticket["owned_files"]) | set(writes))
+        fixture.worker_plan["writes"] = writes
+        fixture.worker_plan["commands"] = [
+            {"command": ["git", "add", *sorted(writes)]},
+            {
+                "command": [
+                    "git",
+                    "commit",
+                    "-m",
+                    fixture.ticket["required_commit"]["message_subject"],
+                    "-m",
+                    f"Orchid-Task: {task_id}\nOrchid-Execution: ${{execution_id}}",
+                ]
+            },
+        ]
+        return fixture, runs_log
+
+    # Case A: Changed helper `tests/helpers.py` has NO indexed refs in ContextOS -> MUST force full suite.
+    fixture_a, runs_a = _setup_helper_fixture(
+        tmp_path / "unindexed_helper",
+        {"tests/helpers.py": "def make_num() -> int:\n    return 1 + 1\n"},
+    )
+    cli_a, _, _ = _fake_contextos(tmp_path / "unindexed_helper", impact_response=_impact_ok([], changes=[]))
+    ctx_a = _ctx(fixture_a, tmp_path / "unindexed_helper", monkeypatch)
+    cmd_a = shlex.join(fixture_a.ticket["required_tests"][0]["command"])
+    service.policy_set(
+        ctx_a,
+        PROJECT,
+        _base_policy(
+            [cmd_a],
+            context_provider={"enabled": True, "binary": str(cli_a), "project": "p"},
+            test_selection={"mode": "affected", "fallback": "full"},
+        ),
+    )
+    assert _build(ctx_a, fixture_a).run(fixture_a.ticket).state == "DONE"
+    verif_a = _verification_json(fixture_a, ctx_a.store)
+    assert verif_a["test_selection"]["mode"] == "full"
+    assert verif_a["test_selection"]["reason"] == "impact_partial_or_unknown"
+    assert verif_a["test_selection"]["impact"]["code"] == "unindexed_changed_file"
+    by_role_a = _stage_runs(_read_run_log(runs_a), ctx_a.store, fixture_a.ticket["task_id"])
+    assert "test_uses_helper" in by_role_a["implement"]
+    assert len(by_role_a["implement"]) == 5
+
+    # Case B: Changed helper `tests/factories/x.py` IS indexed, AND a test file `tests/test_other.py` also changed,
+    # but ContextOS impact maps to NO test files -> MUST force full suite instead of running only test_other.py.
+    fixture_b, runs_b = _setup_helper_fixture(
+        tmp_path / "helper_empty_mapping",
+        {
+            "tests/factories/x.py": "def make_factor() -> int:\n    return 1 + 2\n",
+            "tests/test_other.py": "def test_other_case():\n    assert True\n",
+        },
+    )
+    cli_b, _, _ = _fake_contextos(
+        tmp_path / "helper_empty_mapping",
+        impact_response=_impact_ok([], changed_files=["tests/factories/x.py"]),
+    )
+    ctx_b = _ctx(fixture_b, tmp_path / "helper_empty_mapping", monkeypatch)
+    cmd_b = shlex.join(fixture_b.ticket["required_tests"][0]["command"])
+    service.policy_set(
+        ctx_b,
+        PROJECT,
+        _base_policy(
+            [cmd_b],
+            context_provider={"enabled": True, "binary": str(cli_b), "project": "p"},
+            test_selection={"mode": "affected", "fallback": "full"},
+        ),
+    )
+    assert _build(ctx_b, fixture_b).run(fixture_b.ticket).state == "DONE"
+    verif_b = _verification_json(fixture_b, ctx_b.store)
+    assert verif_b["test_selection"]["mode"] == "full"
+    assert verif_b["test_selection"]["reason"] == "empty_mapping"
+    by_role_b = _stage_runs(_read_run_log(runs_b), ctx_b.store, fixture_b.ticket["task_id"])
+    assert "test_uses_helper" in by_role_b["implement"]
+    assert len(by_role_b["implement"]) == 5
+
+    # Case C: Changed helper `tests/helpers.py` IS indexed AND impact maps it to `tests/test_consumer.py`
+    # -> affected selection runs `tests/test_consumer.py::test_uses_helper` and does NOT select `tests/helpers.py`.
+    fixture_c, runs_c = _setup_helper_fixture(
+        tmp_path / "helper_mapped_ok",
+        {"tests/helpers.py": "def make_num() -> int:\n    return 1 + 1\n"},
+    )
+    cli_c, _, _ = _fake_contextos(
+        tmp_path / "helper_mapped_ok",
+        impact_response=_impact_ok(
+            [{"file": "tests/test_consumer.py", "symbol": "test_uses_helper"}],
+            changed_files=["tests/helpers.py"],
+        ),
+    )
+    ctx_c = _ctx(fixture_c, tmp_path / "helper_mapped_ok", monkeypatch)
+    cmd_c = shlex.join(fixture_c.ticket["required_tests"][0]["command"])
+    service.policy_set(
+        ctx_c,
+        PROJECT,
+        _base_policy(
+            [cmd_c],
+            context_provider={"enabled": True, "binary": str(cli_c), "project": "p"},
+            test_selection={"mode": "affected", "fallback": "full"},
+        ),
+    )
+    assert _build(ctx_c, fixture_c).run(fixture_c.ticket).state == "DONE"
+    verif_c = _verification_json(fixture_c, ctx_c.store)
+    assert verif_c["test_selection"]["mode"] == "affected"
+    assert verif_c["test_selection"]["affected_tests"] == ["tests/test_consumer.py::test_uses_helper"]
+    by_role_c = _stage_runs(_read_run_log(runs_c), ctx_c.store, fixture_c.ticket["task_id"])
+    assert by_role_c["implement"] == ["test_uses_helper"]
