@@ -283,6 +283,7 @@ def test_exhausted_credits_have_no_reset_and_poll_15_30_60_minutes(fixture, cloc
     limited_run(fixture, clock, limit_kind=None, limit_message="Error: insufficient_quota - you exceeded your current quota")
     store = StateStore(fixture.database)
     prober = ScriptedProber(clock, [limited(LimitSignal(LimitKind.CREDITS_EXHAUSTED, None, "probe"))] * 4)
+    prober.probes_exhausted_credits = True  # opts in: its probes cost nothing
     resume, outcomes = resume_with_real_supervisor(fixture, clock)
     rec, tracker = reconciler(fixture, clock, prober, resume=resume)
     record = tracker.get(PROVIDER)
@@ -303,6 +304,25 @@ def test_exhausted_credits_have_no_reset_and_poll_15_30_60_minutes(fixture, cloc
     clock.set(tracker.get(PROVIDER).next_probe_at)
     assert rec.tick().released == [TASK]
     assert [o.state for o in outcomes] == ["DONE"]
+
+
+def test_a_prober_that_does_not_opt_in_never_probes_exhausted_credits(fixture, clock):
+    """``RawOutcomeProber`` makes a real (billable) call: an empty account is not probed through it."""
+
+    limited_run(fixture, clock, limit_kind=None, limit_message="insufficient balance")
+    calls: list[tuple[str, str]] = []
+
+    def invoke(provider, account):
+        calls.append((provider, account))
+        raise AssertionError("a billable probe against an empty account")
+
+    rec, tracker = reconciler(fixture, clock, RawOutcomeProber(invoke, cost_usd=0.001))
+    assert tracker.get(PROVIDER).status is AvailabilityState.CREDITS_EXHAUSTED
+    for minutes in (15, 45, 120, 24 * 60):
+        clock.set(T0 + timedelta(minutes=minutes))
+        report = rec.tick()
+        assert report.probes == [] and report.still_waiting == [TASK]
+    assert calls == []
 
 
 def test_balance_endpoint_polls_every_15_minutes_and_topped_up_probes_immediately(fixture, clock):

@@ -72,11 +72,23 @@ from .configured_execution import (
 )
 from .integration import DeterministicIntegrator
 from .provider_wait import build_live_availability_view
+from .implementation_routing import (
+    CHECKPOINT_KIND,
+    MAX_IMPLEMENTATION_SLOTS,
+    SELECTION_KIND as IMPLEMENTATION_SELECTION_KIND,
+    ImplementerCandidate,
+    checkpoint_ref,
+    checkpoint_worktree,
+    ranked,
+    unavailable,
+)
 from .review_fallback import (
+    DIFFERENT_FAMILY,
     MAX_REVIEW_SLOTS,
     SAME_FAMILY_LAST_RESORT,
     SELECTION_KIND,
     ReviewerCandidate,
+    credits_exhausted,
     is_provider_outage,
     limited_until,
     slot_execution_id,
@@ -168,6 +180,21 @@ class _ConfiguredCallOutcome:
     budget_stop: str | None = None
 
 
+def _implementer_refusal(selector: Any, candidate: ImplementerCandidate, task: Mapping[str, Any]) -> str | None:
+    """Why ``candidate`` may not implement ``task`` whatever its availability (``None`` when it may): the selector's
+    refusal (preflight, constraints, policy), or an API-billed candidate the policy does not allow to spend."""
+
+    try:
+        refusal = selector.refusal(candidate, task)
+    except Exception:
+        refusal = "selector_error"
+    if refusal is None and candidate.billing_mode != "subscription":
+        return "api_billing_needs_approval"  # a selector that forgot the policy check: never spend unasked
+    if refusal and candidate.billing_mode != "subscription" and not str(refusal).startswith("api_billing"):
+        return f"api_billing_needs_approval:{refusal}"
+    return str(refusal) if refusal else None
+
+
 class TruthSliceSupervisor:
     """Drive exactly one supplied ticket using only durable stage evidence."""
 
@@ -196,6 +223,7 @@ class TruthSliceSupervisor:
         integration_mode: IntegrationMode | None = None,
         remote_run_prober=None,
         review_selector=None,
+        implementation_selector=None,
     ) -> None:
         if configured_execution is not None and any(
             value is not None
@@ -207,6 +235,7 @@ class TruthSliceSupervisor:
                 review_provider,
                 provider_timeout_seconds,
                 review_selector,
+                implementation_selector,
             )
         ):
             raise ValueError(
@@ -293,6 +322,9 @@ class TruthSliceSupervisor:
         # Optional ranked reviewer chain (supervisor.review_fallback): when set, each review step picks the first ready
         # candidate and falls over on a provider limit instead of using ``review_provider`` alone.
         self.review_selector = review_selector
+        # Optional ranked implementers (supervisor.implementation_routing): when set, each attempt picks the best ready
+        # candidate and, if the task may switch, continues on the next one from a checkpoint after a provider limit.
+        self.implementation_selector = implementation_selector
         self.provider_timeout_seconds = provider_timeout_seconds or 30
         self.crash_after_state = crash_after_state
         self._crash_raised = False
@@ -800,6 +832,14 @@ class TruthSliceSupervisor:
                 configured.worker_output,
                 configured.artifact,
             )
+        elif self.implementation_selector is not None:
+            chained = self._invoke_implementation_chain(
+                task, attempt, execution_id, worktree, self.store.get_worktree(execution_id)["branch"],
+                context_path, packet, role,
+            )
+            if isinstance(chained, str):
+                return chained
+            normalized, worker_output, artifact = chained
         else:
             request = self._provider_request(
                 task,
@@ -880,7 +920,7 @@ class TruthSliceSupervisor:
         execution_id = (
             str(snapshot["execution_id"])
             if isinstance(snapshot, Mapping)
-            else str(implementation["external_id"]).removeprefix("invoke-")
+            else self._attempt_execution_id(task_id, str(implementation["external_id"]).removeprefix("invoke-"))
         )
         worktree_record = self.store.get_worktree(execution_id)
         if worktree_record is None:
@@ -905,6 +945,10 @@ class TruthSliceSupervisor:
                 worktree=Path(worktree_record["path"]),
                 worker_output=worker_output,
                 cancellation=token,
+                **(
+                    {"execution_ids": slots, "report_execution_id": self._settling_slot(implementation, slots)}
+                    if (slots := self._reroute_slot_ids(task_id, execution_id)) else {}
+                ),
             )
         finally:
             self._unregister_token(execution_id)
@@ -1676,6 +1720,466 @@ class TruthSliceSupervisor:
         self._after_transition(TaskState.DONE)
         return "done"
 
+    # -- implementer routing (supervisor.implementation_routing) ------------------------------------------------------
+
+    def _invoke_implementation_chain(
+        self,
+        task: Mapping[str, Any],
+        attempt: Mapping[str, Any],
+        execution_id: str,
+        worktree: Path,
+        branch: str,
+        context_path: Path,
+        packet: Mapping[str, Any],
+        role: str,
+    ) -> str | tuple[dict[str, Any], WorkerOutput | None, dict[str, Any]]:
+        """Run one implementation attempt on the best ready implementer, rerouting from a checkpoint on a provider limit.
+
+        Returns a terminal reason (parked or blocked here) or ``(normalized, output, result artifact)`` of the slot that
+        settled the attempt, which the caller handles exactly as before (a success, any failure that is not a provider
+        limit, or a provider limit the task may not switch away from: ``PROVIDER_WAIT`` as before). Replays durably: each
+        slot's selection, result and checkpoint are recorded, so a restart walks the same slots and resumes the in-flight
+        one with the same implementer."""
+
+        task_id = str(task["task_id"])
+        chain = list(self.implementation_selector.candidates())
+        tried: list[dict[str, Any]] = []
+        outages: list[tuple[ImplementerCandidate | None, dict[str, Any], dict[str, Any]]] = []
+        slot = 0
+        while slot < MAX_IMPLEMENTATION_SLOTS:
+            slot_id = slot_execution_id(execution_id, slot)
+            selection = self._recorded_implementation_selection(task_id, slot_id)
+            if selection is None:
+                selected, skipped = self._select_implementer(task, chain, {item["provider"] for item in tried})
+                if selected is None:
+                    if outages:
+                        return self._park_after_reroutes(task, chain, outages, tried, skipped)
+                    return self._no_implementer_available(task, execution_id, chain, skipped)
+                selection = self._record_implementation_selection(
+                    task, execution_id, slot, slot_id, selected, skipped, tried
+                )
+            request = self._provider_request(
+                task,
+                execution_id=slot_id,
+                role=role,
+                attempt=int(attempt["attempt_number"]),
+                branch=branch,
+                worktree=worktree,
+                input_sha=str(task["base_sha"]),
+                candidate_sha=None,
+                context_path=context_path,
+                packet=packet if slot == 0 else self._checkpoint_packet(task_id, execution_id, slot, packet),
+                provider=str(selection["provider"]),
+            )
+            normalized, output, artifact = self._invoke_or_recover(task, attempt_id=attempt["id"], request=request)
+            if (
+                not is_provider_outage(normalized)
+                or "limit_signal" not in normalized
+                or self.store.get_task(task_id)["state"] != TaskState.RUNNING.value
+                or self.store.review_continuation(task_id) is not None
+            ):
+                return normalized, output, artifact
+            candidate = next((item for item in chain if item.provider == selection.get("provider")), None)
+            self._observe_implementer_limit(candidate, normalized, artifact)
+            self._announce_credits_exhausted(task_id, normalized, artifact, candidate)
+            outages.append((candidate, normalized, artifact))
+            next_recorded = self.store.get_artifact(
+                f"implementation-selection-{slot_execution_id(execution_id, slot + 1)}"
+            ) is not None
+            if not next_recorded and not self._may_switch(task):
+                return normalized, output, artifact  # PROVIDER_WAIT on this provider, as before
+            try:
+                checkpoint = self._record_checkpoint(task, execution_id, slot, slot_id, worktree, selection, normalized)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                if next_recorded:
+                    raise
+                # Without a durable checkpoint the work is not handed to anyone else: wait as before.
+                self.availability.append_task_event(
+                    task_id, "implementer_checkpoint_failed", actor="supervisor",
+                    evidence=[self._artifact_evidence(artifact, "execution_result")],
+                    details={"execution_id": slot_id, "error": type(error).__name__},
+                )
+                return normalized, output, artifact
+            tried.append({
+                "provider": str(selection["provider"]),
+                "model": selection.get("model"),
+                "execution_id": slot_id,
+                "failure_reason": normalized.get("failure_reason") or normalized.get("failure_kind"),
+                "limit_kind": normalized["limit_signal"].get("kind"),
+                "checkpoint_ref": checkpoint.get("checkpoint_ref"),
+                "checkpoint_sha": checkpoint.get("checkpoint_sha"),
+            })
+            slot += 1
+        raise RuntimeError("implementation attempt exceeded the implementer reroute bound")
+
+    def _may_switch(self, task: Mapping[str, Any]) -> bool:
+        try:
+            return bool(self.implementation_selector.allow_switch(task))
+        except Exception:
+            return False
+
+    def _reroute_slot_ids(self, task_id: str, attempt_execution_id: str) -> tuple[str, ...]:
+        """The reroute slots (``<id>-r<n>``) recorded for this attempt; empty when it was never rerouted."""
+
+        selections = [
+            artifact["payload"]
+            for artifact in self.store.list_artifacts(task_id)
+            if artifact["kind"] == IMPLEMENTATION_SELECTION_KIND
+            and artifact["payload"].get("attempt_execution_id") == attempt_execution_id
+            and artifact["payload"].get("execution_id") != attempt_execution_id
+        ]
+        return tuple(str(item["execution_id"]) for item in sorted(selections, key=lambda item: int(item.get("slot", 0))))
+
+    @staticmethod
+    def _settling_slot(implementation: Mapping[str, Any], slots: tuple[str, ...]) -> str:
+        """The slot whose worker settled a rerouted attempt: the latest implementation execution's own id (the last
+        reroute slot when that execution names none)."""
+
+        return str(implementation.get("external_id") or "").removeprefix("invoke-") or slots[-1]
+
+    def _attempt_execution_id(self, task_id: str, execution_id: str) -> str:
+        """The attempt (worktree) execution id of an implementation slot: a reroute slot ``<id>-r<n>`` names its attempt
+        in its durable selection record; every other id is its own attempt."""
+
+        artifact = self.store.get_artifact(f"implementation-selection-{execution_id}")
+        if artifact is not None and isinstance(artifact["payload"].get("attempt_execution_id"), str):
+            return str(artifact["payload"]["attempt_execution_id"])
+        return execution_id
+
+    def _recorded_implementation_selection(self, task_id: str, slot_id: str) -> dict[str, Any] | None:
+        """The implementer recorded for this slot; for an attempt dispatched before routing existed (an invocation but no
+        selection record), the provider that invocation names. Never re-picked."""
+
+        artifact = self.store.get_artifact(f"implementation-selection-{slot_id}")
+        if artifact is not None:
+            return {**dict(artifact["payload"]), "recorded": True}
+        invocation = self.store.get_artifact(f"invocation-{slot_id}")
+        if invocation is None:
+            return None
+        payload = self._read_json_hashed(Path(invocation["path"]), invocation["sha256"])
+        return {"provider": str(payload.get("provider")), "execution_id": slot_id, "recorded": False}
+
+    def _select_implementer(
+        self, task: Mapping[str, Any], chain: list[ImplementerCandidate], used: set[str]
+    ) -> tuple[tuple[ImplementerCandidate, float] | None, list[dict[str, Any]]]:
+        now = self.availability.now()
+        skipped: list[dict[str, Any]] = []
+        for candidate, value in ranked(chain, task):
+            entry = {"provider": candidate.provider, "model": candidate.model, "score": value}
+            if candidate.provider in used:
+                skipped.append({**entry, "reason": "already_tried_this_attempt"})
+                continue
+            blocked = unavailable(self.availability, candidate, now)
+            if blocked is not None:
+                reason, until = blocked
+                skipped.append({**entry, "reason": reason, **({"retry_at": stamp(until)} if until else {})})
+                continue
+            refusal = _implementer_refusal(self.implementation_selector, candidate, task)
+            if refusal:
+                skipped.append({**entry, "reason": refusal})
+                continue
+            return (candidate, value), skipped
+        return None, skipped
+
+    def _implementer_waits(
+        self, task: Mapping[str, Any], chain: list[ImplementerCandidate], exclude: set[str]
+    ) -> list[tuple[int, datetime, ImplementerCandidate, LimitSignal]]:
+        """The implementers worth waiting for: limited or out of credit now, but eligible once they recover (neither
+        refused for ``task`` nor API-billed without the policy allowing the spend). ``(order, until, candidate, signal)``:
+        a known reset (order 0) beats exhausted credits (order 1), which only a top-up ends."""
+
+        now = self.availability.now()
+        waits: list[tuple[int, datetime, ImplementerCandidate, LimitSignal]] = []
+        for candidate in chain:
+            if candidate.provider in exclude:
+                continue
+            blocked = unavailable(self.availability, candidate, now)
+            if blocked is None or _implementer_refusal(self.implementation_selector, candidate, task) is not None:
+                continue
+            reason, until = blocked
+            if reason == "credits_exhausted":
+                waits.append((1, datetime.max.replace(tzinfo=UTC), candidate,
+                              LimitSignal(LimitKind.CREDITS_EXHAUSTED, None, "implementer_routing")))
+            else:
+                assert until is not None
+                waits.append((0, until, candidate, LimitSignal(LimitKind.USAGE_WINDOW, until, "implementer_routing")))
+        return waits
+
+    def _record_implementation_selection(
+        self,
+        task: Mapping[str, Any],
+        attempt_execution_id: str,
+        slot: int,
+        slot_id: str,
+        selected: tuple[ImplementerCandidate, float],
+        skipped: list[dict[str, Any]],
+        tried: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        task_id = str(task["task_id"])
+        candidate, value = selected
+        selection = {
+            "contract_version": "1",
+            "attempt_execution_id": attempt_execution_id,
+            "slot": slot,
+            "execution_id": slot_id,
+            **candidate.to_dict(),
+            "score": value,
+            "skipped": skipped,
+            "rerouted_from": [dict(item) for item in tried],
+        }
+        path, digest = self._write_json_immutable(
+            self._task_artifacts(task_id) / slot_id / "implementer-selection.json", selection
+        )
+        artifact = self.store.record_artifact(
+            artifact_id=f"implementation-selection-{slot_id}", task_id=task_id, kind=IMPLEMENTATION_SELECTION_KIND,
+            stage="implementation", sha256=digest, path=str(path), payload=selection,
+        )
+        evidence = [self._artifact_evidence(artifact, "artifact")]
+        self.availability.append_task_event(
+            task_id, "implementer_selected", actor="supervisor", evidence=evidence,
+            details={"reason": f"implementer {candidate.label} selected (score {value:g})", **candidate.to_dict(),
+                     "score": value, "slot": slot, "execution_id": slot_id, "skipped": skipped},
+        )
+        if tried:
+            previous = tried[-1]
+            self.availability.append_task_event(
+                task_id, "implementer_rerouted", actor="supervisor", evidence=evidence,
+                details={
+                    "reason": f"rerouted from {previous['provider']}/{previous['model']} ({previous['failure_reason']}) "
+                              f"to {candidate.label}, continuing from checkpoint {previous['checkpoint_sha']}",
+                    "from": {"provider": previous["provider"], "model": previous["model"]},
+                    "to": {"provider": candidate.provider, "model": candidate.model},
+                    "why": previous["failure_reason"],
+                    "limit_kind": previous["limit_kind"],
+                    "checkpoint_ref": previous["checkpoint_ref"],
+                    "checkpoint_sha": previous["checkpoint_sha"],
+                    "execution_id": slot_id,
+                },
+            )
+        return {**selection, "recorded": True}
+
+    def _record_checkpoint(
+        self,
+        task: Mapping[str, Any],
+        attempt_execution_id: str,
+        slot: int,
+        slot_id: str,
+        worktree: Path,
+        selection: Mapping[str, Any],
+        normalized: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Checkpoint what the interrupted implementer left (once per slot; a replay reuses the record)."""
+
+        task_id = str(task["task_id"])
+        existing = self.store.get_artifact(f"implementation-checkpoint-{slot_id}")
+        if existing is not None:
+            return dict(existing["payload"])
+        adopted = self._adopt_unrecorded_checkpoint(task_id, slot_id)
+        if adopted is not None:
+            return adopted
+        checkpoint = checkpoint_worktree(worktree, base_sha=str(task["base_sha"]), ref=checkpoint_ref(slot_id))
+        diff_path, diff_digest = self._write_bytes_immutable(
+            self._task_artifacts(task_id) / slot_id / "checkpoint.diff", checkpoint.diff
+        )
+        payload = {
+            "contract_version": "1",
+            "attempt_execution_id": attempt_execution_id,
+            "slot": slot,
+            "execution_id": slot_id,
+            "provider": selection.get("provider"),
+            "model": selection.get("model"),
+            "failure_reason": normalized.get("failure_reason") or normalized.get("failure_kind"),
+            "limit_kind": normalized["limit_signal"].get("kind"),
+            **checkpoint.to_dict(),
+            "diff_path": str(diff_path),
+            "diff_sha256": diff_digest,
+        }
+        path, digest = self._write_json_immutable(self._task_artifacts(task_id) / slot_id / "checkpoint.json", payload)
+        self.store.record_artifact(
+            artifact_id=f"implementation-checkpoint-{slot_id}", task_id=task_id, kind=CHECKPOINT_KIND,
+            stage="implementation", git_sha=checkpoint.checkpoint_sha, sha256=digest, path=str(path), payload=payload,
+        )
+        return payload
+
+    def _adopt_unrecorded_checkpoint(self, task_id: str, slot_id: str) -> dict[str, Any] | None:
+        """A crash between writing ``checkpoint.json`` and recording it: record the file already on disk (its checkpoint
+        ref still names the commit) instead of retaking a checkpoint, which the immutable artifact would refuse if the
+        worktree changed meanwhile."""
+
+        path = (self._task_artifacts(task_id) / slot_id / "checkpoint.json").resolve()
+        if not path.exists():
+            return None
+        content = path.read_bytes()
+        payload = json.loads(content)
+        if not isinstance(payload, dict) or payload.get("execution_id") != slot_id or not payload.get("checkpoint_sha"):
+            raise RuntimeError(f"unrecorded checkpoint artifact does not belong to {slot_id}: {path}")
+        self.store.record_artifact(
+            artifact_id=f"implementation-checkpoint-{slot_id}", task_id=task_id, kind=CHECKPOINT_KIND,
+            stage="implementation", git_sha=str(payload["checkpoint_sha"]), sha256=hashlib.sha256(content).hexdigest(),
+            path=str(path), payload=payload,
+        )
+        return payload
+
+    def _checkpoint_packet(
+        self, task_id: str, attempt_execution_id: str, slot: int, packet: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """The worker packet of a reroute slot: the attempt's packet plus what the earlier workers left (from the durable
+        checkpoint records, so a restart builds the same one)."""
+
+        checkpoints = [
+            self.store.get_artifact(f"implementation-checkpoint-{slot_execution_id(attempt_execution_id, index)}")
+            for index in range(slot)
+        ]
+        records = [dict(item["payload"]) for item in checkpoints if item is not None]
+        if not records:
+            raise RuntimeError(f"reroute slot {slot} of {attempt_execution_id} has no checkpoint")
+        latest = records[-1]
+        return {
+            **dict(packet),
+            "checkpoint": {
+                "previous_workers": [
+                    {"provider": item.get("provider"), "model": item.get("model"), "stopped_by": item.get("limit_kind")}
+                    for item in records
+                ],
+                "base_sha": latest["base_sha"],
+                "head_sha": latest["head_sha"],
+                "commits": latest["commits"],
+                "changed_files": latest["changed_files"],
+                "uncommitted_files": latest["uncommitted_files"],
+                "checkpoint_ref": latest["checkpoint_ref"],
+            },
+        }
+
+    def _observe_implementer_limit(
+        self, candidate: ImplementerCandidate | None, normalized: Mapping[str, Any], artifact: Mapping[str, Any]
+    ) -> None:
+        """Record the limit under the candidate's tracker key (idempotent per result), unless the adapter already did."""
+
+        if candidate is None or candidate.availability_key is None:
+            return
+        signal = LimitSignal.from_dict(normalized["limit_signal"])
+        now = self.availability.now()
+        if signal.kind is LimitKind.CREDITS_EXHAUSTED:
+            if credits_exhausted(self.availability, candidate):
+                return
+        else:
+            current = limited_until(self.availability, candidate, now)
+            if current is not None and (signal.retry_at is None or current >= signal.retry_at):
+                return
+        self.availability.observe_limit(
+            candidate.availability_key[0], signal, account=candidate.availability_key[1],
+            observation_key=str(artifact["id"]),
+        )
+
+    def _announce_credits_exhausted(
+        self, task_id: str, normalized: Mapping[str, Any], artifact: Mapping[str, Any], candidate: Any
+    ) -> None:
+        """Once per result: a provider is out of credit (or over a spend cap), with what the owner should do about it."""
+
+        raw = normalized.get("limit_signal")
+        if not isinstance(raw, Mapping) or raw.get("kind") != LimitKind.CREDITS_EXHAUSTED.value:
+            return
+        provider = str(normalized.get("provider"))
+        model = getattr(candidate, "model", None) or normalized.get("model")
+        key = getattr(candidate, "availability_key", None)
+        self.store.append_event_once(
+            task_id=task_id, event_type="provider_credits_exhausted", dedup_key=str(artifact["id"]),
+            evidence=[self._artifact_evidence(artifact, "execution_result")],
+            details={
+                "reason": f"credits exhausted on {provider}/{model}: top up {provider}, then run "
+                          f"`orchidctl topped-up {provider}`",
+                "provider": provider,
+                "model": model,
+                "availability_key": "/".join(key) if key else None,
+                "action": "top_up",
+                "execution_id": normalized.get("execution_id"),
+                "state": self.store.get_task(task_id)["state"],
+            },
+        )
+
+    def _park_after_reroutes(
+        self,
+        task: Mapping[str, Any],
+        chain: list[ImplementerCandidate],
+        outages: list[tuple[ImplementerCandidate | None, dict[str, Any], dict[str, Any]]],
+        tried: list[dict[str, Any]],
+        skipped: list[dict[str, Any]],
+    ) -> str:
+        """Every implementer of the attempt is out: wait in ``PROVIDER_WAIT`` on the one that comes back first, whether it
+        ran out during this attempt or was skipped before dispatch for a limit (and would be eligible once it recovers).
+        A known reset beats a hint-less backoff; exhausted credits come last, since only a top-up ends them."""
+
+        task_id = str(task["task_id"])
+        now = self.availability.now()
+
+        def comes_back(item: tuple[ImplementerCandidate | None, dict[str, Any], dict[str, Any]]) -> tuple[int, datetime]:
+            candidate, normalized, _ = item
+            signal = LimitSignal.from_dict(normalized["limit_signal"])
+            if signal.kind is LimitKind.CREDITS_EXHAUSTED:
+                return 1, datetime.max.replace(tzinfo=UTC)
+            until = limited_until(self.availability, candidate, now) if candidate is not None else None
+            return 0, until or signal.retry_at or datetime.max.replace(tzinfo=UTC)
+
+        # On a tie, the implementer that ran out during this attempt (its own result is the evidence) is preferred.
+        outage = min(outages, key=comes_back)
+        _, normalized, artifact = outage
+        evidence = [self._artifact_evidence(artifact, "execution_result")]
+        waits = self._implementer_waits(task, chain, {str(item["provider"]) for item in tried})
+        untried = min(waits, key=lambda item: (item[0], item[1], item[2].rank)) if waits else None
+        if untried is not None and untried[:2] < comes_back(outage):
+            _, _, candidate, signal = untried
+            self.availability.append_task_event(
+                task_id, "implementer_unavailable", actor="supervisor", evidence=evidence,
+                details={"reason": f"no other implementer is ready; waiting for {candidate.label}",
+                         "tried": tried, "skipped": skipped},
+            )
+            return self._park_waiting_on(
+                task_id, candidate.provider, signal,
+                observation_key=f"{artifact['id']}:unavailable:{candidate.provider}", evidence=evidence,
+            )
+        self.availability.append_task_event(
+            task_id, "implementer_unavailable", actor="supervisor", evidence=evidence,
+            details={"reason": f"no other implementer is ready; waiting for {normalized['provider']}",
+                     "tried": tried, "skipped": skipped},
+        )
+        parked = self._park_for_provider_limit(task, normalized, artifact)
+        return parked if parked is not None else "STOP_ALL"  # the task left RUNNING meanwhile (stopped)
+
+    def _no_implementer_available(
+        self,
+        task: Mapping[str, Any],
+        execution_id: str,
+        chain: list[ImplementerCandidate],
+        skipped: list[dict[str, Any]],
+    ) -> str:
+        """No implementer can start the attempt: wait for the eligible one whose limit ends first (``PROVIDER_WAIT``), or,
+        when none is merely limited (each is refused by policy, preflight or constraints, or API-billed without the
+        policy allowing the spend, whether or not it is also limited), ``BLOCKED`` for a human."""
+
+        task_id = str(task["task_id"])
+        evidence = [self._commit_evidence("base", str(task["base_sha"]))]
+        # Only an implementer that may run this task once it recovers is worth waiting for.
+        waits = self._implementer_waits(task, chain, set())
+        state = self.store.get_task(task_id)["state"]
+        if state == TaskState.CANCELLED.value:
+            return "STOP_ALL"
+        if not waits or state != TaskState.RUNNING.value or self.store.review_continuation(task_id) is not None:
+            if state == TaskState.RUNNING.value:
+                self.availability.append_task_event(
+                    task_id, "implementer_unavailable", actor="supervisor", evidence=evidence,
+                    details={"reason": "no implementer may run this task", "skipped": skipped},
+                )
+            return self._block(task, evidence=evidence, reason="no_implementer_available")
+        _, _, candidate, signal = min(waits, key=lambda item: (item[0], item[1], item[2].rank))
+        self.availability.append_task_event(
+            task_id, "implementer_unavailable", actor="supervisor", evidence=evidence,
+            details={"reason": f"no implementer is ready; waiting for {candidate.label}", "skipped": skipped},
+        )
+        return self._park_waiting_on(
+            task_id, candidate.provider, signal, observation_key=f"{execution_id}:unavailable:{candidate.provider}",
+            evidence=evidence,
+        )
+
     # -- reviewer chain (supervisor.review_fallback) ------------------------------------------------------------------
 
     def _invoke_review_chain(
@@ -1696,7 +2200,24 @@ class TruthSliceSupervisor:
         result are recorded, so a restart walks the same slots and resumes the in-flight one with the same reviewer."""
 
         task_id = str(task["task_id"])
-        chain = list(self.review_selector.candidates())
+        implementations = [
+            execution for execution in self.store.list_executions(task_id) if execution["role"] in {"implement", "revise"}
+        ]
+        # Ranked implementers: the last resort is the implementer that produced the candidate, and no family that
+        # implemented any part of it reviews it (other than that recorded last resort).
+        candidates_for = getattr(self.review_selector, "candidates_for", None)
+        succeeded = [execution for execution in implementations if execution["status"] == "succeeded"]
+        chain = list(
+            candidates_for(str(succeeded[-1]["provider"]))
+            if callable(candidates_for) and succeeded
+            else self.review_selector.candidates()
+        )
+        # Only ranked implementers put an implementing family into the chain on purpose; otherwise such a reviewer is a
+        # misconfiguration, which the independence check below refuses visibly (``reviewer_not_independent``).
+        implementer_orgs = (
+            {_org_key(execution["provider_org"]) for execution in implementations}
+            if self.implementation_selector is not None else set()
+        )
         tried: list[dict[str, Any]] = []
         slot = 0
         try:
@@ -1704,7 +2225,9 @@ class TruthSliceSupervisor:
                 slot_id = slot_execution_id(execution_id, slot)
                 selection = self._recorded_review_selection(task_id, slot_id)
                 if selection is None:
-                    selected, skipped = self._select_reviewer(chain, {item["provider"] for item in tried})
+                    selected, skipped = self._select_reviewer(
+                        chain, {item["provider"] for item in tried}, implementer_orgs
+                    )
                     if selected is None:
                         return self._no_reviewer_available(
                             task, chain, tried, skipped, evidence=[self._artifact_evidence(review_request_artifact, "artifact")]
@@ -1730,6 +2253,10 @@ class TruthSliceSupervisor:
                 if not is_provider_outage(normalized) or self.store.get_task(task_id)["state"] != TaskState.REVIEW.value:
                     return None, (normalized, output, artifact, request.invocation_id, selection)
                 record = self._observe_reviewer_limit(chain, selection, normalized, artifact)
+                self._announce_credits_exhausted(
+                    task_id, normalized, artifact,
+                    next((item for item in chain if item.provider == selection.get("provider")), None),
+                )
                 failed = {
                     "provider": str(selection["provider"]),
                     "model": selection.get("model"),
@@ -1768,7 +2295,7 @@ class TruthSliceSupervisor:
         return {"provider": str(payload.get("provider")), "execution_id": slot_id, "recorded": False}
 
     def _select_reviewer(
-        self, chain: list[ReviewerCandidate], used: set[str]
+        self, chain: list[ReviewerCandidate], used: set[str], implementer_orgs: set[str] = frozenset()  # type: ignore[assignment]
     ) -> tuple[ReviewerCandidate | None, list[dict[str, Any]]]:
         now = self.availability.now()
         skipped: list[dict[str, Any]] = []
@@ -1776,6 +2303,13 @@ class TruthSliceSupervisor:
             entry = {"provider": candidate.provider, "model": candidate.model, "independence": candidate.independence}
             if candidate.provider in used:
                 skipped.append({**entry, "reason": "already_tried_this_step"})
+                continue
+            if candidate.independence == DIFFERENT_FAMILY and _org_key(candidate.independence_group) in implementer_orgs:
+                # With ranked implementers the chain can hold a family that implemented this candidate.
+                skipped.append({**entry, "reason": "same_family_as_implementer"})
+                continue
+            if credits_exhausted(self.availability, candidate):
+                skipped.append({**entry, "reason": "credits_exhausted"})
                 continue
             until = limited_until(self.availability, candidate, now)
             if until is not None:
@@ -1871,7 +2405,12 @@ class TruthSliceSupervisor:
 
         task_id = str(task["task_id"])
         now = self.availability.now()
-        resets = [until for until in (limited_until(self.availability, item, now) for item in chain) if until is not None]
+        resets = [
+            until for until in (
+                limited_until(self.availability, item, now) for item in chain
+                if not credits_exhausted(self.availability, item)  # no reset: only a top-up ends it
+            ) if until is not None
+        ]
         retry_at = stamp(min(resets)) if resets else None
         reason = "no_reviewer_available" + (f":retry_at={retry_at}" if retry_at else "")
         if self.store.get_task(task_id)["state"] == TaskState.REVIEW.value:
@@ -2777,12 +3316,21 @@ class TruthSliceSupervisor:
             return None
         provider = str(normalized["provider"])
         signal = LimitSignal.from_dict(normalized["limit_signal"])
+        evidence = [self._artifact_evidence(artifact, "execution_result")]
+        if signal.kind is LimitKind.CREDITS_EXHAUSTED:
+            self._announce_credits_exhausted(task_id, normalized, artifact, None)
+        return self._park_waiting_on(task_id, provider, signal, observation_key=str(artifact["id"]), evidence=evidence)
+
+    def _park_waiting_on(
+        self, task_id: str, provider: str, signal: LimitSignal, *, observation_key: str, evidence: list[dict[str, Any]]
+    ) -> str:
+        """Record ``signal`` for ``provider`` (idempotent per ``observation_key``), wait on it and park the task."""
+
         record = self.availability.observe_limit(
-            provider, signal, account=DEFAULT_ACCOUNT, observation_key=str(artifact["id"])
+            provider, signal, account=DEFAULT_ACCOUNT, observation_key=observation_key
         )
         self.availability.register_wait(task_id, provider, DEFAULT_ACCOUNT)
         reason = f"provider_wait:{provider}:{record.status.value}"
-        evidence = [self._artifact_evidence(artifact, "execution_result")]
         transitioned = self.store.transition_task(
             task_id, TaskState.PROVIDER_WAIT, evidence=evidence, reason=reason, unless_stopped=True
         )

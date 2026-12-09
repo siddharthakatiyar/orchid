@@ -327,6 +327,30 @@ class AvailabilityStore:
 
         return self.store._write(operation)
 
+    def confirm_topped_up(self, provider: str, account: str | None = None) -> list[ProviderAvailability]:
+        """The owner says the account was topped up (or its spend cap raised): every ``credits_exhausted`` record of
+        ``provider`` (one ``account``, or all of them) becomes available again, ``source = owner_topped_up``.
+
+        This is the explicit owner action that ends a credit exhaustion when no free probe exists (an API-billed
+        account is never probed with a paid call). Records in any other state are left alone; returns the changed ones."""
+
+        _require("provider", provider)
+
+        def operation(conn: sqlite3.Connection) -> list[ProviderAvailability]:
+            rows = conn.execute(
+                "SELECT * FROM provider_availability WHERE provider = ? AND status = ? ORDER BY account",
+                (provider, AvailabilityState.CREDITS_EXHAUSTED.value),
+            ).fetchall()
+            changed = []
+            for row in rows:
+                if account is not None and row["account"] != account:
+                    continue
+                self._set_available(conn, provider, row["account"], source="owner_topped_up", reason="owner_topped_up")
+                changed.append(_record_from_row(self._row(conn, provider, row["account"])))  # type: ignore[arg-type]
+            return changed
+
+        return self.store._write(operation)
+
     # -- probes ----------------------------------------------------------------------------
     def begin_probe(
         self, provider: str, account: str = DEFAULT_ACCOUNT, *, reason: str = "scheduled"
