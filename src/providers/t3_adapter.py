@@ -381,6 +381,12 @@ def build_t3_prompt(request: ProviderRequest) -> str:
         "execution_id, task_id, role and input_sha"
         + ("." if review else ", with commit_shas and head_sha for implementation work."),
     )
+    amendments = worker.context_packet.get("scope_amendments")
+    if worker.role in {"implement", "revise"} and isinstance(amendments, Mapping) and amendments.get("enabled") is True:
+        # Only when the project's policy turned scope amendments on, and only for roles whose report may carry one.
+        rules += (
+            "If the ticket's owned_files were genuinely too narrow, keep the edit and add `scope_amendment: {paths: [...], reason: \"...\"}` to the final report. It is only a request: the control plane approves or denies it, and a denied path blocks the task.",
+        )
     return (
         "You are one execution worker for the Orchid control plane.\n\n"
         "Authority (JSON):\n"

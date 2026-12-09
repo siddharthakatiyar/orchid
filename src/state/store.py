@@ -8,7 +8,7 @@ import re
 import sqlite3
 import threading
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar
@@ -564,6 +564,11 @@ class StateStore:
                 conn.execute("UPDATE supervisor_actions SET status = 'applied', applied_at = ? WHERE id = ?",
                              (now, continuation['id']))
             self._close_active_claim_if_needed(conn, task_id, source, target, now)
+            if source is TaskState.SELF_TEST and target is not TaskState.SELF_TEST:
+                # A scope amendment's gate lives exactly as long as the SELF_TEST of the attempt it was asked for. Leaving
+                # SELF_TEST any other way than through the gate (cancel, stop, recovery, an operator) closes it here, in the
+                # same transaction, so it can never be answered later and widen the scope of another attempt.
+                self._void_open_scope_amendments(conn, task, source, f"void:task_{target.value.lower()}", now)
             if pull_request is not None:
                 previous = self._latest_pull_request(conn, task_id)
                 self._append_event(
@@ -2315,6 +2320,374 @@ class StateStore:
                 "SELECT * FROM task_cancellations WHERE task_id = ? ORDER BY id", (task_id,))]
         finally:
             conn.close()
+
+    # --- scope amendments (migration 0008; docs/SCOPE_AMENDMENTS.md) --------------------------------
+
+    SCOPE_GATE_PREFIX = "scope_amendment:"
+
+    @staticmethod
+    def _amendment(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        document = dict(row)
+        document["paths"] = _json_from_db(document.pop("paths_json"))
+        document["unmatched"] = _json_from_db(document.pop("unmatched_json"))
+        document["path_decisions"] = _json_from_db(document.pop("path_decisions_json"))
+        document["gate"] = f"scope_amendment:{document['id']}"
+        return document
+
+    def create_scope_amendment(
+        self, task_id: str, *, execution_id: str, candidate_sha: str | None, source: str, paths: Sequence[str],
+        unmatched: Sequence[str], reason: str | None, outcome: str, decided_by: str | None, rule: str | None,
+        decision_reason: str, path_decisions: Mapping[str, Any],
+        recheck: Callable[[Sequence[Mapping[str, Any]]], Mapping[str, Any]] | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Record one amendment of a candidate and its decision (``outcome``: ``approved``, ``denied`` or ``pending``)
+        with its events, in one transaction. Idempotent per ``(task, execution)``: a repeat after a restart returns the
+        stored row and writes nothing (``created`` False). A pending one also announces ``approval_required``.
+
+        ``(None, False)`` when the task is no longer in ``SELF_TEST`` (it was stopped or moved while the gate decided):
+        nothing is recorded, so no gate is opened that nobody could close.
+
+        ``recheck(earlier_rows)``, when given, re-decides the request **inside the write transaction that records it**,
+        against the current standing policy and the task's amendments as stored at that moment (``earlier_rows``), so a
+        policy tightened or switched off between the caller's decision and this commit cannot let an auto-approval
+        land. It returns the decision to record (``outcome``, ``decided_by``, ``rule``, ``decision_reason``,
+        ``path_decisions``), which replaces the caller's."""
+
+        if outcome not in {"approved", "denied", "pending"} or source not in {"explicit", "implicit"}:
+            raise ValidationError("invalid scope amendment")
+        if not paths:
+            raise ValidationError("a scope amendment needs at least one path")
+
+        def operation(conn: sqlite3.Connection) -> tuple[dict[str, Any] | None, bool]:
+            task = self._task_row(conn, task_id)
+            existing = conn.execute(
+                "SELECT * FROM scope_amendments WHERE task_id = ? AND execution_id = ?", (task_id, execution_id)
+            ).fetchone()
+            if existing is not None:
+                return self._amendment(existing), False
+            if self._parse_state(task["state"]) is not TaskState.SELF_TEST:
+                # The task left the gate while it was deciding (stop_all, an operator): open nothing, announce nothing.
+                return None, False
+            nonlocal outcome, decided_by, rule, decision_reason, path_decisions
+            if recheck is not None:
+                earlier = [self._amendment(item) for item in conn.execute(
+                    "SELECT * FROM scope_amendments WHERE task_id = ? ORDER BY id", (task_id,))]
+                current = recheck(earlier)
+                if current["outcome"] not in {"approved", "denied", "pending"}:
+                    raise ValidationError("invalid scope amendment")
+                outcome, decided_by, rule = current["outcome"], current["decided_by"], current["rule"]
+                decision_reason, path_decisions = current["decision_reason"], current["path_decisions"]
+            now = _utc_now()
+            decided = outcome != "pending"
+            cursor = conn.execute(
+                "INSERT INTO scope_amendments(task_id, execution_id, candidate_sha, source, paths_json, unmatched_json,"
+                " reason, requested_at, status, decided_by, decision_rule, decision_reason, path_decisions_json,"
+                " decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (task_id, execution_id, candidate_sha, source, _json(list(paths)), _json(list(unmatched)), reason, now,
+                 outcome, decided_by if decided else None, rule if decided else None,
+                 decision_reason[:2000] if decided else None, _json(dict(path_decisions)), now if decided else None),
+            )
+            amendment_id = cursor.lastrowid
+            state = self._parse_state(task["state"])
+            common = {"amendment_id": amendment_id, "paths": list(paths), "source": source}
+            if reason:
+                common["reason"] = reason
+            self._append_event(
+                conn, task_id=task_id, event_type="scope_amendment_requested", from_state=state, to_state=state,
+                actor="worker" if source == "explicit" else "supervisor", evidence=self._task_evidence(task),
+                details=common,
+            )
+            if decided:
+                self._append_event(
+                    conn, task_id=task_id,
+                    event_type="scope_amendment_approved" if outcome == "approved" else "scope_amendment_denied",
+                    from_state=state, to_state=state, actor="supervisor", evidence=self._task_evidence(task),
+                    details={**common, "decided_by": decided_by, "rule": rule, "decision_reason": decision_reason[:2000]},
+                )
+            else:
+                summary = (
+                    f"Worker asks to add {len(paths)} path(s) to owned_files: {', '.join(paths)}"
+                    if source == "explicit" else
+                    f"The candidate edits {len(paths)} path(s) outside owned_files: {', '.join(paths)}"
+                )
+                if reason:
+                    summary += f" (reason: {reason})"
+                self._append_event(
+                    conn, task_id=task_id, event_type="approval_required", from_state=state, to_state=state,
+                    actor="supervisor", evidence=self._task_evidence(task),
+                    details={"gate": f"scope_amendment:{amendment_id}", "summary": summary[:2000],
+                             "decisions": ["approve", "reject"], "reason_code": "scope_amendment_required",
+                             "amendment_id": amendment_id},
+                )
+            row = conn.execute("SELECT * FROM scope_amendments WHERE id = ?", (amendment_id,)).fetchone()
+            return self._amendment(row), True
+
+        return self._write(operation)
+
+    def get_scope_amendment(self, task_id: str, execution_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            return self._amendment(conn.execute(
+                "SELECT * FROM scope_amendments WHERE task_id = ? AND execution_id = ?", (task_id, execution_id)
+            ).fetchone())
+        finally:
+            conn.close()
+
+    def list_scope_amendments(self, task_id: str) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            self._task_row(conn, task_id)
+            return [
+                self._amendment(row) for row in conn.execute(
+                    "SELECT * FROM scope_amendments WHERE task_id = ? ORDER BY id", (task_id,))
+            ]
+        finally:
+            conn.close()
+
+    def approved_amendment_paths(self, task_id: str) -> list[str]:
+        """The concrete paths approved for the task so far, in approval order (its effective ``owned_files`` widening)."""
+
+        paths: list[str] = []
+        conn = self._connect()
+        try:
+            for row in conn.execute(
+                "SELECT paths_json FROM scope_amendments WHERE task_id = ? AND status = 'approved' ORDER BY id", (task_id,)
+            ):
+                paths.extend(p for p in _json_from_db(row["paths_json"]) if p not in paths)
+        finally:
+            conn.close()
+        return paths
+
+    def awaiting_owner_amendment(self, task_id: str) -> bool:
+        """True while an amendment waits for the owner and no answer has been queued: nothing to drive."""
+
+        conn = self._connect()
+        try:
+            return conn.execute(
+                "SELECT 1 FROM scope_amendments WHERE task_id = ? AND status = 'pending' AND owner_decision IS NULL",
+                (task_id,),
+            ).fetchone() is not None
+        finally:
+            conn.close()
+
+    def _amendment_receipt(self, task_state: str, row: Mapping[str, Any], event_sequence: int) -> dict[str, Any]:
+        """The receipt of the owner's queued answer. ``applied`` only when the owner's answer itself decided the amendment
+        (``decided_by: operator``): an approval the supervisor could not honour (the task was cancelled or left
+        SELF_TEST, the feature was switched off, or the current policy now denies the path) is ``refused``, never
+        ``applied``: it widened nothing. A rejection overtaken by the supervisor closing the gate first (a void, a policy
+        rule, recovery) is ``refused`` too, with the rule that closed it: the amendment is denied, but not by the
+        owner."""
+
+        if row["status"] == "pending":
+            return {"accepted": True, "status": "pending", "state": task_state,
+                    "reason": "decision queued; the supervisor will apply it", "event_sequence": event_sequence}
+        wanted = "approved" if row["owner_decision"] == "approve" else "denied"
+        if row["status"] == wanted and row["decided_by"] == "operator":
+            return {"accepted": True, "status": "applied", "state": task_state,
+                    "reason": f"scope amendment {row['id']} {wanted} by the owner", "event_sequence": event_sequence}
+        why = str(row["decision_rule"] or row["decision_reason"] or "no longer applicable")
+        if wanted == "denied":
+            # The gate was closed by the supervisor (policy, a void or recovery) before the owner's rejection was
+            # applied: the amendment is denied, but not by the owner, and the receipt says so.
+            reason = (f"scope amendment {row['id']} was {row['status']} by the supervisor ({why}) before the owner's"
+                      " rejection was applied")
+        else:
+            reason = f"scope amendment {row['id']} was not approved: the owner's approval was not applied ({why})"
+        return {"accepted": False, "status": "refused", "state": task_state, "reason": reason[:2000],
+                "event_sequence": event_sequence}
+
+    def request_scope_amendment_decision(
+        self, task_id: str, *, gate: str, decision: str, idempotency_key: str, request_sha256: str,
+        reason: str | None = None, actor: str = "operator",
+    ) -> dict[str, Any]:
+        """Owner intake for the ``approve`` action on a ``scope_amendment:<id>`` gate. Never changes the amendment's
+        status or the task state; the supervisor applies it (``reconcile_scope_amendments``).
+
+        Same key and body replays the stored receipt (no second event); the same key with another body is an
+        ``IdempotencyConflictError``. Refused, and not recorded: a gate that is not this task's, one already decided or
+        already answered, or a task that is no longer in SELF_TEST."""
+
+        self._require_non_empty("idempotency_key", idempotency_key)
+        if decision not in {"approve", "reject"} or not gate.startswith(self.SCOPE_GATE_PREFIX):
+            raise ValidationError("invalid scope amendment decision")
+
+        def operation(conn: sqlite3.Connection) -> dict[str, Any]:
+            task = self._task_row(conn, task_id)
+            state = self._parse_state(task["state"])
+            replay = self._ledger_replay(conn, task_id, idempotency_key, request_sha256)
+            suffix = gate[len(self.SCOPE_GATE_PREFIX):]
+            row = conn.execute(  # ASCII digits only: ``str.isdigit`` accepts ``²``, which ``int`` then rejects
+                "SELECT * FROM scope_amendments WHERE task_id = ? AND id = ?",
+                (task_id, int(suffix) if re.fullmatch(r"[0-9]{1,15}", suffix) else -1),
+            ).fetchone()
+            if replay is not None:
+                current = self._amendment_receipt(task["state"], dict(row), replay["event_sequence"]) if row else replay
+                return {**current, "state": task["state"], "replayed": True}
+
+            def refused(why: str) -> dict[str, Any]:
+                return {"accepted": False, "status": "refused", "state": state.value, "reason": why,
+                        "event_sequence": self._last_sequence(conn, task_id), "replayed": False}
+
+            if row is None:
+                return refused(f"task {task_id} has no pending approval {gate!r}")
+            if row["status"] != "pending":
+                return refused(f"{gate} is already {row['status']}")
+            if row["owner_decision"] is not None:
+                return refused(f"a decision for {gate} is already queued ({row['owner_decision']})")
+            if state is not TaskState.SELF_TEST:
+                return refused(f"cannot decide {gate} while the task is {state.value}; it needs SELF_TEST")
+            now = _utc_now()
+            conn.execute(
+                "UPDATE scope_amendments SET owner_decision = ?, owner_key = ?, owner_reason = ?, owner_decided_at = ?"
+                " WHERE id = ?", (decision, idempotency_key, reason, now, row["id"]),
+            )
+            self._append_event(
+                conn, task_id=task_id, event_type="scope_amendment_decision_queued", from_state=state, to_state=state,
+                actor=actor, evidence=self._task_evidence(task),
+                details={"amendment_id": row["id"], "gate": gate, "decision": decision, "reason": reason},
+            )
+            result = {"accepted": True, "status": "pending", "state": state.value,
+                      "reason": "decision queued; the supervisor will apply it",
+                      "event_sequence": self._last_sequence(conn, task_id)}
+            self._ledger_put(conn, task_id, idempotency_key, "approve", request_sha256, result)
+            return {**result, "replayed": False}
+
+        return self._write(operation)
+
+    def _void_open_scope_amendments(
+        self, conn: sqlite3.Connection, task: sqlite3.Row, state: TaskState, rule: str, now: str
+    ) -> None:
+        """Deny (``decided_by: policy``, ``rule``) every still-pending amendment of ``task``, with its event, inside the
+        caller's transaction. A queued owner answer is not applied: its receipt then reads ``refused``."""
+
+        for row in conn.execute(
+            "SELECT * FROM scope_amendments WHERE task_id = ? AND status = 'pending' ORDER BY id", (task["id"],)
+        ).fetchall():
+            queued = row["owner_decision"] is not None
+            note = f"the owner's approval was not applied: {rule}" if row["owner_decision"] == "approve" else (
+                f"not decided: {rule}" if not queued else f"closed: {rule}")
+            conn.execute(
+                "UPDATE scope_amendments SET status = 'denied', decided_by = 'policy', decision_rule = ?,"
+                " decision_reason = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+                (rule, note, now, row["id"]),
+            )
+            details = {"amendment_id": row["id"], "paths": _json_from_db(row["paths_json"]), "source": row["source"],
+                       "decided_by": "policy", "rule": rule, "decision_reason": note}
+            if row["reason"]:
+                details["reason"] = row["reason"]
+            self._append_event(
+                conn, task_id=task["id"], event_type="scope_amendment_denied", from_state=state, to_state=state,
+                actor="supervisor", evidence=self._task_evidence(task), details=details,
+            )
+
+    def reconcile_scope_amendments(
+        self, task_id: str, *,
+        veto: Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], str | None] | None = None,
+        stale: Callable[[Mapping[str, Any]], str | None] | None = None,
+        actor: str = "supervisor",
+        apply_answers: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Apply every queued owner decision of ``task_id`` (``pending`` -> ``approved``/``denied``), oldest first, with
+        the ``scope_amendment_approved``/``scope_amendment_denied`` event in the same transaction. Idempotent: a row
+        that is no longer pending is skipped, so a restart or a second pass changes nothing.
+
+        An approval is a *request to widen scope*, so it is re-checked **inside the write transaction that commits
+        it**, against the very row being approved and the state of that moment, never against an earlier read (an answer
+        queued between a read and the transaction, or a policy tightened meanwhile, must not slip through): it only
+        widens when the task is still in ``SELF_TEST`` (a cancelled, stopped or otherwise moved-on task is never widened),
+        ``veto(row, earlier_rows)`` returns ``None`` and ``stale(row)`` returns ``None``. Both are the supervisor's and
+        run under the write lock (nothing else can write meanwhile): ``veto`` re-evaluates the *current* standing policy
+        (feature still on, ``never`` list, floor, prohibited and frozen paths, caps) for this row and the earlier
+        rows as stored in this transaction; ``stale`` says whether the candidate the row was bound to is still the
+        worktree's commit. Otherwise the row is **denied** by the supervisor (``decided_by: policy``, rule ``void:...`` or
+        the vetoing rule) and nothing widens. A pending row nobody has answered yet is also denied when ``stale`` says its
+        candidate moved (the gate is invalidated, the task blocks instead of waiting on an owner for a commit that no
+        longer exists). A rejection is always applied. The update is a compare-and-set on the row it read (status, owner
+        answer, paths and candidate).
+
+        ``apply_answers=False`` (start-up recovery) only closes rows whose candidate ``stale`` says is gone, answered or
+        not, and never applies an owner's answer: that stays queued for the supervisor and its checks."""
+
+        conn = self._connect()
+        try:  # a cheap read: nothing pending means no write lock is taken (the transaction below re-reads everything)
+            if conn.execute(
+                "SELECT 1 FROM scope_amendments WHERE task_id = ? AND status = 'pending'", (task_id,)
+            ).fetchone() is None:
+                return []
+        finally:
+            conn.close()
+
+        def operation(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                "SELECT * FROM scope_amendments WHERE task_id = ? AND status = 'pending' ORDER BY id", (task_id,),
+            ).fetchall()
+            resolved: list[dict[str, Any]] = []
+            for row in rows:
+                task = self._task_row(conn, task_id)
+                state = self._parse_state(task["state"])
+                queued = row["owner_decision"] is not None
+                asked_approve = row["owner_decision"] == "approve"
+                refusal = None
+                if not apply_answers:
+                    if stale is None or state is not TaskState.SELF_TEST:
+                        continue
+                    refusal = stale(self._amendment(row))
+                    if refusal is None:
+                        continue
+                elif asked_approve:
+                    if state is not TaskState.SELF_TEST:
+                        refusal = f"void:task_{state.value.lower()}"
+                    else:
+                        if veto is not None:
+                            earlier = [
+                                self._amendment(item) for item in conn.execute(
+                                    "SELECT * FROM scope_amendments WHERE task_id = ? AND id < ? ORDER BY id",
+                                    (task_id, row["id"]))
+                            ]
+                            refusal = veto(self._amendment(row), earlier)
+                        if refusal is None and stale is not None:
+                            refusal = stale(self._amendment(row))
+                elif not queued:
+                    if stale is None or state is not TaskState.SELF_TEST:
+                        continue
+                    refusal = stale(self._amendment(row))
+                    if refusal is None:
+                        continue
+                approved = asked_approve and refusal is None
+                now = _utc_now()
+                if refusal is not None:
+                    note = (f"the owner's approval was not applied: {refusal}" if asked_approve
+                            else f"closed: {refusal}" if queued else f"not decided: {refusal}")
+                    by, rule = "policy", refusal
+                else:
+                    note = row["owner_reason"] or ("approved by the owner" if approved else "rejected by the owner")
+                    by, rule = "operator", "owner"
+                changed = conn.execute(
+                    "UPDATE scope_amendments SET status = ?, decided_by = ?, decision_rule = ?,"
+                    " decision_reason = ?, decided_at = ? WHERE id = ? AND status = 'pending'"
+                    " AND owner_decision IS ? AND paths_json = ? AND candidate_sha IS ?",
+                    ("approved" if approved else "denied", by, rule, note[:2000], now, row["id"],
+                     row["owner_decision"], row["paths_json"], row["candidate_sha"]),
+                ).rowcount
+                if changed != 1:  # the row is no longer what was judged: decide nothing, the next pass starts over
+                    continue
+                details = {"amendment_id": row["id"], "paths": _json_from_db(row["paths_json"]), "source": row["source"],
+                           "decided_by": "owner" if by == "operator" else "policy", "rule": rule,
+                           "decision_reason": note[:2000]}
+                if row["reason"]:
+                    details["reason"] = row["reason"]
+                self._append_event(
+                    conn, task_id=task_id,
+                    event_type="scope_amendment_approved" if approved else "scope_amendment_denied",
+                    from_state=state, to_state=state, actor="operator" if by == "operator" else "supervisor",
+                    evidence=self._task_evidence(task), details=details,
+                )
+                resolved.append({"id": row["id"], "status": "approved" if approved else "denied"})
+            return resolved
+
+        return self._write(operation)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(

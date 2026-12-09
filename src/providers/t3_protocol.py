@@ -328,6 +328,13 @@ def worker_output_json_schema() -> dict[str, Any]:
             "findings": objects,
             "blockers": strings,
             "open_questions": strings,
+            # Optional: ask to add paths to owned_files (docs/SCOPE_AMENDMENTS.md). A request, never a grant.
+            "scope_amendment": {
+                "type": "object",
+                "required": ["paths", "reason"],
+                "properties": {"paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                               "reason": {"type": "string", "minLength": 1}},
+            },
         },
     }
 

@@ -22,10 +22,13 @@ wakes the loop at once; intake written by another process (`orchidctl cancel`) i
    - it has a **pending cancellation** (also when paused, as the supervisor honours cancel while paused), or
    - it is not paused and has a **pending revision** (`DONE` / `BLOCKED` / `ESCALATED` → `READY`), or
    - it is not paused and has a **pending retry** (the `retry` action).
+
+   A `SELF_TEST` task whose scope amendment waits for the owner with no answer queued is **not** work (no provider call, no
+   polling) until the owner's `approve` action is queued ([SCOPE_AMENDMENTS.md](SCOPE_AMENDMENTS.md)).
 2. Builds the ticket (`ticket_for`): the submission's `task` plus the server-owned fields (id, project, mirror path,
    branch, base sha, retry budget).
 3. Builds the project's supervisor with `service.build_supervisor(ctx, project_id, repo_path, **options)` on **every**
-   drive, so the project's standing policy, including `context_provider` and `flaky_reruns`, applies and a changed policy
+   drive, so the project's standing policy, including `context_provider`, `flaky_reruns` and `scope_amendment`, applies and a changed policy
    takes effect on the next drive with no restart.
 4. Calls `supervisor.run(ticket)`, which advances the task to a terminal or waiting state and applies cancel/revise intake.
 

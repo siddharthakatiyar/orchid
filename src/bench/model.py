@@ -61,6 +61,8 @@ class EngineResult:
     tokens_in: int | None = None
     tokens_out: int | None = None
     cache_hit_ratio: float | None = None
+    # The task's recorded scope amendments (StateStore.list_scope_amendments), when the engine used Orchid's store.
+    scope_amendments: list[dict[str, Any]] = field(default_factory=list)
 
 
 EngineRunner = Callable[[EngineJob], EngineResult]
@@ -97,6 +99,12 @@ class TaskResult:
     tokens_out: int | None
     cache_hit_ratio: float | None
     error: str | None = None
+    # Scope amendments (docs/SCOPE_AMENDMENTS.md): files integrated under an *approved* amendment (outside the original
+    # contract, so not "unscoped"), and how many amendments were requested, approved and denied.
+    amended_files: list[str] = field(default_factory=list)
+    amendments_requested: int = 0
+    amendments_approved: int = 0
+    amendments_denied: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

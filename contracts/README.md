@@ -46,6 +46,23 @@ The same documents travel over `orchidctl … --json` (`submit`, `status`, `canc
 - `capacity.providers[].status` uses the seven availability states from
   roadmap §7.4, not Orchid's internal lowercase `AvailabilityStatus`.
 
+## Scope amendments (additive in v1)
+
+**Compatibility rule (also `x-forward-compatibility` in the schema).** Consumers MUST ignore unknown event types and MUST
+ignore unknown optional fields in anything Orchid sends: the schema's closed objects document what is emitted, they are not
+a licence to reject. Orchid in turn only emits the additions below to projects that **opted in**: the three
+`scope_amendment_*` event types, `approval_required`, and the `reason_code` values `scope_amendment_required` and
+`scope_amendment_denied` appear only when the project's standing policy has a `scope_amendment` section. A project without
+it sees exactly the pre-existing vocabulary, so a strict v1 consumer keeps working until its owner turns the feature on, and
+then only needs to tolerate the new types. (Events already recorded stay in the log if the section is later removed.)
+
+[docs/SCOPE_AMENDMENTS.md](../docs/SCOPE_AMENDMENTS.md) added, without a version bump (rule 4: output-only enum values and
+optional fields): the event types `scope_amendment_requested`, `scope_amendment_approved` and `scope_amendment_denied`
+(`payload_scope_amendment`); an optional `reason_code` on `approval_required`; and `approve` for gates named
+`scope_amendment:<id>` (the `approve` action itself, its fields and its action enum were already in v1). The worker-side
+request is an optional `scope_amendment` object in `worker_output/v1` (`src/contracts/worker.py`), which is not part of this
+schema. `validate_examples.py` fails if no valid example exercises these.
+
 ## What the schema deliberately does not decide
 
 These are server-side checks that JSON Schema cannot state (or that would
@@ -67,8 +84,8 @@ contract tests once the API exists:
 
 1. `schema_version` is the const `orchid.execution-api/v1` on every document.
    The URL path stays `/v1`.
-2. **Additive, optional** fields may be added inside v1. Consumers must ignore
-   unknown *fields* — but the schemas close every object with
+2. **Additive, optional** fields may be added inside v1. Consumers MUST ignore
+   unknown *fields* (and unknown event types: rule 4) — but the schemas close every object with
    `additionalProperties: false`, so a consumer that validates strictly will
    reject them. That tension is deliberate: Orchid owns the document and
    publishes the schema, so additions are announced by a schema release and
@@ -80,7 +97,8 @@ contract tests once the API exists:
    to `orchid.execution-api/v2` and the path to `/v2`. Orchid may serve v1 and
    v2 concurrently; there is no in-place mutation of v1.
 4. Adding a value to an *output-only* enum (for example a new event `type`) is
-   additive. Adding a value to an *input* enum (for example `action`) is
+   additive: consumers MUST ignore values they do not know, and Orchid only emits a new value to projects that opted into
+   the feature behind it. Adding a value to an *input* enum (for example `action`) is
    breaking for strict clients and needs a version bump.
 5. `TaskState` values are part of v1. Adding a state is a breaking change for
    consumers that switch on it.
