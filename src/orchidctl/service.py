@@ -225,6 +225,7 @@ def build_supervisor(
         scope_amendment_policy_source=scope_amendment_policy_source_for(ctx, project_id),
         integration_mode=None if policy is None else policy.policy.integration_mode,
         project_id=project_id,
+        dependency_cache_root=ctx.root / "caches",
         **options,
     )
 
@@ -642,6 +643,10 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
         # and the independence downgrade of a same-model last resort, as a REVIEW -> REVIEW change with its reason.
         contract_type = "state_changed"
         payload = {"from": "REVIEW", "to": "REVIEW", "reason": reason}
+    elif kind == "test_selection" and isinstance(reason, str):
+        state_name = "INTEGRATION" if details.get("stage") == "integration" else "SELF_TEST"
+        contract_type = "state_changed"
+        payload = {"from": state_name, "to": state_name, "reason": reason}
     elif kind in {"implementer_selected", "implementer_rerouted", "implementer_unavailable",
                   "implementer_checkpoint_failed"}:
         # Implementer routing (supervisor.implementation_routing): which implementer runs the attempt, a reroute from a

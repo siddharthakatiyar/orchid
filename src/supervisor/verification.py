@@ -8,11 +8,16 @@ import subprocess
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from contracts import CancellationToken, WorkerOutput, path_matches
 from execution.process import LocalProcessRunner, ProcessState
+from policy.model import ActionRequest, evaluate
 from state import StateStore
+
+from .contextos_provider import provider_from_policy
+from .dependency_cache import DependencyCacheError, DependencyCacheManager
+from .test_selection import TestSelectionPlan, select_tests
 
 
 @dataclass(frozen=True)
@@ -22,19 +27,35 @@ class VerificationResult:
     checks: tuple[Mapping[str, Any], ...]
     tests: tuple[Mapping[str, Any], ...]
     changed_files: tuple[str, ...]
+    test_selection: Mapping[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.test_selection is None:
+            data.pop("test_selection", None)
+        return data
 
 
 class DeterministicVerifier:
     """Verify repository facts independently of a worker's claims."""
 
-    def __init__(self, store: StateStore, runner: LocalProcessRunner) -> None:
+    def __init__(
+        self,
+        store: StateStore,
+        runner: LocalProcessRunner,
+        *,
+        context_provider: Any = None,
+        dependency_cache_root: str | Path | None = None,
+    ) -> None:
         self.store = store
         self.runner = runner
         self.contained_tests = None
         self.child_environment: Mapping[str, str] | None = None
+        self.context_provider = context_provider
+        self.dependency_cache_root = (
+            Path(dependency_cache_root).resolve() if dependency_cache_root is not None else None
+        )
+        self._last_test_selection: dict[str, Any] | None = None
 
     def verify_candidate(
         self,
@@ -158,6 +179,7 @@ class DeterministicVerifier:
         )
 
         structural_passed = all(item["passed"] for item in checks)
+        self._last_test_selection = None
         tests = (
             self.run_required_tests(
                 task,
@@ -165,6 +187,7 @@ class DeterministicVerifier:
                 candidate_sha=head_sha,
                 worktree=worktree,
                 cancellation=cancellation,
+                changed_files=changed_files,
             )
             if structural_passed
             else []
@@ -175,6 +198,7 @@ class DeterministicVerifier:
             checks=tuple(checks),
             tests=tuple(tests),
             changed_files=changed_files,
+            test_selection=self._last_test_selection,
         )
 
     def run_required_tests(
@@ -185,12 +209,49 @@ class DeterministicVerifier:
         candidate_sha: str,
         worktree: Path,
         cancellation: CancellationToken,
+        changed_files: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Run or recover every required test result in contract order."""
 
         if self.contained_tests is not None:
             return self.contained_tests(task, stage=stage, candidate_sha=candidate_sha,
                 worktree=worktree, cancellation=cancellation)
+
+        policy_record = self._project_policy(task)
+        policy = None if policy_record is None else policy_record.policy
+        selection_plan: TestSelectionPlan | None = None
+        if policy is not None and policy.test_selection is not None and policy.test_selection.enabled:
+            selection_plan = self._resolve_test_selection(
+                task,
+                stage=stage,
+                candidate_sha=candidate_sha,
+                worktree=worktree,
+                changed_files=changed_files,
+                policy=policy,
+            )
+            self._last_test_selection = selection_plan.to_dict()
+
+        cache_manager: DependencyCacheManager | None = None
+        cache_lease = None
+        cache_env: Mapping[str, str] | None = None
+        if policy is not None and policy.dependency_cache is not None and policy.dependency_cache.enabled:
+            dep_cfg = policy.dependency_cache
+            cache_root = self.dependency_cache_root or (self.runner.log_root.parent / "caches")
+            try:
+                cache_manager = DependencyCacheManager(cache_root)
+                cache_lease = cache_manager.prepare(
+                    str(task["project_id"]),
+                    worktree,
+                    stage=stage,
+                    ecosystems=dep_cfg.ecosystems,
+                    max_bytes=dep_cfg.max_bytes,
+                )
+                cache_env = cache_lease.env
+            except (DependencyCacheError, OSError):
+                # Degrade cleanly to an uncached run rather than aborting verification.
+                cache_manager = None
+                cache_lease = None
+                cache_env = None
 
         existing = {
             result["test_id"]: result
@@ -199,72 +260,94 @@ class DeterministicVerifier:
             )
         }
         results: list[dict[str, Any]] = []
-        for test in task["required_tests"]:
-            if not test["required"]:
-                continue
-            test_id = str(test["test_id"])
-            if test_id in existing:
-                recovered = existing[test_id]
-                if list(recovered["command"]) != list(test["command"]):
-                    raise RuntimeError(
-                        f"persisted test command does not match ticket for {stage}:{test_id}"
-                    )
-                for path_key, hash_key in (
-                    ("stdout_path", "stdout_sha256"),
-                    ("stderr_path", "stderr_sha256"),
-                ):
-                    if self.file_sha256(recovered[path_key]) != recovered[hash_key]:
-                        raise RuntimeError(
-                            f"persisted test artifact hash mismatch for {stage}:{test_id}"
-                        )
-                results.append(recovered)
-                continue
-            if cancellation.cancelled:
-                break
-            reruns = self._flaky_reruns(task)
-            command = list(test["command"])
-            if not reruns:
-                process_result = self._run_test_once(command, test, worktree, cancellation)
-                results.append(self.store.record_test_result(self._result_row(
-                    task, stage, candidate_sha, test_id, command, self._attempt_view(process_result))))
-                if process_result.state is not ProcessState.SUCCEEDED:
-                    break
-                continue
-            attempts = self._attempts_with_reruns(
-                task, test, stage=stage, candidate_sha=candidate_sha, worktree=worktree,
-                cancellation=cancellation, reruns=reruns,
-            )
-            if not attempts:  # cancelled before the first attempt: nothing ran
-                break
-            final = attempts[-1]
-            no_evidence = None
-            if final["status"] == "interrupted":
-                # An interrupted attempt never passes. The result row carries the newest attempt that has logs.
-                logged = [a for a in attempts if a.get("stdout_path")]
-                if logged:
-                    final = {**logged[-1], "status": ProcessState.FAILED.value}
-                elif cancellation.cancelled:
-                    break  # cancelled with no completed attempt: nothing to record, nothing passed
-                else:
-                    # Every reserved attempt was interrupted before it completed (crashes on each restart). The gate must
-                    # fail closed and visibly rather than raise on every restart and strand the task in its stage.
-                    final = self._interrupted_view(stage, candidate_sha, test_id)
-                    no_evidence = (
-                        f"every reserved attempt of {test_id} was interrupted before it completed; no evidence exists"
-                    )
-            row = self._result_row(task, stage, candidate_sha, test_id, command, final)
-            if len(attempts) > 1 or no_evidence:
-                # The verdict (artifact + event) and the test result that lets the gate proceed commit together,
-                # so a crash can never leave one without the other.
-                recorded = self.store.atomically(
-                    lambda: self._commit_rerun(task, row, stage=stage, candidate_sha=candidate_sha, test_id=test_id,
-                                               attempts=attempts, reruns=reruns, reason=no_evidence)
+        try:
+            for test in task["required_tests"]:
+                if not test["required"]:
+                    continue
+                test_id = str(test["test_id"])
+                command = (
+                    selection_plan.command_for(test_id, test["command"])
+                    if selection_plan is not None
+                    else list(test["command"])
                 )
-            else:
-                recorded = self.store.record_test_result(row)
-            results.append(recorded)
-            if final["status"] != ProcessState.SUCCEEDED.value:
-                break
+                if test_id in existing:
+                    recovered = existing[test_id]
+                    if list(recovered["command"]) != command:
+                        raise RuntimeError(
+                            f"persisted test command does not match ticket for {stage}:{test_id}"
+                        )
+                    for path_key, hash_key in (
+                        ("stdout_path", "stdout_sha256"),
+                        ("stderr_path", "stderr_sha256"),
+                    ):
+                        if self.file_sha256(recovered[path_key]) != recovered[hash_key]:
+                            raise RuntimeError(
+                                f"persisted test artifact hash mismatch for {stage}:{test_id}"
+                            )
+                    results.append(recovered)
+                    continue
+                if cancellation.cancelled:
+                    break
+                reruns = 0 if policy is None else policy.flaky_reruns
+                if not reruns:
+                    process_result = self._run_test_once(
+                        command, test, worktree, cancellation, extra_environment=cache_env
+                    )
+                    results.append(self.store.record_test_result(self._result_row(
+                        task, stage, candidate_sha, test_id, command, self._attempt_view(process_result))))
+                    if process_result.state is not ProcessState.SUCCEEDED:
+                        break
+                    continue
+                attempts = self._attempts_with_reruns(
+                    task, test, stage=stage, candidate_sha=candidate_sha, worktree=worktree,
+                    cancellation=cancellation, reruns=reruns, command=command, extra_environment=cache_env,
+                )
+                if not attempts:  # cancelled before the first attempt: nothing ran
+                    break
+                final = attempts[-1]
+                no_evidence = None
+                if final["status"] == "interrupted":
+                    # An interrupted attempt never passes. The result row carries the newest attempt that has logs.
+                    logged = [a for a in attempts if a.get("stdout_path")]
+                    if logged:
+                        final = {**logged[-1], "status": ProcessState.FAILED.value}
+                    elif cancellation.cancelled:
+                        break  # cancelled with no completed attempt: nothing to record, nothing passed
+                    else:
+                        # Every reserved attempt was interrupted before it completed (crashes on each restart). The gate must
+                        # fail closed and visibly rather than raise on every restart and strand the task in its stage.
+                        final = self._interrupted_view(stage, candidate_sha, test_id)
+                        no_evidence = (
+                            f"every reserved attempt of {test_id} was interrupted before it completed; no evidence exists"
+                        )
+                row = self._result_row(task, stage, candidate_sha, test_id, command, final)
+                if len(attempts) > 1 or no_evidence:
+                    # The verdict (artifact + event) and the test result that lets the gate proceed commit together,
+                    # so a crash can never leave one without the other.
+                    recorded = self.store.atomically(
+                        lambda: self._commit_rerun(task, row, stage=stage, candidate_sha=candidate_sha, test_id=test_id,
+                                                   attempts=attempts, reruns=reruns, reason=no_evidence)
+                    )
+                else:
+                    recorded = self.store.record_test_result(row)
+                results.append(recorded)
+                if final["status"] != ProcessState.SUCCEEDED.value:
+                    break
+        finally:
+            if cache_manager is not None and cache_lease is not None:
+                try:
+                    cache_manager.release(cache_lease)
+                except (DependencyCacheError, OSError):
+                    pass
+                if policy is not None and policy.dependency_cache is not None:
+                    try:
+                        cache_manager.prune(
+                            str(task["project_id"]),
+                            max_bytes=policy.dependency_cache.max_bytes,
+                            protect=cache_lease.protected_keys,
+                        )
+                    except (DependencyCacheError, OSError):
+                        pass
         return results
 
     def _interrupted_view(self, stage: str, candidate_sha: str, test_id: str) -> dict[str, Any]:
@@ -312,7 +395,9 @@ class DeterministicVerifier:
         return hashlib.sha256(test_id.encode("utf-8")).hexdigest()[:16]
 
     def _attempts_with_reruns(
-        self, task, test, *, stage, candidate_sha, worktree, cancellation, reruns
+        self, task, test, *, stage, candidate_sha, worktree, cancellation, reruns,
+        command: Sequence[str] | None = None,
+        extra_environment: Mapping[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Run the test; on failure rerun the **whole, unchanged command** at most ``reruns`` times.
 
@@ -356,7 +441,10 @@ class DeterministicVerifier:
                 sha256=hashlib.sha256(f"{prefix}{number}".encode()).hexdigest(),
                 payload={"attempt": number, "test_id": test_id},
             )
-            view = self._attempt_view(self._run_test_once(list(test["command"]), test, worktree, cancellation))
+            resolved_command = list(command) if command is not None else list(test["command"])
+            view = self._attempt_view(
+                self._run_test_once(resolved_command, test, worktree, cancellation, extra_environment=extra_environment)
+            )
             view["stdout_sha256"] = self.file_sha256(view["stdout_path"])
             view["stderr_sha256"] = self.file_sha256(view["stderr_path"])
             view["attempt"] = number
@@ -382,14 +470,29 @@ class DeterministicVerifier:
         return ids[:limit]
 
     def _run_test_once(
-        self, command: list[str], test: Mapping[str, Any], worktree: Path, cancellation: CancellationToken
+        self,
+        command: list[str],
+        test: Mapping[str, Any],
+        worktree: Path,
+        cancellation: CancellationToken,
+        *,
+        extra_environment: Mapping[str, str] | None = None,
     ):
+        if extra_environment is None:
+            env = self.child_environment
+            inherit = self.child_environment is None
+        elif self.child_environment is None:
+            env = dict(extra_environment)
+            inherit = True
+        else:
+            env = {**self.child_environment, **extra_environment}
+            inherit = False
         handle = self.runner.start(
             tuple(command),
             cwd=worktree,
             timeout_seconds=float(test["timeout_seconds"]),
-            environment=self.child_environment,
-            inherit_ambient_environment=self.child_environment is None,
+            environment=env,
+            inherit_ambient_environment=inherit,
         )
         while True:
             process_result = self.runner.poll(handle)
@@ -399,13 +502,167 @@ class DeterministicVerifier:
                 return self.runner.cancel(handle)
             time.sleep(0.01)
 
+    def _project_policy(self, task: Mapping[str, Any]):
+        from policy import PolicyStore
+
+        return PolicyStore(self.store).get(str(task["project_id"]))
+
     def _flaky_reruns(self, task: Mapping[str, Any]) -> int:
         """The project's standing-policy ``flaky_reruns`` (0 = off, also when there is no policy)."""
 
-        from policy import PolicyStore
-
-        record = PolicyStore(self.store).get(str(task["project_id"]))
+        record = self._project_policy(task)
         return 0 if record is None else record.policy.flaky_reruns
+
+    @staticmethod
+    def _recovered_plan_valid(
+        plan: TestSelectionPlan,
+        *,
+        task: Mapping[str, Any],
+        stage: str,
+        candidate_sha: str,
+        worktree: Path,
+        policy: Any,
+    ) -> bool:
+        """Re-check a recovered ``TestSelectionPlan`` against the current policy and task."""
+
+        settings = getattr(policy, "test_selection", None)
+        if settings is None or not settings.enabled:
+            return False
+        if (
+            plan.stage != stage
+            or plan.candidate_sha != candidate_sha
+            or plan.requested_mode != settings.mode
+            or plan.always_run != settings.always_run
+        ):
+            return False
+        for test in task["required_tests"]:
+            if not test["required"]:
+                continue
+            test_id = str(test["test_id"])
+            entry = plan.tests.get(test_id)
+            if entry is None:
+                return False
+            decision = evaluate(
+                policy,
+                ActionRequest(kind="test_command", command=entry.command, worktree=str(worktree)),
+            )
+            if not decision.allowed:
+                return False
+        return True
+
+    def _resolve_test_selection(
+        self,
+        task: Mapping[str, Any],
+        *,
+        stage: str,
+        candidate_sha: str,
+        worktree: Path,
+        changed_files: Sequence[str] | None,
+        policy: Any,
+    ) -> TestSelectionPlan:
+        """Compute or recover the durable test-selection plan for ``(task, stage, candidate_sha)``."""
+
+        task_id = str(task["task_id"])
+        base_artifact_id = f"test-selection-{task_id}-{stage}-{candidate_sha}"
+        prior = [
+            artifact
+            for artifact in self.store.list_artifacts(task_id)
+            if artifact["kind"] == "test_selection"
+            and artifact["stage"] == stage
+            and artifact["git_sha"] == candidate_sha
+        ]
+        recorded = prior[-1] if prior else None
+        if recorded is not None:
+            payload = recorded["payload"]
+            digest = hashlib.sha256(
+                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            if digest != recorded["sha256"]:
+                raise RuntimeError(f"persisted test_selection artifact hash mismatch for {stage}:{candidate_sha}")
+            try:
+                recovered_plan = TestSelectionPlan.from_dict(payload)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                recovered_plan = None
+            if recovered_plan is not None and self._recovered_plan_valid(
+                recovered_plan,
+                task=task,
+                stage=stage,
+                candidate_sha=candidate_sha,
+                worktree=worktree,
+                policy=policy,
+            ):
+                return recovered_plan
+
+        if changed_files is not None:
+            changed = tuple(changed_files)
+        elif stage == "candidate":
+            changed = self.changed_files(worktree, str(task["base_sha"]), candidate_sha)
+        else:
+            changed = ()
+        gitlinks = (
+            self.changed_gitlinks(worktree, str(task["base_sha"]), candidate_sha)
+            if stage == "candidate"
+            else ()
+        )
+
+        provider = self.context_provider if self.context_provider is not None else provider_from_policy(policy)
+        plan = select_tests(
+            task,
+            stage=stage,
+            candidate_sha=candidate_sha,
+            worktree=worktree,
+            changed_files=changed,
+            changed_gitlinks=gitlinks,
+            policy=policy,
+            settings=policy.test_selection,
+            context_provider=provider,
+        )
+        document = plan.to_dict()
+        digest = hashlib.sha256(
+            json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        artifact_id = base_artifact_id if recorded is None else f"{base_artifact_id}-{digest[:12]}"
+        dedup_key = f"{stage}:{candidate_sha}" if recorded is None else f"{stage}:{candidate_sha}:{digest[:12]}"
+
+        def commit() -> None:
+            artifact = self.store.record_artifact(
+                artifact_id=artifact_id,
+                task_id=task_id,
+                kind="test_selection",
+                stage=stage,
+                git_sha=candidate_sha,
+                sha256=digest,
+                payload=document,
+            )
+            self.store.append_event_once(
+                task_id=task_id,
+                event_type="test_selection",
+                dedup_key=dedup_key,
+                details={
+                    "reason": plan.summary_reason(),
+                    "stage": stage,
+                    "candidate_sha": candidate_sha,
+                    "mode": plan.mode,
+                    "selection_reason": plan.reason,
+                    "detail": plan.detail,
+                    "affected_tests": list(plan.affected_tests),
+                    "always_run": list(plan.always_run),
+                    "config_trigger_files": list(plan.config_trigger_files),
+                    "selection_sha256": digest,
+                },
+                evidence=[
+                    {
+                        "kind": "test_result",
+                        "id": artifact["id"],
+                        "sha256": digest,
+                        "git_sha": candidate_sha,
+                        "path": None,
+                    }
+                ],
+            )
+
+        self.store.atomically(commit)
+        return plan
 
     def _commit_rerun(
         self,
@@ -509,6 +766,38 @@ class DeterministicVerifier:
             "--ignore-submodules=none", "--no-ext-diff", base_sha, head,
         )
         return tuple(name.decode("utf-8", errors="surrogateescape") for name in raw.split(b"\0") if name)
+
+    def changed_gitlinks(
+        self, worktree: Path, base_sha: str, head_sha: str | None = None
+    ) -> tuple[str, ...]:
+        """Return paths whose tree entry is a gitlink (mode ``160000``) on either side of ``base_sha..head_sha``."""
+
+        head = head_sha or self._git(worktree, "rev-parse", "HEAD").strip()
+        raw = self._git_bytes(
+            worktree, "-c", "diff.ignoreSubmodules=none", "diff", "--raw", "-z", "--no-renames",
+            "--ignore-submodules=none", "--no-ext-diff", base_sha, head,
+        )
+        tokens = raw.split(b"\0")
+        gitlinks: list[str] = []
+        i = 0
+        while i < len(tokens):
+            header = tokens[i]
+            if not header:
+                i += 1
+                continue
+            parts = header[1:].split(b" ") if header.startswith(b":") else ()
+            if len(parts) < 5:
+                i += 1
+                continue
+            old_mode, new_mode, status = parts[0], parts[1], parts[4]
+            path_count = 2 if status.startswith((b"R", b"C")) else 1
+            paths = tokens[i + 1 : i + 1 + path_count]
+            i += 1 + path_count
+            if old_mode == b"160000" or new_mode == b"160000":
+                for raw_path in paths:
+                    if raw_path:
+                        gitlinks.append(raw_path.decode("utf-8", errors="surrogateescape"))
+        return tuple(dict.fromkeys(gitlinks))
 
     @staticmethod
     def _git_bytes(worktree: Path, *args: str) -> bytes:

@@ -205,7 +205,7 @@ contract form. Revise and per-task pause/resume are visible as `state_changed` e
 
 | Type | Source | Notes |
 |---|---|---|
-| `accepted`, `state_changed`, `done`, `blocked`, `failed` | task state transitions | as before |
+| `accepted`, `state_changed`, `done`, `blocked`, `failed` | task state transitions (plus opt-in `test_selection` notes as `SELF_TEST -> SELF_TEST` / `INTEGRATION -> INTEGRATION` with mode and reason) | as before |
 | `pr_opened`, `pr_updated` | successful pull request publication | `{url, number, branch, head_sha, draft}` |
 | `gate_result` | the review verdict; and the outcome of a test whose failure was **rerun** | gate `test_rerun:<test_id>`, same payload shape as any gate (below) |
 | `artifact` | every artifact recorded after this change, with a content hash and a regular file on disk | `{kind, sha256, bytes}`; `bytes` is the file's real size. Kinds: `test_result` and `flaky_test` → `test_report`, `diff` → `diff`, `execution_result`/`review`/`integration_result` → `other`. Internal artifacts (routing, policy authorisation, snapshots, context) and ones without a hash or file are not announced. No `url`: nothing serves artifacts yet. Artifacts recorded before this change have no event. |

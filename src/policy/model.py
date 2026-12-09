@@ -25,7 +25,9 @@ from config.schema import IntegrationMode
 
 from .arguments import argument_violations
 from .context_provider import ContextProviderSettings, parse_context_provider
+from .dependency_cache import DependencyCacheSettings, parse_dependency_cache
 from .scope_amendment import ScopeAmendmentPolicy, parse_scope_amendment
+from .test_selection import TestSelectionSettings, parse_test_selection
 
 POLICY_VERSION = 1
 ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -40,7 +42,7 @@ _TOP_LEVEL = {
     "policy_version", "allowed_engines", "allowed_providers", "allowed_commands", "test_commands",
     "network", "max_runtime_seconds", "budget", "human_grant_required", "context_provider", "flaky_reruns",
     "scope_amendment",
-    "integration_mode",
+    "integration_mode", "test_selection", "dependency_cache",
 }
 
 
@@ -79,6 +81,8 @@ class ProjectPolicy:
     scope_amendment: ScopeAmendmentPolicy | None = None  # opt-in owned_files amendments (docs/SCOPE_AMENDMENTS.md); None = off
 
     integration_mode: IntegrationMode | None = None
+    test_selection: TestSelectionSettings | None = None  # opt-in affected-test selection in SELF_TEST; None = off
+    dependency_cache: DependencyCacheSettings | None = None  # opt-in per-project shared dep caches; None = off
 
     def to_document(self) -> dict[str, Any]:
         document = {
@@ -100,6 +104,10 @@ class ProjectPolicy:
             document["scope_amendment"] = self.scope_amendment.to_document()
         if self.integration_mode is not None:
             document["integration_mode"] = self.integration_mode.value
+        if self.test_selection is not None:  # absent when unset, so existing policy hashes do not change
+            document["test_selection"] = self.test_selection.to_document()
+        if self.dependency_cache is not None:  # absent when unset, so existing policy hashes do not change
+            document["dependency_cache"] = self.dependency_cache.to_document()
         return document
 
 MAX_FLAKY_RERUNS = 5  # a hard bound: a failing test is never retried without limit
@@ -224,6 +232,8 @@ def parse_policy(document: Any) -> ProjectPolicy:
             integration_mode = IntegrationMode(document["integration_mode"])
         except (TypeError, ValueError):
             errors.append("integration_mode must be local_ff or pull_request")
+    test_selection = parse_test_selection(document.get("test_selection"), errors)
+    dependency_cache = parse_dependency_cache(document.get("dependency_cache"), errors)
     if errors:
         raise PolicyError(errors)
     return ProjectPolicy(
@@ -231,6 +241,8 @@ def parse_policy(document: Any) -> ProjectPolicy:
         NetworkPolicy(mode, tuple(allowlist)), int(runtime), budget, frozenset(grants), context_provider, reruns,
         scope_amendment,
         integration_mode,
+        test_selection,
+        dependency_cache,
     )
 
 

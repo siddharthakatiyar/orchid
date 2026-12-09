@@ -32,7 +32,7 @@ EPHEMERAL_PREFIXES = ("/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp", "/
 MEMORY_FILESYSTEMS = frozenset({"tmpfs", "ramfs"})
 
 # Subdirectories created under the root. Names are part of the on-disk layout (docs/DURABLE_ROOT.md).
-LAYOUT = ("state", "journals", "mirrors", "worktrees", "logs")
+LAYOUT = ("state", "journals", "mirrors", "worktrees", "logs", "caches")
 
 
 class RootError(RuntimeError):

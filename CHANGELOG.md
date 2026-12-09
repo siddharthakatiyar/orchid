@@ -15,6 +15,27 @@ code.
 
 ### Added
 
+- Affected-test selection through ContextOS impact (roadmap Phase 2 brownfield readiness; [docs/POLICY.md](docs/POLICY.md)):
+  opt-in per project via `test_selection: {"mode": "affected", "fallback": "full"}` (with optional `always_run`,
+  `full_run_patterns` and `depth`). In `SELF_TEST`, when `context_provider` is enabled, Orchid queries
+  `contextos impact --json` for the candidate diff (using the same hardened `--no-renames`, NUL-delimited,
+  `--ignore-submodules=none` changed-file list as scope verification) and runs only the affected pytest test files/node
+  ids (verified against the worktree and Python AST) plus any `always_run` tests/selectors. Falls back fail-closed to
+  the full required test command whenever ContextOS is disabled/unavailable, the impact report is
+  partial/truncated/warned or covers unindexed non-test files (including changed helper modules under `tests/`),
+  config/build/test-infrastructure or submodule/gitlink entries changed, pytest CLI options or config `addopts` enable
+  doctests or other collection-widening options, an `always_run` selector is missing, or the impact mapping is empty.
+  `INTEGRATION` always runs the full suite. Mode, reason and selectors are recorded in
+  `verification.json`, a durable `test_selection` artifact (reused on recovery), and a `test_selection` event. Default
+  off: existing behaviour and artifacts are byte-identical when not opted in.
+- Shared per-project dependency caches for worktree test runs (roadmap Phase 2 brownfield readiness;
+  [docs/POLICY.md](docs/POLICY.md), [docs/DURABLE_ROOT.md](docs/DURABLE_ROOT.md)): opt-in per project via
+  `dependency_cache: {"enabled": true, "ecosystems": ["uv", "pip", "npm"], "max_bytes": ...}` (default off, 1 GiB cap).
+  Creates private (`0700`), stage-isolated, lockfile-hash-keyed cache directories under
+  `<durable_root>/caches/<project>/<stage>/<ecosystem>/<hash>` (so `candidate` and `integration` never share a leaf)
+  and passes `UV_CACHE_DIR`, `PIP_CACHE_DIR` and `npm_config_cache` to local worktree test runs (preserving credential
+  stripping). Includes symlink/ownership/permission checks with leaf self-healing and uncached degradation on cache
+  errors, lease-protected bounded LRU cleanup (with PID/TTL staleness reaping), and no Bubblewrap mount wiring yet.
 - T3 engine implementer routing (roadmap Phase 2): `[t3.roles.implementation]` takes a ranked `candidates` list with
   static priors (`prior`, and `risk` / `size` tables keyed by task risk and derived size); each attempt runs on the best
   scored candidate that is ready (not already tried, not limited or out of credit in the live tracker, not API-billed

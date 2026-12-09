@@ -147,3 +147,52 @@ whenever tests run.
 It reads the project's standing policy and passes `context_provider` (a `ContextOSProvider`, or none when absent or
 `enabled: false`) to the supervisor, so `orchidctl policy set` takes effect on the next supervisor built. The supervisor is bound to that project and refuses a ticket naming another one. Disabling the provider after a dispatch does not strand a running task: the recorded packet is reused and a `context_provider_disabled` event notes it.
 See [CONTEXTOS_PROVIDER.md](CONTEXTOS_PROVIDER.md).
+
+## `test_selection` (affected-test selection in `SELF_TEST`)
+
+**Default: off** (absent from the stored document, so existing policy hashes and verification artifacts are byte-identical).
+
+```json
+"test_selection": {
+  "mode": "affected",
+  "fallback": "full",
+  "always_run": ["tests/test_smoke.py"],
+  "full_run_patterns": ["config/*.yaml"],
+  "depth": 2
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `mode` | `"full"` (default, off) or `"affected"`. |
+| `fallback` | `"full"` (the only supported fallback; fail closed). |
+| `always_run` | Optional list of required `test_id`s (which run their full command) and/or safe worktree-relative pytest selectors always appended to selected targets. |
+| `full_run_patterns` | Optional extra relative glob patterns that force a full run in addition to the built-in config/build/lock/test-infrastructure patterns (`pyproject.toml`, `conftest.py`, `uv.lock`, `package-lock.json`, `.github/**`, ...). |
+| `depth` | Optional ContextOS impact traversal depth in `[1, 12]` (default `2`). |
+
+When `mode: "affected"` is set:
+
+- **`SELF_TEST` (`stage="candidate"`):** using the same hardened `--no-renames`, NUL-delimited, `--ignore-submodules=none` changed-file list as scope verification, if `context_provider.enabled` is true and no changed file touches submodules/gitlinks or config/build/test-infra patterns, Orchid queries `contextos impact --json` for the candidate diff (`base_sha..head_sha`) and narrows recognised pytest required-test commands to the affected test files/node ids (verified against the worktree's files and Python AST) plus any `always_run` selectors. Every narrowed command is re-checked against the standing policy.
+- **Fail closed to full:** Orchid runs the full required test command whenever `context_provider` is disabled, ContextOS is unavailable/times out/returns invalid JSON, the impact report is truncated/partial/has warnings/unknown repos/unindexed non-test files (including changed helper modules under `tests/` that do not match pytest's `python_files` patterns)/stale links, any changed entry is a submodule/gitlink or touches config/build files (including `.gitmodules` and `conftest.py`), pytest CLI options or config `addopts` enable doctests (`--doctest-modules`, `--doctest-glob`, etc.) or other collection-widening options, an `always_run` selector is missing, changed non-test files map to no test selectors, or a required test is not a recognised pytest command.
+- **`INTEGRATION` (`stage="integration"`):** always runs the **full** required test suite (never weakens the final gate).
+- **Observability and recovery:** the chosen mode, reason code, selectors and per-test commands are recorded in `verification.json` (`test_selection`), as a durable `test_selection` artifact (reused on recovery), and as a `test_selection` event (mapped to `state_changed` on `/v1/events`).
+
+## `dependency_cache` (shared per-project dependency caches)
+
+**Default: off** (opt-in per project so existing policy hashes and test environments are unchanged until enabled).
+
+```json
+"dependency_cache": {
+  "enabled": true,
+  "ecosystems": ["uv", "pip", "npm"],
+  "max_bytes": 1073741824
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `enabled` | `false` (default) or `true`. |
+| `ecosystems` | Optional non-empty subset of `["uv", "pip", "npm"]` (default: all three). |
+| `max_bytes` | Optional per-project cache size cap in bytes, in `[1024, 68719476736]` (default: 1 GiB). |
+
+When enabled, worktree test runs reuse private (`0700`) cache directories under `<durable_root>/caches/<project_key>/<stage>/<ecosystem>/<lockfile_hash>` (keyed by verification stage `candidate` or `integration`, plus SHA-256 of the worktree's lockfiles or manifest fallback / `default`), passed to local worktree test processes via `UV_CACHE_DIR`, `PIP_CACHE_DIR` and `npm_config_cache` while preserving any credential stripping on the child environment. Keying by stage ensures candidate-stage runs and `INTEGRATION` never share a writable cache leaf. Cache directories are checked for symlinks, foreign ownership and loose permissions; tampered leaf directories self-heal and unrecoverable cache errors degrade to an uncached run rather than aborting verification. Active runs hold per-project lease files (with PID and TTL staleness reaping) so concurrent LRU pruning skips actively leased leaves while staying within `max_bytes`. (Sandbox bind-mount wiring for Bubblewrap test runs is not enabled on this path.)
