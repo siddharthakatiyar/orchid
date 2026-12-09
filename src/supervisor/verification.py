@@ -44,8 +44,14 @@ class DeterministicVerifier:
         worktree: Path,
         worker_output: WorkerOutput,
         cancellation: CancellationToken,
+        execution_ids: tuple[str, ...] = (),
     ) -> VerificationResult:
+        """``execution_ids``: further execution ids of the same attempt (an implementer reroute continues the attempt as
+        ``<execution_id>-r<n>``, whose worker writes its own id into ``${execution_id}`` trailers); a trailer naming any of
+        them, or ``execution_id`` itself, is accepted."""
+
         base_sha = str(task["base_sha"])
+        accepted_ids = (execution_id, *(item for item in execution_ids if item != execution_id))
         head_sha = self._git(worktree, "rev-parse", "HEAD").strip()
         checks: list[dict[str, Any]] = []
 
@@ -70,10 +76,12 @@ class DeterministicVerifier:
             subject_ok = subject == required_commit["message_subject"]
             trailers_ok = True
             expected_trailers: dict[str, str] = {}
+            lines = body.splitlines()
             for key, raw_value in required_commit["trailers"].items():
-                expected = str(raw_value).replace("${execution_id}", execution_id)
+                candidates = [str(raw_value).replace("${execution_id}", item) for item in accepted_ids]
+                expected = next((value for value in candidates if f"{key}: {value}" in lines), candidates[0])
                 expected_trailers[key] = expected
-                if f"{key}: {expected}" not in body.splitlines():
+                if f"{key}: {expected}" not in lines:
                     trailers_ok = False
             commit_ok = commit_ok and subject_ok and trailers_ok
             commit_details.append(
@@ -125,7 +133,7 @@ class DeterministicVerifier:
         check("frozen_interfaces", not frozen_changed, {"changed": frozen_changed})
 
         report_ok = (
-            worker_output.execution_id == execution_id
+            worker_output.execution_id in accepted_ids
             and worker_output.task_id == task["task_id"]
             and worker_output.role in {"implement", "revise"}
             and worker_output.status == "completed"

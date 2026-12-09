@@ -83,7 +83,10 @@ def parse_utc(value: str | datetime) -> datetime:
 
 _CREDITS = re.compile(
     r"insufficient[_ ](?:quota|balance|credits?|funds)|credit balance (?:is )?(?:too low|exhausted)"
-    r"|out of credits|exceeded your current quota|billing (?:hard )?limit|payment required",
+    r"|out of credits|exceeded your current quota|billing (?:hard )?limit|payment required"
+    # Credits and spend caps (an owner-set cap on an API account): no reset time, only a top-up or a raised cap helps.
+    r"|credits? (?:are |is |have been )?(?:exhausted|depleted|used up)|no (?:remaining )?credits"
+    r"|spend(?:ing)?[_ ]?(?:cap|limit)|budget (?:exceeded|exhausted)",
     re.IGNORECASE,
 )
 _WINDOW = re.compile(
@@ -179,6 +182,14 @@ def _find_retry_at(text: str, now: datetime) -> tuple[datetime | None, str]:
     return None, "message"
 
 
+def is_credit_exhaustion(text: str | None) -> bool:
+    """Whether a provider's error text or code says the account is out of credit or over a spend cap ("insufficient
+    balance", ``insufficient_quota``, "credit balance is too low", "spending limit"...). Such a limit has no reset time and
+    is never a rate limit. Pure; the text is only matched, never kept."""
+
+    return bool(text) and _CREDITS.search(str(text)) is not None
+
+
 def parse_limit_message(text: str, now: datetime, *, source: str | None = None) -> LimitSignal | None:
     """Parse one provider message. Returns ``None`` when the text is not a limit signal."""
 
@@ -232,6 +243,7 @@ __all__ = [
     "LimitSignal",
     "MAX_RESET_HORIZON",
     "format_utc",
+    "is_credit_exhaustion",
     "parse_limit_message",
     "parse_utc",
     "signal_from_fields",

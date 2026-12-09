@@ -15,6 +15,26 @@ code.
 
 ### Added
 
+- T3 engine implementer routing (roadmap Phase 2): `[t3.roles.implementation]` takes a ranked `candidates` list with
+  static priors (`prior`, and `risk` / `size` tables keyed by task risk and derived size); each attempt runs on the best
+  scored candidate that is ready (not already tried, not limited or out of credit in the live tracker, not API-billed
+  without a policy that allows the spend, preflight, the submission's provider constraints and the standing policy pass),
+  recorded before dispatch (`implementation_selection`, `implementer_selected`). With `allow_switch` (config default
+  false; a submission's `provider.constraints.allow_switch` decides per task), an implementer that hits a usage limit or
+  runs out of credit mid-attempt is checkpointed (commits plus uncommitted work captured as a commit object under
+  `refs/orchid/checkpoints/...` without touching the branch, index or files; `implementation_checkpoint` with the partial
+  diff) and the same attempt continues on the next ready candidate in a new thread, told what is already done
+  (`implementer_rerouted`); no retry is spent. Otherwise, or with nothing else ready, the task waits in `PROVIDER_WAIT` as
+  before, on the candidate that comes back first. After a reroute no implementing family reviews, and the same-model last
+  resort is the implementer that produced the candidate. The single `instance_id`/`model` form behaves exactly as before.
+- Credit exhaustion is told apart from rate limits: a T3 failure whose code or message says "insufficient balance",
+  `insufficient_quota`, "credit balance is too low", a spend cap and the like is `CAPACITY_EXHAUSTED`
+  (`t3_credits_exhausted`) with a `credits_exhausted` signal and no reset time. The instance stays exhausted, skipped by
+  routing whatever the time, until the owner confirms a top-up with the new `orchidctl topped-up <provider>` (for
+  `t3-<instance>` this also clears its per-model records); it is never probed with a real (possibly paid) call:
+  `RetryAtElapsedProber` no longer releases exhausted-credit waits, only a prober with a free balance endpoint may poll
+  them. A `provider_credits_exhausted` event says what to top up. Execution-API events show the new routing and credit
+  events as `state_changed` with a readable reason.
 - Fix: a T3 review chain of more than 15 reviewers (last resort included) is refused when the engine starts. Before,
   a review step whose reviewers were all at their limits could run out of slots and raise instead of blocking.
 - T3 engine reviewer chain: `[t3.roles.review]` takes an ordered `candidates = [{instance_id, model}, ...]` list (the

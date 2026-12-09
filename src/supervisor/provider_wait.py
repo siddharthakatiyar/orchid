@@ -9,8 +9,10 @@ back, with no human action:
   buggy caller cannot spend a probe early.
 * A probe runs at ``retry_at`` plus 1 to 3 minutes of jitter when the reset time is known, on an
   exponential backoff (30 s up to 15 min) when it is not, and on the credit schedule (15 min,
-  30 min, 1 h) when credits are exhausted. The schedule lives in the database, so a restart
-  neither re-rolls the jitter nor probes sooner.
+  30 min, 1 h) when credits are exhausted and the prober can check them for free (a balance
+  endpoint). ``RetryAtElapsedProber``, whose probe is a real attempt, never probes exhausted
+  credits: those wait for the owner's top-up (``AvailabilityStore.confirm_topped_up``). The
+  schedule lives in the database, so a restart neither re-rolls the jitter nor probes sooner.
 * Probes for one key are serialized, however many tasks wait on it.
 * When a probe succeeds the key becomes ``available`` and waiting tasks are released gradually in
   priority order through a token bucket per key, as ``PROVIDER_WAIT -> READY``. That transition
@@ -102,6 +104,11 @@ class RetryAtElapsedProber:
     supervisor re-parks it with the new signal. It makes no network call and costs nothing.
     """
 
+    # Its "probe" is a real attempt, which on an API-billed account spends money. Exhausted credits are therefore never
+    # probed this way (owner decision 12: never spend money without asking): they wait for the owner's top-up
+    # (``orchidctl topped-up``) or for a prober with a free balance endpoint.
+    probes_exhausted_credits = False
+
     def has_balance_endpoint(self, provider: str) -> bool:
         return False
 
@@ -178,6 +185,11 @@ class ProviderWaitReconciler:
     # -- one key ---------------------------------------------------------------------------
     def _service_key(self, provider: str, account: str, report: TickReport) -> None:
         record = self.availability.get(provider, account)
+        if record.status is AvailabilityState.CREDITS_EXHAUSTED and not self._may_probe_credits(provider):
+            # No free way to learn that credits are back: nothing is probed and nothing is released until the owner
+            # confirms a top-up (the record then reads available, and the waiting tasks are released below).
+            report.still_waiting.extend(w["task_id"] for w in self.availability.open_waits(provider, account))
+            return
         if record.status is not AvailabilityState.AVAILABLE:
             reason = (record.limit_kind.value if record.limit_kind else "unknown") + ":scheduled"
             probe_id = self.availability.begin_probe(provider, account, reason=reason)
@@ -187,6 +199,15 @@ class ProviderWaitReconciler:
             self._release(provider, account, record, report)
         else:
             report.still_waiting.extend(w["task_id"] for w in self.availability.open_waits(provider, account))
+
+    def _may_probe_credits(self, provider: str) -> bool:
+        """A credit exhaustion is probed only through a free balance endpoint, or by a prober that does not say its probe
+        costs a real call (``probes_exhausted_credits = False``)."""
+
+        balance = getattr(self.prober, "has_balance_endpoint", None)
+        if callable(balance) and balance(provider):
+            return True
+        return bool(getattr(self.prober, "probes_exhausted_credits", True))
 
     def _run_probe(
         self, probe_id: str, provider: str, account: str, record: ProviderAvailability, report: TickReport

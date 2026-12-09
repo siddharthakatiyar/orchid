@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from contracts.limits import is_credit_exhaustion
+
 T3_THREAD_ADAPTER_ALIAS = "t3_thread_v1"
 T3_THREAD_ADAPTER_VERSION = "t3_thread_v1/1"
 
@@ -507,10 +509,20 @@ class ProviderFailure:
     failure_class: str
     retryable: bool | None
     reset_at: datetime | None
+    # The provider said the account is out of credit or over a spend cap ("insufficient balance", ``insufficient_quota``,
+    # "credit balance is too low", "spending limit"). T3 has no failure class for it (0.1.15: ``usage_limit``,
+    # ``provider_error``, ``transport_error``, ``permission_error``, ``validation_error``, ``unknown``), so it is read from
+    # the failure's ``code`` and ``message``; the text itself is never kept.
+    credits_exhausted: bool = False
 
     @property
     def is_usage_limit(self) -> bool:
-        return self.failure_class == "usage_limit"
+        return self.failure_class == "usage_limit" and not self.credits_exhausted
+
+
+# Classes under which a provider's "out of credit" error arrives: as a limit (some drivers map every quota error to
+# ``usage_limit``) or as a plain provider error. A transport, permission or validation failure is never read as credits.
+_CREDIT_CLASSES = frozenset({"usage_limit", "provider_error", "unknown"})
 
 
 def read_provider_failure(value: Any) -> ProviderFailure | None:
@@ -541,8 +553,12 @@ def read_provider_failure(value: Any) -> ProviderFailure | None:
     if not isinstance(failure_class, str):
         return None
     retryable = failure.get("retryable")
+    credits = failure_class in _CREDIT_CLASSES and any(
+        isinstance(failure.get(key), str) and is_credit_exhaustion(failure[key][:4096]) for key in ("code", "message")
+    )
     return ProviderFailure(
-        failure_class, retryable if isinstance(retryable, bool) else None, parse_time(failure.get("resetAt"))
+        failure_class, retryable if isinstance(retryable, bool) else None,
+        None if credits else parse_time(failure.get("resetAt")), credits,
     )
 
 
