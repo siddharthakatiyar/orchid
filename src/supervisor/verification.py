@@ -45,10 +45,14 @@ class DeterministicVerifier:
         worker_output: WorkerOutput,
         cancellation: CancellationToken,
         execution_ids: tuple[str, ...] = (),
+        report_execution_id: str | None = None,
     ) -> VerificationResult:
         """``execution_ids``: further execution ids of the same attempt (an implementer reroute continues the attempt as
         ``<execution_id>-r<n>``, whose worker writes its own id into ``${execution_id}`` trailers); a trailer naming any of
-        them, or ``execution_id`` itself, is accepted."""
+        them, or ``execution_id`` itself, is accepted, since every slot's commits are part of the candidate.
+
+        ``report_execution_id``: the slot that settled the attempt (default ``execution_id``). Only that slot's worker
+        report is accepted: a report an earlier, interrupted slot left behind is stale."""
 
         base_sha = str(task["base_sha"])
         accepted_ids = (execution_id, *(item for item in execution_ids if item != execution_id))
@@ -133,7 +137,7 @@ class DeterministicVerifier:
         check("frozen_interfaces", not frozen_changed, {"changed": frozen_changed})
 
         report_ok = (
-            worker_output.execution_id in accepted_ids
+            worker_output.execution_id == (report_execution_id or execution_id)
             and worker_output.task_id == task["task_id"]
             and worker_output.role in {"implement", "revise"}
             and worker_output.status == "completed"

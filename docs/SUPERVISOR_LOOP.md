@@ -48,7 +48,8 @@ spent). The limit is recorded in the **availability tracker** (a table, so it su
 time as `retry_at` when the message or adapter named one (an absolute time, or "try again in 3 hours" resolved at
 observation time), and the **next probe time** (`retry_at` plus 1-3 minutes of jitter, drawn once and stored, so a restart
 neither re-rolls it nor probes earlier). With no reset hint the fallback is a bounded backoff, 30 s doubling to 15 min.
-Exhausted credits are polled (15 min / 30 min / 1 h) only through a free balance endpoint; the loop's prober has none
+Exhausted credits are polled (15 min / 30 min / 1 h) only through a free balance endpoint, or by a prober that explicitly
+opts in (`probes_exhausted_credits = True`, a probe that costs nothing); the default is never. The loop's prober has neither
 (its "probe" is a real attempt, which could spend money), so a task waiting on exhausted credits stays parked until the
 owner runs `orchidctl topped-up <provider>` ([T3_ENGINE.md](T3_ENGINE.md#credit-exhaustion)). The loop is level-triggered over that durable state and keeps no timer:
 

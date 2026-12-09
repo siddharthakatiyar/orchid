@@ -946,8 +946,11 @@ def topped_up(ctx: Context, provider: str, account: str | None = None) -> dict[s
     """The owner's "I've topped up" for a provider that ran out of credit: its ``credits_exhausted`` records become
     available, so waiting tasks are released at the next reconcile pass and routing may pick it again.
 
-    ``provider`` is a tracker provider (``orchidctl capacity``) or a T3 provider alias ``t3-<instance>``, which also covers
-    that instance's per-model records (``t3/<instance>/<model>``). Nothing is probed: there is no free way to check."""
+    ``provider`` is a tracker provider (``orchidctl capacity``). A T3 instance has two forms of record, the provider alias
+    ``t3-<instance>`` (what a parked task waits on) and the per-model ``t3/<instance>/<model>`` (what routing reads); a
+    top-up of either form (``t3-<instance>`` with or without an account, or ``t3`` with ``<instance>/<model>``) clears both
+    for that instance, so its waiting tasks are released and routing may pick it again. Nothing is probed: there is no
+    free way to check."""
 
     from state.availability import AvailabilityStore
 
@@ -955,11 +958,21 @@ def topped_up(ctx: Context, provider: str, account: str | None = None) -> dict[s
         raise CliError("invalid_provider", "provider must be non-empty", EXIT_INVALID)
     store = AvailabilityStore(ctx.store)
     changed = store.confirm_topped_up(provider, account)
-    if provider.startswith("t3-") and account is None:
-        instance = provider[len("t3-"):]
+    instances: set[str] = set()
+    if provider.startswith("t3-"):
+        instances.add(provider[len("t3-"):])
+    elif provider == "t3":
+        instances.update(
+            record.account.split("/", 1)[0] for record in changed if "/" in record.account
+        )
+        if account is not None and "/" in account:
+            instances.add(account.split("/", 1)[0])
+    for instance in sorted(instances):
         for record in store.list_records():
             if record.provider == "t3" and record.account.startswith(f"{instance}/"):
                 changed += store.confirm_topped_up("t3", record.account)
+        if provider != f"t3-{instance}" or account is not None:
+            changed += store.confirm_topped_up(f"t3-{instance}")
     return {
         "schema_version": schema.SCHEMA_VERSION, "kind": "topped_up", "provider": provider,
         "released": [f"{record.provider}/{record.account}" for record in changed],

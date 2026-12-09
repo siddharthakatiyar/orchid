@@ -190,9 +190,11 @@ first, ties in list order. The first one that passes is used:
 The choice is recorded before dispatch as an `implementation_selection` artifact (`implementation-selection-<execution
 id>`, also `<artifacts>/<task>/<execution id>/implementer-selection.json`: the candidate, its score, and why each better
 ranked one was skipped) and journalled as `implementer_selected`. If none passes, nothing is launched: when some candidate
-is only limited or out of credit, the task waits in `PROVIDER_WAIT` for the one that comes back first (a known reset before
-a hint-less backoff, credits last) with an `implementer_unavailable` event; when every candidate is refused (policy,
-preflight, constraints) the task is `BLOCKED` with `no_implementer_available`.
+is only limited or out of credit and would pass every other check once it recovers, the task waits in `PROVIDER_WAIT` for
+the one of those that comes back first (a known reset before a hint-less backoff, credits last) with an
+`implementer_unavailable` event; when every candidate is refused (policy, preflight, constraints, API billing without a
+policy that allows it), limited or not, the task is `BLOCKED` with `no_implementer_available`: waiting for a refused
+candidate to recover would never let it run.
 
 **Checkpoint and reroute.** When an implementer's attempt ends in a provider limit or credit exhaustion and the task may
 switch, the same attempt continues on the next candidate instead of waiting:
@@ -208,12 +210,15 @@ switch, the same attempt continues on the next candidate instead of waiting:
 3. The next ready candidate runs as slot `<execution id>-r<n>` **in the same worktree, in a new T3 thread** (its own
    launch `commandId`), with the prompt's authority carrying `checkpoint` (earlier workers, base and head shas, commits,
    changed and uncommitted files, the checkpoint ref) and a rule to continue that work rather than start over, and to
-   report the whole attempt. Verification accepts `${execution_id}` trailers and the worker report of any slot of the
-   attempt.
+   report the whole attempt. Verification accepts `${execution_id}` trailers of any slot of the attempt (every slot's
+   commits are part of the candidate), but only the worker report of the slot that settled it: a report an earlier,
+   interrupted slot left behind is stale and fails `worker_report`.
 4. `implementer_rerouted` is journalled (`{from, to, why, limit_kind, checkpoint_ref, checkpoint_sha}`). No task retry is
    spent and no new attempt is started; each candidate runs at most once per attempt.
 
-If no other candidate is ready, the task waits in `PROVIDER_WAIT` on the candidate that comes back first. If the checkpoint
+If no other candidate is ready, the task waits in `PROVIDER_WAIT` on the eligible candidate that comes back first: one that
+ran out during this attempt, or one skipped before dispatch for a limit (a usage window that resets sooner beats an
+implementer that ran out of credit mid-attempt). If the checkpoint
 cannot be taken (a git error), nothing is handed over: `implementer_checkpoint_failed`, then `PROVIDER_WAIT` as before.
 
 **Whether a task may switch**: the submission's `provider.constraints.allow_switch` when it says (true or false);
@@ -227,7 +232,9 @@ candidate. With two families both implementing, the reviewer must be a third fam
 
 **Restart.** Selections, results and checkpoints are durable and replayed in order: finished slots are read from their
 stored results, a recorded checkpoint is reused (never retaken from a worktree another worker has since changed), and the
-in-flight slot keeps its recorded implementer.
+in-flight slot keeps its recorded implementer. The checkpoint commit's author and committer dates are pinned to the head
+commit's, so the same worktree always gives the same checkpoint sha; and a `checkpoint.json` written before a crash but
+never recorded is adopted as it is on disk rather than retaken.
 
 **Events for F.R.I.D.A.Y.** `implementer_selected`, `implementer_rerouted`, `implementer_unavailable` and
 `implementer_checkpoint_failed` appear in the execution API as `state_changed` RUNNING -> RUNNING with a readable reason,
@@ -240,7 +247,8 @@ T3 has no failure class for an account out of credit (0.1.15: `usage_limit`, `pr
 `permission_error`, `validation_error`, `unknown`): drivers pass the provider's error through. So a failure of class
 `usage_limit`, `provider_error` or `unknown` whose `code` or `message` says "insufficient balance", `insufficient_quota`,
 "credit balance is too low", "out of credits", "spending limit"/"spend cap", "budget exceeded", "payment required" or
-"billing limit" is read as **credit exhaustion** (`contracts.limits.is_credit_exhaustion`; the text is matched, never
+"billing limit" (words separated by a space or an underscore, so codes such as `billing_hard_limit_reached`,
+`out_of_credits` or `payment_required` match too) is read as **credit exhaustion** (`contracts.limits.is_credit_exhaustion`; the text is matched, never
 stored). It is distinct from a rate or usage limit:
 
 - the attempt ends `CAPACITY_EXHAUSTED` with `failure_reason = t3_credits_exhausted` and a `credits_exhausted` limit signal
@@ -248,16 +256,19 @@ stored). It is distinct from a rate or usage limit:
 - the tracker marks the instance `credits_exhausted` under `t3/<instance>/<model>`. Routing skips it (implementer and
   reviewer) **whatever the time**, until the owner confirms a top-up;
 - nothing is probed: a probe that costs a real call could spend money, and T3 offers no free balance endpoint. The
-  `PROVIDER_WAIT` reconciler never probes or releases an exhausted-credit key unless its prober has a free balance endpoint;
-  `RetryAtElapsedProber` (the loop's prober, whose "probe" is the next real attempt) has none;
+  `PROVIDER_WAIT` reconciler never probes or releases an exhausted-credit key unless its prober has a free balance endpoint
+  or explicitly opts in (`probes_exhausted_credits = True`, for a probe that costs nothing); the default is never.
+  `RetryAtElapsedProber` (the loop's prober, whose "probe" is the next real attempt) and `RawOutcomeProber` (an adapter
+  call) do not opt in;
 - a `provider_credits_exhausted` event says what to do, e.g. `credits exhausted on t3-codex/gpt-5-codex: top up t3-codex,
   then run `orchidctl topped-up t3-codex``, shown by the execution API as a `state_changed` with that reason. A task parked
   on it shows `provider_wait:t3-codex:credits_exhausted`.
 
 **The owner action:** `orchidctl topped-up <provider> [--account A]` marks every `credits_exhausted` record of that
-provider available (`source = owner_topped_up`); for `t3-<instance>` it also clears the instance's per-model records
-`t3/<instance>/<model>`. Waiting tasks resume at the next reconcile pass and routing may pick the instance again. A record
-in any other state is left alone.
+provider available (`source = owner_topped_up`). A T3 instance's two forms of record, `t3-<instance>` (what a parked task
+waits on) and `t3/<instance>/<model>` (what routing reads), are always cleared together, whichever form is named
+(`t3-<instance>` with or without `--account`, or `t3 --account <instance>/<model>`). Waiting tasks resume at the next
+reconcile pass and routing may pick the instance again. A record in any other state is left alone.
 
 ### Orchid in a VM, T3 on the host
 

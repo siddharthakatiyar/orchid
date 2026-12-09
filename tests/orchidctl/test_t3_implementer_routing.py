@@ -502,3 +502,130 @@ def test_a_restart_mid_reroute_resumes_the_recorded_implementer_from_the_same_ch
     assert [item[0] for item in launches if item[1].startswith("exec-")] == ["codex"]  # slot 0 replayed from its result
     assert h.artifacts("implementation_checkpoint") == [before]  # never retaken
     assert len(h.events("implementer_rerouted")) == 1
+
+
+# -- review findings ----------------------------------------------------------------------------------------------------
+
+
+def test_a_limited_implementer_the_policy_refuses_is_no_wait_target_so_the_task_blocks(tmp_path):
+    """Out of credit (or limited) and refused by policy: waiting for it to recover would never let it run."""
+
+    h = Harness(tmp_path, providers=[provider_alias("opencode")])
+    h.limit(CLAUDE_KEY, None, kind=LimitKind.CREDITS_EXHAUSTED)
+    h.limit(CODEX_KEY, soon(1))
+    outcome, launches = h.run()
+    assert launches == []
+    assert outcome.state == "BLOCKED" and outcome.reason == "no_implementer_available", outcome
+    assert AvailabilityStore(h.store).task_open_waits(h.task_id) == []
+
+
+def test_an_api_billed_limited_implementer_is_no_wait_target():
+    paid = ImplementerCandidate("t3-paid", "paid", "m", "fa", availability_key=("t3", "paid/m"), billing_mode="api")
+    until = datetime.now(UTC) + timedelta(hours=1)
+    record = SimpleNamespace(status="limited", retry_at=until, next_probe_at=None)
+    availability = SimpleNamespace(now=lambda: datetime.now(UTC), get=lambda *key: record)
+    fake = SimpleNamespace(availability=availability,
+                           implementation_selector=SimpleNamespace(refusal=lambda candidate, task: None))
+    assert TruthSliceSupervisor._implementer_waits(fake, {"risk": "ordinary"}, [paid], set()) == []
+
+
+def test_after_reroutes_the_task_waits_for_a_limited_untried_implementer_that_comes_back_sooner(tmp_path):
+    h = Harness(tmp_path)
+    reset = soon(1)
+    h.limit(CODEX_KEY, reset)
+    outcome, launches = h.run(out={"claudeAgent": "credits"})
+    assert [item[0] for item in launches] == ["claudeAgent"]
+    assert outcome.state == "PROVIDER_WAIT", outcome
+    assert outcome.reason == "provider_wait:t3-codex:limited"  # not the empty account, which only a top-up ends
+    assert AvailabilityStore(h.store).task_open_waits(h.task_id) == [("t3-codex", "default")]
+    assert AvailabilityStore(h.store).get("t3-codex").retry_at == reset
+
+
+def test_a_checkpoint_of_the_same_worktree_has_the_same_sha_whatever_the_time(tmp_path):
+    import time
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base")
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "a.py").write_text("uncommitted\n")
+    first = checkpoint_worktree(repo, base_sha=base, ref=checkpoint_ref("T-1-impl-1"))
+    time.sleep(1.1)  # commit-tree stamps the current second unless the dates are pinned
+    second = checkpoint_worktree(repo, base_sha=base, ref=checkpoint_ref("T-1-impl-1"))
+    assert first.checkpoint_sha == second.checkpoint_sha != git(repo, "rev-parse", "HEAD")
+
+
+def test_a_crash_between_writing_and_recording_a_checkpoint_recovers_on_restart(tmp_path, monkeypatch):
+    import time
+
+    class Crash(Exception):  # not one the checkpoint step handles: the process dies here
+        pass
+
+    h = Harness(tmp_path)
+    original = StateStore.record_artifact
+    crashed: list[str] = []
+
+    def crash_once(self, *args, **kwargs):
+        if str(kwargs.get("artifact_id", "")).startswith("implementation-checkpoint-") and not crashed:
+            crashed.append(kwargs["artifact_id"])
+            raise Crash("simulated crash after checkpoint.json was written")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(StateStore, "record_artifact", crash_once)
+    reset = soon(3)
+    with pytest.raises(Crash):
+        h.run(out={"claudeAgent": reset})
+    assert crashed
+    time.sleep(1.1)
+    outcome, launches = h.run(out={"claudeAgent": reset})
+    assert outcome.state == "DONE", outcome
+    [checkpoint] = h.artifacts("implementation_checkpoint")
+    assert git(h.fixture.repo, "show", f"{checkpoint['checkpoint_sha']}:greeting.py") == "# half done"
+
+
+def test_a_report_from_an_earlier_slot_of_the_attempt_is_not_accepted(tmp_path, monkeypatch):
+    import dataclasses
+
+    import supervisor.supervisor as supervisor_module
+
+    h = Harness(tmp_path)
+    original = supervisor_module.validate_worker_output
+    execution_id = f"exec-{h.task_id}-1"
+
+    def stale(value):
+        output = original(value)
+        if output.execution_id == f"{execution_id}-r1":
+            return dataclasses.replace(output, execution_id=execution_id)  # what slot 0 would have written
+        return output
+
+    monkeypatch.setattr(supervisor_module, "validate_worker_output", stale)
+    h.run(out={"claudeAgent": soon(3)})
+    verification = next(a for a in h.store.list_artifacts(h.task_id) if a["id"] == f"verification-{execution_id}")
+    payload = json.loads(Path(verification["path"]).read_text())
+    [check] = [item for item in payload["checks"] if item["name"] == "worker_report"]
+    assert check["passed"] is False
+
+
+@pytest.mark.parametrize("provider, account", [
+    ("t3-claudeAgent", None), ("t3-claudeAgent", "default"), ("t3", "claudeAgent/claude-sonnet-5-5"),
+])
+def test_topped_up_clears_both_records_of_the_instance_however_it_is_named(tmp_path, provider, account):
+    h = Harness(tmp_path)
+    availability = AvailabilityStore(h.store)
+    h.limit(("t3-claudeAgent", "default"), None, kind=LimitKind.CREDITS_EXHAUSTED)
+    h.limit(CLAUDE_KEY, None, kind=LimitKind.CREDITS_EXHAUSTED)
+    h.limit(CODEX_KEY, None, kind=LimitKind.CREDITS_EXHAUSTED)
+    document = service.topped_up(h.ctx, provider, account)
+    assert sorted(document["released"]) == ["t3-claudeAgent/default", "t3/claudeAgent/claude-sonnet-5-5"]
+    assert availability.get("t3-claudeAgent").status is AvailabilityState.AVAILABLE
+    assert availability.get(*CLAUDE_KEY).status is AvailabilityState.AVAILABLE
+    assert availability.get(*CODEX_KEY).status is AvailabilityState.CREDITS_EXHAUSTED  # another instance: untouched
+
+
+@pytest.mark.parametrize("text", [
+    "billing_hard_limit_reached", "out_of_credits", "credit_balance_too_low", "payment_required",
+    "credits_exhausted", "exceeded_your_current_quota", "spending_limit_reached", "budget_exceeded",
+])
+def test_underscored_credit_codes_are_recognised(text):
+    assert is_credit_exhaustion(text)

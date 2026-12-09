@@ -192,8 +192,12 @@ def checkpoint_worktree(worktree: Path, *, base_sha: str, ref: str) -> Checkpoin
     if tree == _git(worktree, "rev-parse", f"{head}^{{tree}}").strip():
         snapshot, uncommitted = head, []
     else:
+        # Pinned dates (the head commit's committer date): the same worktree always gives the same checkpoint SHA, so a
+        # restart that retakes a checkpoint it wrote but never recorded finds exactly the files it left.
+        when = _git(worktree, "show", "-s", "--format=%ct", head).strip() + " +0000"
         snapshot = _git(
-            worktree, "commit-tree", tree, "-p", head, "-m", "orchid checkpoint: uncommitted work of an interrupted worker"
+            worktree, "commit-tree", tree, "-p", head, "-m", "orchid checkpoint: uncommitted work of an interrupted worker",
+            env=_git_env(GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when),
         ).strip()
         uncommitted = _git(worktree, "diff", "--name-only", "--no-renames", head, snapshot).split("\n")
     _git(worktree, "update-ref", ref, snapshot)

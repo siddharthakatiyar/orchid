@@ -82,11 +82,12 @@ def parse_utc(value: str | datetime) -> datetime:
 
 
 _CREDITS = re.compile(
-    r"insufficient[_ ](?:quota|balance|credits?|funds)|credit balance (?:is )?(?:too low|exhausted)"
-    r"|out of credits|exceeded your current quota|billing (?:hard )?limit|payment required"
+    # Words may be separated by a space or an underscore, so error codes (``billing_hard_limit_reached``) match too.
+    r"insufficient[_ ](?:quota|balance|credits?|funds)|credit[_ ]balance[_ ](?:is[_ ])?(?:too[_ ]low|exhausted)"
+    r"|out[_ ]of[_ ]credits|exceeded[_ ]your[_ ]current[_ ]quota|billing[_ ](?:hard[_ ])?limit|payment[_ ]required"
     # Credits and spend caps (an owner-set cap on an API account): no reset time, only a top-up or a raised cap helps.
-    r"|credits? (?:are |is |have been )?(?:exhausted|depleted|used up)|no (?:remaining )?credits"
-    r"|spend(?:ing)?[_ ]?(?:cap|limit)|budget (?:exceeded|exhausted)",
+    r"|credits?[_ ](?:are[_ ]|is[_ ]|have[_ ]been[_ ])?(?:exhausted|depleted|used[_ ]up)|no[_ ](?:remaining[_ ])?credits"
+    r"|spend(?:ing)?[_ ]?(?:cap|limit)|budget[_ ](?:exceeded|exhausted)",
     re.IGNORECASE,
 )
 _WINDOW = re.compile(

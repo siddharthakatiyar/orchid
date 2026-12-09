@@ -74,6 +74,9 @@ class RawOutcomeProber:
         self._balance = balance_endpoint_providers
         self._cost = cost_usd
 
+    # Its probe is an adapter call, which may be billed: exhausted credits are probed only through a balance endpoint.
+    probes_exhausted_credits = False
+
     def has_balance_endpoint(self, provider: str) -> bool:
         return provider in self._balance
 
@@ -201,13 +204,14 @@ class ProviderWaitReconciler:
             report.still_waiting.extend(w["task_id"] for w in self.availability.open_waits(provider, account))
 
     def _may_probe_credits(self, provider: str) -> bool:
-        """A credit exhaustion is probed only through a free balance endpoint, or by a prober that does not say its probe
-        costs a real call (``probes_exhausted_credits = False``)."""
+        """A credit exhaustion is probed only through a free balance endpoint, or by a prober that explicitly says its
+        probe costs nothing (``probes_exhausted_credits = True``). Any other probe may be a billable real call against an
+        empty account, so the default is never to probe."""
 
         balance = getattr(self.prober, "has_balance_endpoint", None)
         if callable(balance) and balance(provider):
             return True
-        return bool(getattr(self.prober, "probes_exhausted_credits", True))
+        return getattr(self.prober, "probes_exhausted_credits", False) is True
 
     def _run_probe(
         self, probe_id: str, provider: str, account: str, record: ProviderAvailability, report: TickReport
