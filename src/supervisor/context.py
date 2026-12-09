@@ -46,6 +46,25 @@ def wrap_operator_feedback(revision: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def scope_amendment_context(amendments: "list[Mapping[str, Any]]", *, enabled: bool = True) -> dict[str, Any]:
+    """What earlier scope amendments of this task decided, as data for the next attempt's worker (docs/SCOPE_AMENDMENTS.md).
+
+    ``task.owned_files`` already includes the approved paths; a denied path must not be edited again."""
+
+    return {
+        "kind": "scope_amendments",
+        "enabled": enabled,  # the project's standing policy has a scope_amendment section
+        "notice": "Approved paths are already part of task.owned_files. Denied paths stay out of scope: do not edit them; "
+        "ask again only with a different, narrower request.",
+        "approved": [p for a in amendments if a["status"] == "approved" for p in a["paths"]],
+        "denied": [
+            {"paths": a["paths"], "decided_by": "owner" if a["decided_by"] == "operator" else "policy",
+             "rule": a["decision_rule"]}
+            for a in amendments if a["status"] == "denied"
+        ],
+    }
+
+
 class ContextBuilder:
     """Build the smallest useful packet while recording every omission."""
 

@@ -26,6 +26,7 @@ from config.schema import IntegrationMode
 from .arguments import argument_violations
 from .context_provider import ContextProviderSettings, parse_context_provider
 from .dependency_cache import DependencyCacheSettings, parse_dependency_cache
+from .scope_amendment import ScopeAmendmentPolicy, parse_scope_amendment
 from .test_selection import TestSelectionSettings, parse_test_selection
 
 POLICY_VERSION = 1
@@ -40,6 +41,7 @@ NETWORK_MODES = ("none", "allowlist", "unrestricted")
 _TOP_LEVEL = {
     "policy_version", "allowed_engines", "allowed_providers", "allowed_commands", "test_commands",
     "network", "max_runtime_seconds", "budget", "human_grant_required", "context_provider", "flaky_reruns",
+    "scope_amendment",
     "integration_mode", "test_selection", "dependency_cache",
 }
 
@@ -76,6 +78,7 @@ class ProjectPolicy:
     human_grant_required: frozenset[str]
     context_provider: ContextProviderSettings | None = None  # opt-in ContextOS retrieval; None = off
     flaky_reruns: int = 0  # reruns of a failing required test before the gate fails; 0 = off (the default)
+    scope_amendment: ScopeAmendmentPolicy | None = None  # opt-in owned_files amendments (docs/SCOPE_AMENDMENTS.md); None = off
 
     integration_mode: IntegrationMode | None = None
     test_selection: TestSelectionSettings | None = None  # opt-in affected-test selection in SELF_TEST; None = off
@@ -97,6 +100,8 @@ class ProjectPolicy:
             document["context_provider"] = self.context_provider.to_document()
         if self.flaky_reruns:  # absent when off, so existing policy hashes do not change
             document["flaky_reruns"] = self.flaky_reruns
+        if self.scope_amendment is not None:  # absent when unset, so existing policy hashes do not change
+            document["scope_amendment"] = self.scope_amendment.to_document()
         if self.integration_mode is not None:
             document["integration_mode"] = self.integration_mode.value
         if self.test_selection is not None:  # absent when unset, so existing policy hashes do not change
@@ -220,6 +225,7 @@ def parse_policy(document: Any) -> ProjectPolicy:
     if isinstance(reruns, bool) or not isinstance(reruns, int) or not 0 <= reruns <= MAX_FLAKY_RERUNS:
         errors.append(f"flaky_reruns must be an integer in [0, {MAX_FLAKY_RERUNS}]")
         reruns = 0
+    scope_amendment = parse_scope_amendment(document.get("scope_amendment"), errors)
     integration_mode = None
     if "integration_mode" in document:
         try:
@@ -233,7 +239,10 @@ def parse_policy(document: Any) -> ProjectPolicy:
     return ProjectPolicy(
         tuple(engines), tuple(providers), commands, tests,
         NetworkPolicy(mode, tuple(allowlist)), int(runtime), budget, frozenset(grants), context_provider, reruns,
-        integration_mode, test_selection, dependency_cache,
+        scope_amendment,
+        integration_mode,
+        test_selection,
+        dependency_cache,
     )
 
 

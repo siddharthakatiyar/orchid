@@ -109,7 +109,9 @@ class SupervisorLoop:
             paused = store.is_task_paused(task_id)
             has_revision = not paused and any(r["status"] == "pending" for r in store.list_revisions(task_id))
             has_retry = not paused and any(r["status"] == "pending" for r in store.list_retries(task_id))
-            driven = task["state"] in DRIVEN_STATES and not paused
+            # A scope amendment waiting for the owner is not work: nothing to run until an answer is queued.
+            waiting = task["state"] == TaskState.SELF_TEST.value and store.awaiting_owner_amendment(task_id)
+            driven = task["state"] in DRIVEN_STATES and not paused and not waiting
             if driven or has_cancel or has_revision or has_retry:
                 work.append(task)
         return work

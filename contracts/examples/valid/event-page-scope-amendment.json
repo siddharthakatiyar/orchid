@@ -1,0 +1,91 @@
+{
+  "schema_version": "orchid.execution-api/v1",
+  "kind": "event_page",
+  "next_cursor": "9068",
+  "events": [
+    {
+      "sequence": 9061,
+      "id": "evt_01JEXB1A01",
+      "type": "scope_amendment_requested",
+      "task_id": "FRIDAY-1423-r1",
+      "timestamp": "2026-12-05T08:10:01Z",
+      "actor": "worker",
+      "payload": {
+        "amendment_id": 1,
+        "paths": ["docs/api/tokens.md"],
+        "source": "explicit",
+        "reason": "The token endpoint's reference page documents the changed response."
+      }
+    },
+    {
+      "sequence": 9062,
+      "id": "evt_01JEXB1A02",
+      "type": "scope_amendment_approved",
+      "task_id": "FRIDAY-1423-r1",
+      "timestamp": "2026-12-05T08:10:01Z",
+      "actor": "supervisor",
+      "payload": {
+        "amendment_id": 1,
+        "paths": ["docs/api/tokens.md"],
+        "source": "explicit",
+        "reason": "The token endpoint's reference page documents the changed response.",
+        "decided_by": { "kind": "policy", "rule": "auto_approve:@docs" },
+        "decision_reason": "every path matched an auto_approve rule"
+      }
+    },
+    {
+      "sequence": 9065,
+      "id": "evt_01JEXB1A05",
+      "type": "scope_amendment_requested",
+      "task_id": "FRIDAY-1423-r1",
+      "timestamp": "2026-12-05T08:31:44Z",
+      "actor": "supervisor",
+      "payload": {
+        "amendment_id": 2,
+        "paths": ["src/auth/session_store.py"],
+        "source": "implicit"
+      }
+    },
+    {
+      "sequence": 9066,
+      "id": "evt_01JEXB1A06",
+      "type": "approval_required",
+      "task_id": "FRIDAY-1423-r1",
+      "timestamp": "2026-12-05T08:31:44Z",
+      "actor": "supervisor",
+      "payload": {
+        "gate": "scope_amendment:2",
+        "summary": "The candidate edits 1 path(s) outside owned_files: src/auth/session_store.py",
+        "decisions": ["approve", "reject"],
+        "reason_code": "scope_amendment_required"
+      }
+    },
+    {
+      "sequence": 9067,
+      "id": "evt_01JEXB1A07",
+      "type": "scope_amendment_denied",
+      "task_id": "FRIDAY-1423-r1",
+      "timestamp": "2026-12-05T08:40:12Z",
+      "actor": "operator",
+      "payload": {
+        "amendment_id": 2,
+        "paths": ["src/auth/session_store.py"],
+        "source": "implicit",
+        "decided_by": { "kind": "owner", "rule": "owner" },
+        "decision_reason": "session storage is a separate change"
+      }
+    },
+    {
+      "sequence": 9068,
+      "id": "evt_01JEXB1A08",
+      "type": "blocked",
+      "task_id": "FRIDAY-1423-r1",
+      "timestamp": "2026-12-05T08:40:13Z",
+      "actor": "supervisor",
+      "payload": {
+        "reason": "scope_amendment_denied: src/auth/session_store.py (owner)",
+        "reason_code": "scope_amendment_denied"
+      }
+    }
+  ]
+}

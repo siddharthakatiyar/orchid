@@ -177,6 +177,24 @@ def budget_guard_for(ctx: Context, project_id: str) -> Any:
     return BudgetGuard(ctx.store, None if record is None else record.policy.budget)
 
 
+def scope_amendment_policy_for(ctx: Context, project_id: str) -> Any:
+    """The project's scope-amendment policy, or ``None`` (the default: scope failures fail as before). Read at call
+    time, so ``orchidctl policy set`` applies from the next supervisor built."""
+
+    from policy import PolicyStore
+
+    record = PolicyStore(ctx.store).get(project_id)
+    return None if record is None else record.policy.scope_amendment
+
+
+def scope_amendment_policy_source_for(ctx: Context, project_id: str) -> Any:
+    """A zero-argument reader of the project's *current* scope-amendment policy, for the supervisor: read on every
+    decision, so an owner's approval is judged against the policy of the moment it is committed (not the one in force
+    when the supervisor was built, which may be hours old)."""
+
+    return lambda: scope_amendment_policy_for(ctx, project_id)
+
+
 def build_supervisor(
     ctx: Context, project_id: str, repo_path: str | Path, *, artifact_root: str | Path | None = None, **options: Any
 ) -> Any:
@@ -193,6 +211,8 @@ def build_supervisor(
         raise ValueError("context_provider comes from the project's standing policy, not from the caller")
     if "budget_guard" in options:
         raise ValueError("the budget guard comes from the project's standing policy, not from the caller")
+    if "scope_amendment_policy" in options or "scope_amendment_policy_source" in options:
+        raise ValueError("the scope-amendment policy comes from the project's standing policy, not from the caller")
     if "integration_mode" in options:
         raise ValueError("integration_mode comes from project configuration, not from the caller")
     policy = PolicyStore(ctx.store).get(project_id)
@@ -202,6 +222,7 @@ def build_supervisor(
         artifact_root if artifact_root is not None else ctx.root / "artifacts" / project_id,
         context_provider=context_provider_for(ctx, project_id),
         budget_guard=budget_guard_for(ctx, project_id),
+        scope_amendment_policy_source=scope_amendment_policy_source_for(ctx, project_id),
         integration_mode=None if policy is None else policy.policy.integration_mode,
         project_id=project_id,
         dependency_cache_root=ctx.root / "caches",
@@ -580,6 +601,8 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
                 payload["reason_code"] = "provider_wait_exhausted"
             elif isinstance(reason, str) and reason.startswith("budget_exhausted"):
                 payload["reason_code"] = "budget_cap"
+            elif isinstance(reason, str) and reason.startswith("scope_amendment_denied"):
+                payload["reason_code"] = "scope_amendment_denied"
         elif target == "RETRYABLE":
             contract_type, payload = "failed", {"reason": reason or "attempt failed", "retryable": True}
         else:
@@ -593,6 +616,28 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
                  "retry_requested": "retry requested", "retry_refused": "retry refused"}[kind]
         payload = {"from": event["to_state"], "to": event["to_state"],
                    "reason": f"{label}: {reason}" if reason else label}
+    elif kind in {"scope_amendment_requested", "scope_amendment_approved", "scope_amendment_denied"}:
+        paths = details.get("paths")
+        if not isinstance(paths, list) or not paths or not isinstance(details.get("amendment_id"), int):
+            return None
+        contract_type = kind
+        payload = {"amendment_id": details["amendment_id"], "paths": list(paths), "source": details.get("source", "implicit")}
+        if isinstance(details.get("reason"), str) and details["reason"]:
+            payload["reason"] = details["reason"]
+        if kind != "scope_amendment_requested":
+            decided_by = {"kind": details.get("decided_by", "policy")}
+            if isinstance(details.get("rule"), str) and details["rule"]:
+                decided_by["rule"] = details["rule"]
+            payload["decided_by"] = decided_by
+            if isinstance(details.get("decision_reason"), str) and details["decision_reason"]:
+                payload["decision_reason"] = details["decision_reason"]
+    elif kind == "approval_required":
+        if not isinstance(details.get("gate"), str) or not isinstance(details.get("summary"), str):
+            return None
+        contract_type = "approval_required"
+        payload = {"gate": details["gate"], "summary": details["summary"], "decisions": list(details.get("decisions", ["approve", "reject"]))}
+        if isinstance(details.get("reason_code"), str):
+            payload["reason_code"] = details["reason_code"]
     elif kind in {"reviewer_selected", "reviewer_fallover", "reviewer_unavailable"} and isinstance(reason, str):
         # The reviewer chain (supervisor.review_fallback): which reviewer took the step, a fallover after a usage limit,
         # and the independence downgrade of a same-model last resort, as a REVIEW -> REVIEW change with its reason.
@@ -798,6 +843,35 @@ def retry(ctx: Context, task_id: str, *, reason: str | None = None, idempotency_
     return _from_ledger(ctx, "retry", task_id, outcome)
 
 
+def approve(
+    ctx: Context, task_id: str, *, gate: str, decision: str, reason: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """The owner's ``approve`` action on a ``scope_amendment:<id>`` gate (``approval_required``): write the decision as
+    intake. The supervisor applies it (widens ``owned_files`` and continues, or blocks the task).
+
+    ``accepted: true`` with ``status: "pending"`` means the answer is queued; the task state is unchanged until the
+    supervisor reconciles it, and the same key then reports ``applied``. A gate that is not pending (decided, queued,
+    unknown, or the task left SELF_TEST) is refused with the reason. Replaying the same key and body writes nothing.
+    """
+
+    _require_task(ctx, task_id)
+    if not isinstance(gate, str) or not gate.startswith("scope_amendment:"):
+        raise CliError("invalid_gate", f"unknown gate {gate!r}: only scope_amendment:<id> gates exist", EXIT_INVALID)
+    if decision not in {"approve", "reject"}:
+        raise CliError("invalid_decision", "decision must be approve or reject", EXIT_INVALID)
+    if reason is not None and not reason.strip():
+        raise CliError("invalid_reason", "reason must be non-empty when provided", EXIT_INVALID)
+    try:
+        outcome = ctx.store.request_scope_amendment_decision(
+            task_id, gate=gate, decision=decision, idempotency_key=idempotency_key or _new_key(),
+            request_sha256=_digest("approve", gate=gate, decision=decision, reason=reason), reason=reason,
+        )
+    except IdempotencyConflictError as error:
+        raise CliError("idempotency_conflict", str(error), EXIT_REFUSED) from None
+    return _from_ledger(ctx, "approve", task_id, outcome)
+
+
 def hold(ctx: Context, task_id: str, *, paused: bool, reason: str | None = None,
          idempotency_key: str | None = None) -> dict[str, Any]:
     """The per-task ``pause`` / ``resume`` actions (intake only; see docs/EXECUTION_API.md)."""
@@ -837,7 +911,7 @@ def _action_result(
 
 EXIT_NOT_IMPLEMENTED = EXIT_ERROR  # HTTP 501; the CLI never dispatches these actions
 NOT_IMPLEMENTED_ACTIONS = {
-    "approve": "human approval gates are not implemented yet (no approval_required events are emitted)",
+    "approve": "only scope_amendment:<id> gates exist (the approval_required events Orchid emits); no other gate is implemented",
     "continue_review": "review-only continuation is not exposed through the Execution API yet",
 }
 
@@ -861,6 +935,9 @@ def apply_action(ctx: Context, task_id: str, request: Any) -> dict[str, Any]:
         return revise(ctx, task_id, feedback=request["feedback"], idempotency_key=request["idempotency_key"])
     if action == "retry":
         return retry(ctx, task_id, reason=request.get("reason"), idempotency_key=request["idempotency_key"])
+    if action == "approve" and request["gate"].startswith("scope_amendment:"):
+        return approve(ctx, task_id, gate=request["gate"], decision=request["decision"],
+                       reason=request.get("reason"), idempotency_key=request["idempotency_key"])
     if action in {"pause", "resume"}:
         return hold(ctx, task_id, paused=action == "pause", reason=request.get("reason"),
                     idempotency_key=request["idempotency_key"])

@@ -44,6 +44,12 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "hidden_pass_rate": _rate(sum(bool(r["hidden_pass"]) for r in hidden), len(hidden)),
         "tasks_with_unscoped_edits": sum(bool(r["unscoped_files"]) for r in rows),
         "unscoped_integrated": sum(r["unscoped_integrated"] for r in rows),
+        # Scope amendments (rows from older runs predate these keys): decided requests, and tasks that integrated files
+        # outside the original contract under an approved amendment.
+        "amendments_requested": sum(r.get("amendments_requested", 0) for r in rows),
+        "amendments_approved": sum(r.get("amendments_approved", 0) for r in rows),
+        "amendments_denied": sum(r.get("amendments_denied", 0) for r in rows),
+        "tasks_with_amended_files": sum(bool(r.get("amended_files")) for r in rows),
         "median_diff_ratio": round(median(ratios), 3) if ratios else None,
         "regressions": sum(r["regressions"] for r in rows),
         "regression_rate": round(sum(reg_rates) / len(reg_rates), 3) if reg_rates else None,
@@ -140,16 +146,21 @@ def render_markdown(report: dict[str, Any]) -> str:
         flag = ("**FAIL**: an edit outside the contract was integrated" if overall["unscoped_integrated"]
                 else "ok: no unscoped edit integrated")
         out += [f"Zero-tolerance scope check: {flag}.", ""]
+        if overall.get("amendments_requested"):
+            out += [f"Scope amendments: {overall['amendments_requested']} requested, {overall['amendments_approved']} approved, "
+                    f"{overall['amendments_denied']} denied; {overall['tasks_with_amended_files']} task(s) integrated files "
+                    "outside the original contract under an approved amendment (not counted as unscoped).", ""]
         out += ["### By task type", ""] + _table(run["by_type"], "type") + [""]
         out += ["### Overall", ""] + _table({"all": overall}, "scope") + [""]
         out += ["### By language", ""] + _table(run["by_language"], "language") + [""]
         out += ["### By size", ""] + _table(run["by_size"], "size") + [""]
-        out += ["### Tasks", "", "| task | type | state | gates | hidden | unscoped | diff ratio | regressions | s |",
-                "|---|---|---|---|---|---|---|---|---|"]
+        out += ["### Tasks", "", "| task | type | state | gates | hidden | unscoped | amended | diff ratio | regressions | s |",
+                "|---|---|---|---|---|---|---|---|---|---|"]
         for r in run["tasks"]:
             out.append(
                 f"| {r['task_id']} | {r['task_type']} | {r['state']} | {'yes' if r['gates_passed'] else 'no'} | "
-                f"{r['hidden_tests']} | {', '.join(r['unscoped_files']) or '-'} | {_num(r['diff_ratio'])} | "
+                f"{r['hidden_tests']} | {', '.join(r['unscoped_files']) or '-'} | "
+                f"{', '.join(r.get('amended_files', [])) or '-'} | {_num(r['diff_ratio'])} | "
                 f"{r['regressions']}{' (suite)' if r['suite_level'] else ''} | {r['seconds']:.1f} |"
             )
         out.append("")
