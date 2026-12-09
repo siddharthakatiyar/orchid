@@ -11,9 +11,11 @@ Fail-closed by design:
 from __future__ import annotations
 
 import ast
+import configparser
 import fnmatch
 import os
 import re
+import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +35,8 @@ DEFAULT_FULL_RUN_PATTERNS: tuple[str, ...] = (
     "setup.cfg",
     "MANIFEST.in",
     "pytest.ini",
+    "pytest.toml",
+    ".pytest.toml",
     "tox.ini",
     ".coveragerc",
     "conftest.py",
@@ -96,13 +100,68 @@ DEFAULT_FULL_RUN_PATTERNS: tuple[str, ...] = (
 )
 
 _PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?")
-_PYTEST_SHORT_VALUED = frozenset("kmrWpcoWnl")
+_MAX_PYTEST_CONFIG_BYTES = 1024 * 1024
+_PYTEST_SHORT_FLAGS = frozenset("vqxslhV")
+_PYTEST_SHORT_VALUED = frozenset("kmrWpcon")
+_PYTEST_LONG_FLAGS = frozenset(
+    {
+        "verbose",
+        "quiet",
+        "exitfirst",
+        "showlocals",
+        "no-header",
+        "no-summary",
+        "no-fold-skipped",
+        "strict-markers",
+        "strict-config",
+        "strict",
+        "continue-on-collection-errors",
+        "collect-only",
+        "co",
+        "disable-warnings",
+        "disable-pytest-warnings",
+        "full-trace",
+        "failed-first",
+        "ff",
+        "last-failed",
+        "lf",
+        "new-first",
+        "nf",
+        "stepwise",
+        "sw",
+        "stepwise-skip",
+        "sw-skip",
+        "cache-clear",
+        "runxfail",
+        "pdb",
+        "trace",
+        "setup-only",
+        "setup-plan",
+        "setup-show",
+        "fixtures",
+        "markers",
+        "version",
+        "help",
+        "doctest-modules",
+        "doctest-ignore-import-errors",
+        "doctest-continue-on-failure",
+        "keep-duplicates",
+        "collect-in-virtualenv",
+        "noconftest",
+    }
+)
 _PYTEST_LONG_VALUED = frozenset(
     {
         "basetemp",
         "junitxml",
         "junit-xml",
         "log-file",
+        "log-level",
+        "log-format",
+        "log-date-format",
+        "log-cli-level",
+        "log-cli-format",
+        "log-cli-date-format",
         "resultlog",
         "report-log",
         "override-ini",
@@ -120,10 +179,13 @@ _PYTEST_LONG_VALUED = frozenset(
         "durations",
         "durations-min",
         "color",
+        "code-highlight",
         "show-capture",
         "capture",
         "assert",
         "verbosity",
+        "lfnf",
+        "last-failed-no-failures",
         "numprocesses",
         "dist",
     }
@@ -193,14 +255,27 @@ class TestSelectionPlan:
 
     @classmethod
     def from_dict(cls, document: Mapping[str, Any]) -> TestSelectionPlan:
+        if not isinstance(document, Mapping):
+            raise ValueError("test_selection payload must be a mapping")
+        raw_tests = document["tests"]
+        if not isinstance(raw_tests, Mapping):
+            raise ValueError("test_selection.tests must be a mapping")
         tests: dict[str, PerTestSelection] = {}
-        for test_id, item in dict(document.get("tests", {})).items():
+        for test_id, item in raw_tests.items():
+            if not isinstance(item, Mapping):
+                raise ValueError(f"test_selection.tests[{test_id!r}] must be a mapping")
+            raw_command = item["command"]
+            if not isinstance(raw_command, Sequence) or isinstance(raw_command, (str, bytes)) or not raw_command:
+                raise ValueError(f"test_selection.tests[{test_id!r}].command must be a non-empty list")
+            raw_selectors = item.get("selectors", ())
+            if not isinstance(raw_selectors, Sequence) or isinstance(raw_selectors, (str, bytes)):
+                raise ValueError(f"test_selection.tests[{test_id!r}].selectors must be a list")
             tests[str(test_id)] = PerTestSelection(
                 test_id=str(test_id),
                 mode=str(item["mode"]),
                 reason=str(item["reason"]),
-                selectors=tuple(str(s) for s in item.get("selectors", ())),
-                command=tuple(str(c) for c in item["command"]),
+                selectors=tuple(str(s) for s in raw_selectors),
+                command=tuple(str(c) for c in raw_command),
             )
         return cls(
             stage=str(document["stage"]),
@@ -228,15 +303,121 @@ def is_config_or_build_file(path: str, extra_patterns: Sequence[str] = ()) -> bo
     return any(fnmatch.fnmatchcase(basename, pat) for pat in patterns if "/" not in pat)
 
 
-def is_test_file(path: str) -> bool:
-    """True for standard Python/pytest test modules (excluding conftest.py)."""
+def _parse_python_files_value(raw: Any) -> tuple[str, ...] | None:
+    if isinstance(raw, str):
+        items = tuple(tok for tok in raw.split() if tok)
+        return items or None
+    if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+        items = tuple(tok for item in raw for tok in item.split() if tok)
+        return items or None
+    return None
+
+
+def _read_small_worktree_text(worktree: Path, rel_path: str) -> str | None:
+    resolved = _safe_worktree_file(worktree, rel_path)
+    if resolved is None:
+        return None
+    try:
+        if resolved.stat().st_size > _MAX_PYTEST_CONFIG_BYTES:
+            return None
+        return resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def read_pytest_python_files(worktree: Path) -> tuple[str, ...] | None:
+    """Cheaply read ``python_files`` from the worktree's pytest config (no code execution), or ``None`` if unset."""
+
+    # Precedence follows pytest: pytest.toml, .pytest.toml, pytest.ini, pyproject.toml, tox.ini, setup.cfg.
+    for toml_name in ("pytest.toml", ".pytest.toml"):
+        text = _read_small_worktree_text(worktree, toml_name)
+        if text is None:
+            continue
+        try:
+            data = tomllib.loads(text)
+        except (tomllib.TOMLDecodeError, ValueError):
+            return None
+        section = data.get("pytest")
+        if isinstance(section, Mapping):
+            return _parse_python_files_value(section.get("python_files"))
+        return None
+
+    ini_text = _read_small_worktree_text(worktree, "pytest.ini")
+    if ini_text is not None:
+        parser = configparser.RawConfigParser()
+        try:
+            parser.read_string(ini_text)
+        except configparser.Error:
+            return None
+        if parser.has_section("pytest"):
+            return _parse_python_files_value(parser.get("pytest", "python_files", fallback=None))
+        return None
+
+    pyproject_text = _read_small_worktree_text(worktree, "pyproject.toml")
+    if pyproject_text is not None:
+        try:
+            data = tomllib.loads(pyproject_text)
+        except (tomllib.TOMLDecodeError, ValueError):
+            return None
+        tool = data.get("tool")
+        pytest_tbl = tool.get("pytest") if isinstance(tool, Mapping) else None
+        if isinstance(pytest_tbl, Mapping):
+            ini_opts = pytest_tbl.get("ini_options")
+            if isinstance(ini_opts, Mapping):
+                return _parse_python_files_value(ini_opts.get("python_files"))
+            if "python_files" in pytest_tbl:
+                return _parse_python_files_value(pytest_tbl.get("python_files"))
+            return None
+
+    for ini_name, section_name in (("tox.ini", "pytest"), ("setup.cfg", "tool:pytest")):
+        text = _read_small_worktree_text(worktree, ini_name)
+        if text is None:
+            continue
+        parser = configparser.RawConfigParser()
+        try:
+            parser.read_string(text)
+        except configparser.Error:
+            continue
+        if parser.has_section(section_name):
+            return _parse_python_files_value(parser.get(section_name, "python_files", fallback=None))
+
+    return None
+
+
+def is_test_file(
+    path: str,
+    *,
+    patterns: Sequence[str] | None = None,
+    allow_tests_dir: bool = False,
+) -> bool:
+    """True for Python/pytest test modules (excluding conftest.py).
+
+    When ``patterns`` (from pytest's ``python_files``) is given, matches against those patterns.
+    Otherwise matches ``test_*.py`` / ``*_test.py``, and when ``allow_tests_dir=True``, any non-``__init__.py``
+    ``.py`` module under a ``test``/``tests`` directory.
+    """
 
     if not _valid_path(path) or not path.endswith(".py"):
         return False
     basename = path.rsplit("/", 1)[-1]
     if basename == "conftest.py":
         return False
-    return basename.startswith("test_") or basename.endswith("_test.py")
+    if patterns is not None:
+        for pat in patterns:
+            if "/" in pat:
+                if fnmatch.fnmatchcase(path, pat) or path_matches(path, [pat]):
+                    return True
+            elif fnmatch.fnmatchcase(basename, pat):
+                return True
+        return False
+    if basename.startswith("test_") or basename.endswith("_test.py"):
+        return True
+    if allow_tests_dir:
+        if basename == "__init__.py":
+            return False
+        parts = path.split("/")
+        return any(segment in {"test", "tests"} for segment in parts[:-1])
+    return False
 
 
 def _safe_worktree_file(worktree: Path, rel_path: str) -> Path | None:
@@ -328,7 +509,13 @@ def _pytest_start(argv: Sequence[str]) -> int | None:
 
 
 def split_pytest_command(argv: Sequence[str]) -> tuple[list[str], list[str]] | None:
-    """Split a recognised pytest argv into ``(prefix_and_options, positional_targets)``, or ``None`` if unsupported."""
+    """Split a recognised pytest argv into ``(prefix_and_options, positional_targets)``, or ``None`` if unsupported.
+
+    Fail-closed on option parsing: only allowlisted zero-arg flags, allowlisted strictly-1-value options, and
+    unambiguous ``--opt=value`` options are accepted. Any unrecognised ``--opt`` without ``=value`` (such as
+    ``--cov``, which takes an optional argument) or unrecognised short option returns ``None`` so the caller falls
+    back to the full command instead of risking dropped or swallowed selectors.
+    """
 
     start = _pytest_start(argv)
     if start is None:
@@ -342,22 +529,40 @@ def split_pytest_command(argv: Sequence[str]) -> tuple[list[str], list[str]] | N
             return None  # end-of-options marker: do not rewrite
         if token.startswith("--"):
             name, eq, _ = token[2:].partition("=")
-            options.append(token)
-            if not eq and name in _PYTEST_LONG_VALUED and i + 1 < n:
+            if not name:
+                return None
+            if eq:
+                options.append(token)
+            elif name in _PYTEST_LONG_VALUED:
+                if i + 1 >= n:
+                    return None
+                options.append(token)
                 i += 1
                 options.append(argv[i])
+            elif name in _PYTEST_LONG_FLAGS:
+                options.append(token)
+            else:
+                return None
         elif token.startswith("-") and token != "-":
-            options.append(token)
-            # Check if the short cluster ends with a value-taking option without an attached value.
             k = 1
             while k < len(token):
                 letter = token[k]
+                if letter in _PYTEST_SHORT_FLAGS:
+                    k += 1
+                    continue
                 if letter in _PYTEST_SHORT_VALUED:
-                    if k + 1 == len(token) and i + 1 < n:
+                    if k + 1 < len(token):
+                        options.append(token)
+                    else:
+                        if i + 1 >= n:
+                            return None
+                        options.append(token)
                         i += 1
                         options.append(argv[i])
                     break
-                k += 1
+                return None
+            else:
+                options.append(token)
         else:
             positionals.append(token)
         i += 1
@@ -393,10 +598,10 @@ def narrow_pytest_command(
         )
         if not matched:
             return None
-        candidate = tuple([*options, *matched])
     else:
         matched = tuple(selectors)
-        candidate = tuple([*options, *matched])
+    # Always place selectors after `--` so no preceding option (including optional-arg plugin options) can consume one.
+    candidate = tuple([*options, "--", *matched])
     decision = evaluate(
         policy,
         ActionRequest(kind="test_command", command=candidate, worktree=str(worktree)),
@@ -533,12 +738,20 @@ def select_tests(
             )
         always_run_selectors.append(item)
 
+    python_files = read_pytest_python_files(worktree)
+    non_test_changed = tuple(
+        path
+        for path in changed_files
+        if not is_test_file(path, patterns=python_files, allow_tests_dir=(python_files is None))
+    )
+
     impact = context_provider.impact(
         task,
         worktree=worktree,
         base_sha=str(task["base_sha"]),
         candidate_sha=candidate_sha,
         changed_files=changed_files,
+        required_files=non_test_changed,
         depth=settings.depth,
     )
     if impact.status == "disabled":
@@ -578,14 +791,28 @@ def select_tests(
             impact=impact.diagnostic,
         )
 
+    unindexed_non_test = [path for path in non_test_changed if path not in impact.indexed_files]
+    if unindexed_non_test:
+        return _full_plan(
+            task,
+            stage=stage,
+            candidate_sha=candidate_sha,
+            requested_mode=settings.mode,
+            reason="impact_partial_or_unknown",
+            detail=f"changed non-test file(s) missing indexed refs in ContextOS: {', '.join(unindexed_non_test[:5])}",
+            changed_files=changed_files,
+            always_run=settings.always_run,
+            impact={**impact.diagnostic, "code": "unindexed_changed_file", "detail": unindexed_non_test[0]},
+        )
+
     raw_affected: list[str] = []
     for path in changed_files:
-        if is_test_file(path):
+        if is_test_file(path, patterns=python_files, allow_tests_dir=(python_files is None)):
             selector = resolve_pytest_selector(worktree, path)
             if selector is not None:
                 raw_affected.append(selector)
     for entry in impact.impacted:
-        if is_test_file(entry.file):
+        if is_test_file(entry.file, patterns=python_files):
             selector = resolve_pytest_selector(worktree, entry.file, entry.symbol)
             if selector is not None:
                 raw_affected.append(selector)

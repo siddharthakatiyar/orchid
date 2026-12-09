@@ -12,10 +12,11 @@ from typing import Any, Mapping, Sequence
 
 from contracts import CancellationToken, WorkerOutput, path_matches
 from execution.process import LocalProcessRunner, ProcessState
+from policy.model import ActionRequest, evaluate
 from state import StateStore
 
 from .contextos_provider import provider_from_policy
-from .dependency_cache import DependencyCacheManager
+from .dependency_cache import DependencyCacheError, DependencyCacheManager
 from .test_selection import TestSelectionPlan, select_tests
 
 
@@ -173,7 +174,6 @@ class DeterministicVerifier:
                 candidate_sha=head_sha,
                 worktree=worktree,
                 cancellation=cancellation,
-                changed_files=changed_files,
             )
             if structural_passed
             else []
@@ -223,14 +223,21 @@ class DeterministicVerifier:
         if policy is not None and policy.dependency_cache is not None and policy.dependency_cache.enabled:
             dep_cfg = policy.dependency_cache
             cache_root = self.dependency_cache_root or (self.runner.log_root.parent / "caches")
-            cache_manager = DependencyCacheManager(cache_root)
-            cache_lease = cache_manager.prepare(
-                str(task["project_id"]),
-                worktree,
-                ecosystems=dep_cfg.ecosystems,
-                max_bytes=dep_cfg.max_bytes,
-            )
-            cache_env = cache_lease.env
+            try:
+                cache_manager = DependencyCacheManager(cache_root)
+                cache_lease = cache_manager.prepare(
+                    str(task["project_id"]),
+                    worktree,
+                    stage=stage,
+                    ecosystems=dep_cfg.ecosystems,
+                    max_bytes=dep_cfg.max_bytes,
+                )
+                cache_env = cache_lease.env
+            except (DependencyCacheError, OSError):
+                # Degrade cleanly to an uncached run rather than aborting verification.
+                cache_manager = None
+                cache_lease = None
+                cache_env = None
 
         existing = {
             result["test_id"]: result
@@ -313,12 +320,20 @@ class DeterministicVerifier:
                 if final["status"] != ProcessState.SUCCEEDED.value:
                     break
         finally:
-            if cache_manager is not None and cache_lease is not None and policy is not None and policy.dependency_cache is not None:
-                cache_manager.prune(
-                    str(task["project_id"]),
-                    max_bytes=policy.dependency_cache.max_bytes,
-                    protect=cache_lease.protected_keys,
-                )
+            if cache_manager is not None and cache_lease is not None:
+                try:
+                    cache_manager.release(cache_lease)
+                except (DependencyCacheError, OSError):
+                    pass
+                if policy is not None and policy.dependency_cache is not None:
+                    try:
+                        cache_manager.prune(
+                            str(task["project_id"]),
+                            max_bytes=policy.dependency_cache.max_bytes,
+                            protect=cache_lease.protected_keys,
+                        )
+                    except (DependencyCacheError, OSError):
+                        pass
         return results
 
     def _interrupted_view(self, stage: str, candidate_sha: str, test_id: str) -> dict[str, Any]:
@@ -484,6 +499,43 @@ class DeterministicVerifier:
         record = self._project_policy(task)
         return 0 if record is None else record.policy.flaky_reruns
 
+    @staticmethod
+    def _recovered_plan_valid(
+        plan: TestSelectionPlan,
+        *,
+        task: Mapping[str, Any],
+        stage: str,
+        candidate_sha: str,
+        worktree: Path,
+        policy: Any,
+    ) -> bool:
+        """Re-check a recovered ``TestSelectionPlan`` against the current policy and task."""
+
+        settings = getattr(policy, "test_selection", None)
+        if settings is None or not settings.enabled:
+            return False
+        if (
+            plan.stage != stage
+            or plan.candidate_sha != candidate_sha
+            or plan.requested_mode != settings.mode
+            or plan.always_run != settings.always_run
+        ):
+            return False
+        for test in task["required_tests"]:
+            if not test["required"]:
+                continue
+            test_id = str(test["test_id"])
+            entry = plan.tests.get(test_id)
+            if entry is None:
+                return False
+            decision = evaluate(
+                policy,
+                ActionRequest(kind="test_command", command=entry.command, worktree=str(worktree)),
+            )
+            if not decision.allowed:
+                return False
+        return True
+
     def _resolve_test_selection(
         self,
         task: Mapping[str, Any],
@@ -497,8 +549,15 @@ class DeterministicVerifier:
         """Compute or recover the durable test-selection plan for ``(task, stage, candidate_sha)``."""
 
         task_id = str(task["task_id"])
-        artifact_id = f"test-selection-{task_id}-{stage}-{candidate_sha}"
-        recorded = self.store.get_artifact(artifact_id)
+        base_artifact_id = f"test-selection-{task_id}-{stage}-{candidate_sha}"
+        prior = [
+            artifact
+            for artifact in self.store.list_artifacts(task_id)
+            if artifact["kind"] == "test_selection"
+            and artifact["stage"] == stage
+            and artifact["git_sha"] == candidate_sha
+        ]
+        recorded = prior[-1] if prior else None
         if recorded is not None:
             payload = recorded["payload"]
             digest = hashlib.sha256(
@@ -506,14 +565,28 @@ class DeterministicVerifier:
             ).hexdigest()
             if digest != recorded["sha256"]:
                 raise RuntimeError(f"persisted test_selection artifact hash mismatch for {stage}:{candidate_sha}")
-            return TestSelectionPlan.from_dict(payload)
+            try:
+                recovered_plan = TestSelectionPlan.from_dict(payload)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                recovered_plan = None
+            if recovered_plan is not None and self._recovered_plan_valid(
+                recovered_plan,
+                task=task,
+                stage=stage,
+                candidate_sha=candidate_sha,
+                worktree=worktree,
+                policy=policy,
+            ):
+                return recovered_plan
 
         if changed_files is not None:
             changed = tuple(changed_files)
         elif stage == "candidate":
             changed = tuple(
                 line
-                for line in self._git(worktree, "diff", "--name-only", str(task["base_sha"]), candidate_sha).splitlines()
+                for line in self._git(
+                    worktree, "diff", "--no-renames", "--name-only", str(task["base_sha"]), candidate_sha
+                ).splitlines()
                 if line
             )
         else:
@@ -534,6 +607,8 @@ class DeterministicVerifier:
         digest = hashlib.sha256(
             json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
+        artifact_id = base_artifact_id if recorded is None else f"{base_artifact_id}-{digest[:12]}"
+        dedup_key = f"{stage}:{candidate_sha}" if recorded is None else f"{stage}:{candidate_sha}:{digest[:12]}"
 
         def commit() -> None:
             artifact = self.store.record_artifact(
@@ -548,7 +623,7 @@ class DeterministicVerifier:
             self.store.append_event_once(
                 task_id=task_id,
                 event_type="test_selection",
-                dedup_key=f"{stage}:{candidate_sha}",
+                dedup_key=dedup_key,
                 details={
                     "reason": plan.summary_reason(),
                     "stage": stage,

@@ -146,6 +146,7 @@ class ImpactQueryResult:
     status: str
     impacted: tuple[ImpactedEntry, ...]
     diagnostic: dict[str, Any]
+    indexed_files: frozenset[str] = frozenset()
 
     @property
     def ok(self) -> bool:
@@ -546,11 +547,17 @@ def _check_packet_text(text: str, request: Mapping[str, Any], repo: Path) -> tup
     return packet, verify_items(packet, repo)
 
 
-def _parse_impact_json(text: str, changed_files: Sequence[str]) -> tuple[str, tuple[ImpactedEntry, ...], str, str]:
+def _parse_impact_json(
+    text: str,
+    changed_files: Sequence[str],
+    *,
+    required_files: Sequence[str] | None = None,
+) -> tuple[str, tuple[ImpactedEntry, ...], str, str, frozenset[str]]:
     """Validate ``contextos impact --json`` output.
 
-    Returns ``(status, entries, code, detail)`` where ``status`` is ``"ok"``, ``"partial"``, or ``"unavailable"``.
-    Fails closed on malformed JSON, unknown/missing coverage, truncation, warnings, stale items, or unindexed files.
+    Returns ``(status, entries, code, detail, indexed_files)`` where ``status`` is ``"ok"``, ``"partial"``, or
+    ``"unavailable"``. Fails closed on malformed JSON, unknown/missing coverage, truncation, warnings, stale items,
+    missing ``changes``, or any required changed file lacking a non-empty ``refs`` entry.
     """
 
     def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -565,82 +572,68 @@ def _parse_impact_json(text: str, changed_files: Sequence[str]) -> tuple[str, tu
     try:
         parsed = json.loads(text, object_pairs_hook=reject_duplicates, parse_constant=reject_constant)
     except (ValueError, RecursionError):
-        return ("unavailable", (), "output_not_json", "")
+        return ("unavailable", (), "output_not_json", "", frozenset())
     try:
         _reject_invalid_scalars(parsed)
     except ContextProviderFailure as failure:
-        return ("unavailable", (), failure.code, failure.detail)
+        return ("unavailable", (), failure.code, failure.detail, frozenset())
     if not isinstance(parsed, dict):
-        return ("unavailable", (), "schema", "impact output must be a JSON object")
+        return ("unavailable", (), "schema", "impact output must be a JSON object", frozenset())
 
     if parsed.get("truncated") is True:
-        return ("partial", (), "impact_truncated", "truncated=true")
+        return ("partial", (), "impact_truncated", "truncated=true", frozenset())
     truncation = parsed.get("truncation")
     if isinstance(truncation, dict) and (truncation.get("resultLimit") is True or truncation.get("depthLimit") is True):
-        return ("partial", (), "impact_truncated", "result or depth limit reached")
+        return ("partial", (), "impact_truncated", "result or depth limit reached", frozenset())
     pagination = parsed.get("pagination")
     if isinstance(pagination, dict) and pagination.get("hasMore") is True:
-        return ("partial", (), "impact_truncated", "pagination has more results")
+        return ("partial", (), "impact_truncated", "pagination has more results", frozenset())
 
     warnings = parsed.get("warnings")
     if warnings is not None:
         if not isinstance(warnings, list) or not all(isinstance(w, str) for w in warnings):
-            return ("unavailable", (), "schema", "warnings must be a list of strings")
+            return ("unavailable", (), "schema", "warnings must be a list of strings", frozenset())
         if warnings:
-            return ("partial", (), "impact_warnings", f"{len(warnings)} warning(s)")
+            return ("partial", (), "impact_warnings", f"{len(warnings)} warning(s)", frozenset())
 
     coverage = parsed.get("coverage")
     if not isinstance(coverage, dict):
-        return ("partial", (), "coverage_unknown", "missing coverage object")
+        return ("partial", (), "coverage_unknown", "missing coverage object", frozenset())
     if coverage.get("partial") is True or coverage.get("status") in {"partial", "unknown", "incomplete"}:
-        return ("partial", (), "coverage_partial", "coverage marked partial or unknown")
+        return ("partial", (), "coverage_partial", "coverage marked partial or unknown", frozenset())
     unknown_repos = coverage.get("unknownRepos")
     if unknown_repos is not None:
         if not isinstance(unknown_repos, list):
-            return ("unavailable", (), "schema", "coverage.unknownRepos must be a list")
+            return ("unavailable", (), "schema", "coverage.unknownRepos must be a list", frozenset())
         if unknown_repos:
-            return ("partial", (), "unknown_repos", f"{len(unknown_repos)} unknown repo(s)")
+            return ("partial", (), "unknown_repos", f"{len(unknown_repos)} unknown repo(s)", frozenset())
     if "repos" in coverage:
         repos = coverage["repos"]
         if not isinstance(repos, list) or not repos or not all(isinstance(r, dict) for r in repos):
-            return ("partial", (), "no_index_data", "coverage.repos is empty or invalid")
+            return ("partial", (), "no_index_data", "coverage.repos is empty or invalid", frozenset())
         if any(r.get("hasData") is not True for r in repos):
-            return ("partial", (), "no_index_data", "one or more repos lack index data")
+            return ("partial", (), "no_index_data", "one or more repos lack index data", frozenset())
     elif coverage.get("complete") is not True:
-        return ("partial", (), "coverage_partial", "coverage is not complete")
-
-    changes = parsed.get("changes")
-    if changes is not None:
-        if not isinstance(changes, list) or not all(isinstance(c, dict) for c in changes):
-            return ("unavailable", (), "schema", "changes must be a list of objects")
-        by_file: dict[str, dict[str, Any]] = {}
-        for change in changes:
-            path = change.get("file")
-            if isinstance(path, str):
-                by_file[path] = change
-        for path in changed_files:
-            entry = by_file.get(path)
-            if entry is not None and isinstance(entry.get("refs"), list) and not entry["refs"]:
-                return ("partial", (), "unindexed_changed_file", path)
+        return ("partial", (), "coverage_partial", "coverage is not complete", frozenset())
 
     raw_impacted = parsed.get("impacted")
     if not isinstance(raw_impacted, list):
-        return ("unavailable", (), "schema", "impacted must be a list")
+        return ("unavailable", (), "schema", "impacted must be a list", frozenset())
     entries: list[ImpactedEntry] = []
     for index, item in enumerate(raw_impacted):
         if not isinstance(item, dict):
-            return ("unavailable", (), "schema", f"impacted[{index}] must be an object")
+            return ("unavailable", (), "schema", f"impacted[{index}] must be an object", frozenset())
         item_status = item.get("status", "verified")
         if item_status in {"stale", "proposed"}:
-            return ("partial", (), "unverified_impact_item", f"impacted[{index}] status={item_status}")
+            return ("partial", (), "unverified_impact_item", f"impacted[{index}] status={item_status}", frozenset())
         if not isinstance(item_status, str):
-            return ("unavailable", (), "schema", f"impacted[{index}].status must be a string")
+            return ("unavailable", (), "schema", f"impacted[{index}].status must be a string", frozenset())
         file_path = item.get("file")
         if not isinstance(file_path, str) or not _valid_path(file_path):
-            return ("unavailable", (), "schema", f"impacted[{index}].file is not a safe relative path")
+            return ("unavailable", (), "schema", f"impacted[{index}].file is not a safe relative path", frozenset())
         symbol = item.get("symbol")
         if symbol is not None and (not isinstance(symbol, str) or not symbol or len(symbol) > 512):
-            return ("unavailable", (), "schema", f"impacted[{index}].symbol is invalid")
+            return ("unavailable", (), "schema", f"impacted[{index}].symbol is invalid", frozenset())
         relation = item.get("relation", "")
         confidence = item.get("confidence", "")
         entries.append(
@@ -652,7 +645,24 @@ def _parse_impact_json(text: str, changed_files: Sequence[str]) -> tuple[str, tu
                 status=item_status,
             )
         )
-    return ("ok", tuple(entries), "", "")
+
+    changes = parsed.get("changes")
+    if changes is None:
+        return ("partial", (), "unindexed_changed_file", "missing changes report", frozenset())
+    if not isinstance(changes, list) or not all(isinstance(c, dict) for c in changes):
+        return ("unavailable", (), "schema", "changes must be a list of objects", frozenset())
+    indexed_files: set[str] = set()
+    for change in changes:
+        path = change.get("file")
+        refs = change.get("refs")
+        if isinstance(path, str) and isinstance(refs, list) and refs and all(isinstance(r, str) and r for r in refs):
+            indexed_files.add(path)
+    targets = changed_files if required_files is None else required_files
+    for path in targets:
+        if path not in indexed_files:
+            return ("partial", (), "unindexed_changed_file", path, frozenset())
+
+    return ("ok", tuple(entries), "", "", frozenset(indexed_files))
 
 
 # --- the provider -------------------------------------------------------------------------------------------
@@ -690,6 +700,7 @@ class ContextOSProvider:
         base_sha: str,
         candidate_sha: str,
         changed_files: Sequence[str],
+        required_files: Sequence[str] | None = None,
         depth: int = 2,
     ) -> ImpactQueryResult:
         """Query ``contextos impact --json`` for the candidate diff. Never raises for provider-side failures."""
@@ -701,13 +712,14 @@ class ContextOSProvider:
                 raise ContextProviderFailure("config_invalid", "base_sha or candidate_sha is not a full object id")
             project = project_identity(task, self.settings)
             diff_text: str = _git(
-                worktree, "diff", "--no-ext-diff", "--no-textconv", base_sha, candidate_sha
+                worktree, "diff", "--no-renames", "--no-ext-diff", "--no-textconv", base_sha, candidate_sha
             )
-            text = self._run(
-                ["impact", "--json", "--project", project, "--diff-file", "-", "--depth", str(int(depth))],
-                input_text=diff_text,
-                cwd=worktree,
-            )
+            with tempfile.TemporaryDirectory(prefix="orchid-impact-") as neutral_dir:
+                text = self._run(
+                    ["impact", "--json", "--project", project, "--diff-file", "-", "--depth", str(int(depth))],
+                    input_text=diff_text,
+                    cwd=Path(neutral_dir),
+                )
         except ContextProviderFailure as failure:
             diag: dict[str, Any] = {
                 "provider": "contextos",
@@ -719,7 +731,9 @@ class ContextOSProvider:
                 diag["detail"] = failure.detail
             return ImpactQueryResult("unavailable", (), diag)
 
-        status, entries, code, detail = _parse_impact_json(text, changed_files)
+        status, entries, code, detail, indexed_files = _parse_impact_json(
+            text, changed_files, required_files=required_files
+        )
         if status != "ok":
             diag = {
                 "provider": "contextos",
@@ -739,6 +753,7 @@ class ContextOSProvider:
                 "impacted_count": len(entries),
                 "depth": int(depth),
             },
+            indexed_files=indexed_files,
         )
 
     # -- subprocess ----------------------------------------------------------------------------------------

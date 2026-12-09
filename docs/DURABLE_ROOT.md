@@ -11,7 +11,7 @@ database, not `$HOME`, which sandboxes rewrite).
   mirrors/<host>/<path>.git   bare mirrors, one per remote
   worktrees/<host>/<path>/<task>   task worktrees cut from a mirror
   logs/                   process logs
-  caches/<project>/<ecosystem>/<lockfile_hash>   opt-in shared dependency caches (uv/pip/npm), LRU-bounded
+  caches/<project>/<stage>/<ecosystem>/<lockfile_hash>   opt-in stage-isolated shared dependency caches (uv/pip/npm), LRU-bounded
 ```
 
 ## Choosing the root

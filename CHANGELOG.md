@@ -28,10 +28,11 @@ code.
 - Shared per-project dependency caches for worktree test runs (roadmap Phase 2 brownfield readiness;
   [docs/POLICY.md](docs/POLICY.md), [docs/DURABLE_ROOT.md](docs/DURABLE_ROOT.md)): opt-in per project via
   `dependency_cache: {"enabled": true, "ecosystems": ["uv", "pip", "npm"], "max_bytes": ...}` (default off, 1 GiB cap).
-  Creates private (`0700`) lockfile-hash-keyed cache directories under `<durable_root>/caches/<project>/<ecosystem>/<hash>`
-  and passes `UV_CACHE_DIR`, `PIP_CACHE_DIR` and `npm_config_cache` to worktree test runs (preserving credential
-  stripping). Includes `bwrap_test_command` / `CacheLease.bwrap_args` to bind-mount only active cache leaf directories
-  read-write without exposing other host paths, symlink/permission fail-closed checks, and bounded LRU cleanup.
+  Creates private (`0700`), stage-isolated, lockfile-hash-keyed cache directories under
+  `<durable_root>/caches/<project>/<stage>/<ecosystem>/<hash>` (so `candidate` and `integration` never share a leaf)
+  and passes `UV_CACHE_DIR`, `PIP_CACHE_DIR` and `npm_config_cache` to local worktree test runs (preserving credential
+  stripping). Includes symlink/ownership/permission checks with leaf self-healing and uncached degradation on cache
+  errors, lease-protected bounded LRU cleanup (with PID/TTL staleness reaping), and no Bubblewrap mount wiring yet.
 - Fix: a T3 review chain of more than 15 reviewers (last resort included) is refused when the engine starts. Before,
   a review step whose reviewers were all at their limits could run out of slots and raise instead of blocking.
 - T3 engine reviewer chain: `[t3.roles.review]` takes an ordered `candidates = [{instance_id, model}, ...]` list (the
