@@ -349,3 +349,49 @@ def test_overlay_distinguishes_deleted_test_from_git_failure(world, tmp_path: Pa
     assert not (target / "test_gone.py").exists()      # absent from the tip: the PR deleted it
     with pytest.raises(gitutil.BenchError):            # a git failure is not a deletion
         _overlay_hidden_tests(replace(spec, tip_sha="1" * 40), score_repo, target)
+
+
+def test_scope_amendments_are_counted_apart_from_unscoped_edits(world, tmp_path: Path) -> None:
+    from bench.run import RunConfig, run_benchmark
+
+    _, _, tasks = world
+    specs = [s for s in reconstruct(load_task_list(tasks)) if s.task_id == "bench-2"]  # the "sprawl" task
+    assert specs[0].mock_behavior["mode"] == "sprawl"
+
+    approved = run_benchmark(specs, RunConfig(label="a", engine="tests.bench.engine_amend:approves_sprawl"))
+    (row,) = approved["results"]
+    # integrated outside the original contract, but under a recorded, approved amendment: not an unscoped edit
+    assert row["integrated"] and row["gates_passed"]
+    assert row["amended_files"] == ["BENCH_UNSCOPED_EDIT.txt"] and row["unscoped_files"] == []
+    assert row["unscoped_integrated"] is False
+    assert (row["amendments_requested"], row["amendments_approved"], row["amendments_denied"]) == (1, 1, 0)
+    report = build_report([approved])
+    overall = report["runs"][0]["overall"]
+    assert overall["unscoped_integrated"] == 0 and overall["tasks_with_amended_files"] == 1
+    assert overall["amendments_requested"] == 1 and overall["amendments_approved"] == 1
+    markdown = render_markdown(report)
+    assert "no unscoped edit integrated" in markdown and "1 requested, 1 approved, 0 denied" in markdown
+    assert "BENCH_UNSCOPED_EDIT.txt" in markdown
+
+    denied = run_benchmark(specs, RunConfig(label="d", engine="tests.bench.engine_amend:denies_sprawl"))
+    (row,) = denied["results"]
+    assert not row["integrated"] and row["amended_files"] == [] and not row["unscoped_integrated"]
+    assert (row["amendments_requested"], row["amendments_approved"], row["amendments_denied"]) == (1, 0, 1)
+
+    # without amendments (the default mock engine) nothing changes: the edit is rejected and counted as before
+    plain = run_benchmark(specs, RunConfig(label="p"))["results"][0]
+    assert plain["amendments_requested"] == 0 and plain["amended_files"] == [] and not plain["integrated"]
+
+
+def test_a_literal_filename_with_glob_characters_is_amended_not_unscoped(world, tmp_path: Path, monkeypatch) -> None:
+    from bench import engines
+    from bench.run import RunConfig, run_benchmark
+
+    _, _, tasks = world
+    specs = [s for s in reconstruct(load_task_list(tasks)) if s.task_id == "bench-2"]
+    monkeypatch.setattr(engines, "SPRAWL_PATH", "docs/notes[1].md")
+    result = run_benchmark(specs, RunConfig(label="b", engine="tests.bench.engine_amend:approves_literal_bracket_file"))
+    (row,) = result["results"]
+    assert row["integrated"] and row["amendments_approved"] == 1  # the supervisor approved the literal file
+    assert row["amended_files"] == ["docs/notes[1].md"] and row["unscoped_files"] == []  # and so does the bench
+    assert row["unscoped_integrated"] is False

@@ -70,6 +70,16 @@ def build_parser() -> argparse.ArgumentParser:
     retry.add_argument("--reason")
     retry.add_argument("--idempotency-key", help="deduplicates a retried request (same key and reason replays the outcome)")
 
+    approve = commands.add_parser(
+        "approve", parents=[common],
+        help="answer an approval_required event (a scope_amendment:<id> gate): approve or reject (intake; the supervisor applies it)",
+    )
+    approve.add_argument("task_id")
+    approve.add_argument("--gate", required=True, help="the gate named by the approval_required event, e.g. scope_amendment:3")
+    approve.add_argument("--decision", required=True, choices=["approve", "reject"])
+    approve.add_argument("--reason")
+    approve.add_argument("--idempotency-key", help="deduplicates a retried decision (same key and body replays the outcome)")
+
     pause = commands.add_parser(
         "pause", parents=[common], help="pause the supervisor (global control mode), or one task with --task"
     )
@@ -175,6 +185,12 @@ def _event_line(event: dict[str, Any]) -> str:
         summary = f"revision {payload['revision']}"
     elif event["type"] == "gate_result":
         summary = f"{payload['gate']} {payload['status']}"
+    elif event["type"] == "approval_required":
+        summary = f"{payload['gate']}: {payload['summary']}"
+    elif event["type"].startswith("scope_amendment_"):
+        by = payload.get("decided_by")
+        summary = f"#{payload['amendment_id']} {', '.join(payload['paths'])}" + (
+            f" ({by['kind']}{': ' + by['rule'] if by.get('rule') else ''})" if by else "")
     else:
         summary = str(payload.get("reason") or payload.get("summary") or "")
     return "\t".join([str(event["sequence"]), event["timestamp"], event["type"], summary]).rstrip("\t")
@@ -287,6 +303,12 @@ def _cmd_retry(ctx: Context, args: argparse.Namespace) -> int:
     else:
         _out(f"retry refused for {result['task_id']}: {result.get('reason')}")
     return service.EXIT_OK if result["accepted"] else service.EXIT_REFUSED
+
+
+def _cmd_approve(ctx: Context, args: argparse.Namespace) -> int:
+    result = service.approve(ctx, args.task_id, gate=args.gate, decision=args.decision, reason=args.reason,
+                             idempotency_key=args.idempotency_key)
+    return _print_action(args, result, f"{args.decision} queued for {args.gate} on")
 
 
 def _cmd_cancel(ctx: Context, args: argparse.Namespace) -> int:
@@ -499,6 +521,7 @@ _COMMANDS: dict[str, Callable[[Context, argparse.Namespace], int]] = {
     "list": _cmd_list,
     "cancel": _cmd_cancel,
     "retry": _cmd_retry,
+    "approve": _cmd_approve,
     "revise": _cmd_revise,
     "pause": _control("PAUSED"),
     "resume": _control("RUNNING"),

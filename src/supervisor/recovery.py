@@ -39,6 +39,7 @@ from host.boot import boot_identity, read_boot_marker, write_boot_marker
 from state import StateStore, StateStoreError, TaskState
 
 from .remote_runs import RemoteRunProber, confirm_remote_runs_stopped, unresolved_remote_runs
+from .scope_binding import candidate_problem
 
 ACTOR = "recovery"
 DEAD_REASON = "process_dead_or_identity_mismatch"
@@ -60,7 +61,7 @@ class JournalFinding:
 @dataclass
 class TaskFinding:
     task_id: str
-    action: str  # left_live | resumable | retry | blocked | retry_exhausted
+    action: str  # left_live | resumable | retry | blocked | retry_exhausted | scope_amendment_closed
     from_state: str
     to_state: str
     reason: str
@@ -87,7 +88,9 @@ class RecoveryReport:
 
     @property
     def changed(self) -> bool:
-        return any(item.to_state != item.from_state for item in self.tasks) or any(
+        return any(
+            item.to_state != item.from_state or item.action == "scope_amendment_closed" for item in self.tasks
+        ) or any(
             item.action in {"retired", "retained", "already_gone"} for item in self.worktrees
         )
 
@@ -377,6 +380,24 @@ def _recover_locked(
                 continue
             if finding is not None:
                 report.tasks.append(finding)
+
+    # A task waiting in SELF_TEST for its owner's answer to a scope amendment is never driven by ``serve --loop`` until
+    # the owner answers, so this is the one place a restart re-checks it: a gate whose candidate did not survive (the
+    # checkout moved or is gone) is closed now, and the next pass blocks the task instead of leaving it waiting on an
+    # answer that could never be applied. An answer already queued is never applied here: the supervisor does that.
+    for task in store.list_tasks(state=TaskState.SELF_TEST):
+        task_id = str(task.get("id", task.get("task_id")))
+        try:
+            closed = store.reconcile_scope_amendments(
+                task_id, stale=lambda row: candidate_problem(store, row), actor=ACTOR, apply_answers=False
+            )
+        except (StateStoreError, OSError) as error:
+            report.errors.append(f"task {task_id}: {error}")
+            continue
+        for item in closed:
+            report.tasks.append(TaskFinding(
+                task_id, "scope_amendment_closed", "SELF_TEST", "SELF_TEST",
+                f"scope_amendment:{item['id']} {item['status']}: its candidate did not survive the restart"))
 
     _reconcile_worktrees(
         store, report, worktree_manager or (lambda project: WorktreeManager(project["repo_path"])),

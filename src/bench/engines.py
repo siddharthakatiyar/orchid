@@ -62,6 +62,12 @@ def _mock_plan(spec: TaskSpec, repo: Path) -> dict:
 
 
 def mock_engine(job: EngineJob) -> EngineResult:
+    return run_mock(job)
+
+
+def run_mock(job: EngineJob, *, scope_amendment_policy=None) -> EngineResult:
+    """The mock engine; ``scope_amendment_policy`` (policy.ScopeAmendmentPolicy) turns scope amendments on for it."""
+
     from supervisor.demo import DemoFixture
 
     plan = _mock_plan(job.spec, Path(job.spec.repo))  # the harness reads the source, not the worker clone
@@ -72,10 +78,15 @@ def mock_engine(job: EngineJob) -> EngineResult:
         base_sha=job.base_sha, ticket=ticket, worker_plan=plan,
         review_plan={"summary": "The exact tested diff has no blocking findings.", "findings": []},
     )
-    outcome = fixture.supervisor(profile=job.profile or "mock_a").run(ticket)
+    supervisor = fixture.supervisor(profile=job.profile or "mock_a")
+    supervisor.scope_amendment_policy = scope_amendment_policy
+    outcome = supervisor.run(ticket)
+    from state import StateStore
+
     return EngineResult(
         state=outcome.state, candidate_sha=outcome.candidate_sha, integrated_sha=outcome.integrated_sha,
         reason=outcome.reason, events=outcome.events, cost_usd=0.0, tokens_in=0, tokens_out=0,
+        scope_amendments=StateStore(job.database).list_scope_amendments(outcome.task_id),
     )
 
 

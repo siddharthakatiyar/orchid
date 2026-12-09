@@ -69,6 +69,33 @@ def _first_error(validator: Draft202012Validator, document: object) -> Validatio
     return errors[0] if errors else None
 
 
+# The scope-amendment surface (docs/SCOPE_AMENDMENTS.md) must stay exercised by a published valid example: each of its
+# three event types, an `approval_required` carrying `reason_code`, and an `approve` request for a scope_amendment gate.
+REQUIRED_EVENT_TYPES = ("scope_amendment_requested", "scope_amendment_approved", "scope_amendment_denied")
+
+
+def _coverage_failures() -> list[str]:
+    seen_types: set[str] = set()
+    coded_approval = scope_gate_request = False
+    for path in VALID_DIR.glob("*.json"):
+        document = load(path)
+        if not isinstance(document, dict):
+            continue
+        for event in document.get("events", []) if document.get("kind") == "event_page" else []:
+            seen_types.add(event["type"])
+            if event["type"] == "approval_required" and event["payload"].get("reason_code") == "scope_amendment_required":
+                coded_approval = True
+        if (document.get("kind") == "action_request" and document.get("action") == "approve"
+                and str(document.get("gate", "")).startswith("scope_amendment:")):
+            scope_gate_request = True
+    failures = [f"no valid example has a {name} event" for name in REQUIRED_EVENT_TYPES if name not in seen_types]
+    if not coded_approval:
+        failures.append("no valid example has an approval_required event with reason_code scope_amendment_required")
+    if not scope_gate_request:
+        failures.append("no valid example approves a scope_amendment gate")
+    return failures
+
+
 def main() -> int:
     schema = load(SCHEMA_PATH)
     # check_schema also proves the document is a valid 2020-12 schema.
@@ -99,6 +126,7 @@ def main() -> int:
         first_line = error.message.splitlines()[0]
         print(f"PASS  invalid {path.name}  ({location}: {first_line[:90]})")
 
+    failures.extend(_coverage_failures())
     print()
     if failures:
         for failure in failures:

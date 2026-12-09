@@ -191,6 +191,9 @@ class WorkerOutput:
     open_questions: tuple[str, ...] = ()
     contract_version: str = CONTRACT_VERSION
     schema: str = WORKER_OUTPUT_SCHEMA
+    # Optional, additive (docs/SCOPE_AMENDMENTS.md): ``{"paths": [...], "reason": "..."}``, a request to add paths to the
+    # task's ``owned_files``. A request, never a grant: the supervisor decides (policy or owner) and records it.
+    scope_amendment: Mapping[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         def plain(value: Any) -> Any:
@@ -199,7 +202,7 @@ class WorkerOutput:
             if isinstance(value, tuple):
                 return [plain(child) for child in value]
             return value
-        return {
+        document = {
             "contract_version": self.contract_version, "schema": self.schema,
             "execution_id": self.execution_id, "task_id": self.task_id, "role": self.role,
             "status": self.status, "input_sha": self.input_sha, "head_sha": self.head_sha,
@@ -208,6 +211,9 @@ class WorkerOutput:
             "tests_claimed": plain(self.test_results),
             "findings": plain(self.findings), "blockers": plain(self.blockers), "open_questions": plain(self.open_questions),
         }
+        if self.scope_amendment is not None:  # absent when unused, so existing reports and their hashes do not change
+            document["scope_amendment"] = plain(self.scope_amendment)
+        return document
 
 
 def validate_worker_output(payload: Mapping[str, Any], request: ProviderRequest | None = None) -> WorkerOutput:
@@ -250,6 +256,7 @@ def validate_worker_output(payload: Mapping[str, Any], request: ProviderRequest 
             raise ContractValidationError("worker output commit_shas must contain full git SHAs")
     if payload["role"] != "review" and payload["findings"]:
         raise ContractValidationError("findings are permitted only in review output")
+    amendment = _validate_scope_amendment(payload.get("scope_amendment"), payload["role"])
     if request and payload["role"] == "review" and payload["head_sha"] != request.worker.candidate_sha:
         raise ContractValidationError("review output head_sha must match candidate_sha")
     return WorkerOutput(
@@ -259,7 +266,32 @@ def validate_worker_output(payload: Mapping[str, Any], request: ProviderRequest 
         logs_artifacts=_frozen(payload.get("logs_artifacts", {})), provider_metadata=_frozen(payload.get("provider_metadata", {})), input_sha=payload.get("input_sha"), head_sha=payload.get("head_sha"),
         commit_shas=tuple(payload.get("commit_shas", [])), requirements_addressed=tuple(payload.get("requirements_addressed", [])), findings=tuple(payload.get("findings", [])),
         blockers=tuple(payload.get("blockers", [])), open_questions=tuple(payload.get("open_questions", [])),
+        scope_amendment=amendment,
     )
+
+
+MAX_AMENDMENT_PATHS = 50
+MAX_AMENDMENT_REASON = 500
+
+
+def _validate_scope_amendment(value: Any, role: str) -> Mapping[str, Any] | None:
+    """The optional ``scope_amendment`` of a worker report: ``{"paths": [safe repo-relative paths or globs], "reason"}``."""
+
+    if value is None:
+        return None
+    if role not in {"implement", "revise"}:
+        raise ContractValidationError("scope_amendment is permitted only in implement or revise output")
+    if not isinstance(value, Mapping) or set(value) - {"paths", "reason"}:
+        raise ContractValidationError("scope_amendment must be an object with only paths and reason")
+    paths, reason = value.get("paths"), value.get("reason")
+    if not isinstance(paths, list) or not paths or len(paths) > MAX_AMENDMENT_PATHS:
+        raise ContractValidationError(f"scope_amendment paths must be a list of 1 to {MAX_AMENDMENT_PATHS} entries")
+    from .task import _safe_relative_pattern
+
+    safe = [_safe_relative_pattern("scope_amendment path", item) for item in paths]
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > MAX_AMENDMENT_REASON:
+        raise ContractValidationError(f"scope_amendment reason must be 1 to {MAX_AMENDMENT_REASON} characters")
+    return _frozen({"paths": list(dict.fromkeys(safe)), "reason": reason.strip()})
 
 
 @dataclass(frozen=True)

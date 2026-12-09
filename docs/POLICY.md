@@ -34,6 +34,7 @@ Every list defaults to empty, which allows nothing.
 | `integration_mode` | Optional per-repository integration choice (`local_ff` or `pull_request`). See [pull request integration](EXECUTION_API.md#pull-request-integration). |
 | `max_runtime_seconds` | Required. A call whose timeout is longer is outside the policy. |
 | `budget` | `max_usd_per_task` and `max_usd_per_day`, default 0. |
+| `scope_amendment` | Optional. Lets a task's `owned_files` grow by a recorded decision: `auto_approve`, `never`, `max_paths_per_task`, `max_amendments_per_task`, `implicit_requests`. Absent = off, and absent from the stored document, so existing policy hashes do not change. See [SCOPE_AMENDMENTS.md](SCOPE_AMENDMENTS.md). |
 | `human_grant_required` | Actions that always need a human grant. Default `paid_api_spend`, `escalation`, `deploy`, `merge`. Known names: those plus `credential_use`. Removing a name is the owner's explicit choice to pre-authorize it. |
 
 ## How it is consulted
