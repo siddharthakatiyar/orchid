@@ -178,9 +178,15 @@ def validate_task_repository(task: Mapping[str, Any]) -> None:
             )
         return result
 
-    top = git("rev-parse", "--show-toplevel").stdout.strip()
-    if Path(top).resolve() != repo:
-        raise ContractValidationError("task repo_path must name the repository top level")
+    if git("rev-parse", "--is-bare-repository", check=False).stdout.strip() == "true":
+        # A bare repository (a remote's mirror, which API and plan tasks work in) has no top level: it must be the
+        # repository itself, not a directory inside one.
+        if Path(git("rev-parse", "--absolute-git-dir").stdout.strip()).resolve() != repo:
+            raise ContractValidationError("task repo_path must name the repository itself")
+    else:
+        top = git("rev-parse", "--show-toplevel").stdout.strip()
+        if Path(top).resolve() != repo:
+            raise ContractValidationError("task repo_path must name the repository top level")
     base_sha = str(task["base_sha"])
     default_ref = f"refs/heads/{task['default_branch']}"
     git("rev-parse", "--verify", f"{base_sha}^{{commit}}")

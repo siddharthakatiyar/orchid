@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_PATH = Path(__file__).resolve().parents[2] / "contracts" / "execution-api.v1.json"
+# The planner's documents (docs/PLANNER.md): part of the Execution API v1, kept in their own file.
+PLAN_SCHEMA_PATH = SCHEMA_PATH.with_name("plan.v1.json")
 SCHEMA_VERSION = "orchid.execution-api/v1"
 
 
@@ -22,10 +24,17 @@ def load_schema() -> dict[str, Any]:
     return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
 
-def validate(document: Any, definition: str) -> list[str]:
-    """Validate ``document`` against ``$defs/<definition>``; return error strings (empty if valid)."""
+@lru_cache(maxsize=1)
+def load_plan_schema() -> dict[str, Any]:
+    return json.loads(PLAN_SCHEMA_PATH.read_text(encoding="utf-8"))
 
-    schema = load_schema()
+
+def validate(document: Any, definition: str, *, contract: str = "execution-api") -> list[str]:
+    """Validate ``document`` against ``$defs/<definition>``; return error strings (empty if valid).
+
+    ``contract`` is ``execution-api`` (``execution-api.v1.json``) or ``plan`` (``plan.v1.json``)."""
+
+    schema = load_plan_schema() if contract == "plan" else load_schema()
     errors: list[str] = []
     _check(document, {"$ref": f"#/$defs/{definition}"}, schema, "$", errors)
     return errors
@@ -96,6 +105,8 @@ def _check(value: Any, schema: Any, root: dict[str, Any], path: str, errors: lis
     if isinstance(value, list):
         if "minItems" in schema and len(value) < schema["minItems"]:
             errors.append(f"{path}: needs at least {schema['minItems']} item(s)")
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            errors.append(f"{path}: has more than {schema['maxItems']} item(s)")
         if "items" in schema:
             for index, item in enumerate(value):
                 _check(item, schema["items"], root, f"{path}[{index}]", errors)

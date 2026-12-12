@@ -56,7 +56,9 @@ curl -H "Authorization: Bearer $(cat ~/.orchid-api-token)" http://127.0.0.1:8765
 | `GET /v1/tasks/{id}` | `200` | `task` |
 | `POST /v1/tasks/{id}/actions` | `200` accepted; `409` refused by the transition table | `action_result` |
 | `GET /v1/events?since=<cursor>[&task_id=<id>][&limit=<n>]` | `200` | `event_page` |
+| `GET /v1/events?since=<cursor>&plan_id=<id>` or `&include=plans` | `200` | `plan_event_page` ([PLANNER.md](PLANNER.md)) |
 | `GET /v1/capacity` | `200` | `capacity` |
+| `POST /v1/plans`, `GET /v1/plans[/{id}]`, `POST /v1/plans/{id}/actions` | see [PLANNER.md](PLANNER.md) | `plan`, `plan_list`, `plan_action_result` |
 
 Every failure is an `error` document (`{"kind":"error","code":…,"message":…,"details":[…],"status":N}`), including
 failures of the HTTP layer itself: an unknown method (`501 method_not_implemented`), a malformed request line or
@@ -214,6 +216,8 @@ contract form. Revise and per-task pause/resume are visible as `state_changed` e
 | `cost` | a provider execution whose **provider reported** a dollar figure | `{usd, provider, model, input_tokens, output_tokens}`; `model` is the configured model **alias**, never the native model id, and `usd` is finite and non-negative. The event commits in the same transaction as the execution result it comes from, and recovery re-announces it from the hashed result (idempotent). Mock providers and subscription CLIs report none, so nothing is emitted: no estimate, no zero. |
 
 The schema also reserves `question` for worker questions (none exist yet).
+
+Plans ([PLANNER.md](PLANNER.md)) add no event type to this feed: a plan's `plan_status_changed` events (no `task_id`) are served only by the opt-in `GET /v1/events?plan_id=P` and `GET /v1/events?include=plans`, as a `plan_event_page` (`contracts/plan.v1.json`).
 
 ### Pull request integration
 
