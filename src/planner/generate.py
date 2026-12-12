@@ -10,6 +10,7 @@ the validation errors, then fails clearly.
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import subprocess
 import uuid
@@ -48,17 +49,43 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 class ReadOnlyCheckout:
-    """A detached worktree of ``base_sha`` in the project's (bare) mirror, removed afterwards."""
+    """A throwaway clone of the project's mirror at ``base_sha``, removed afterwards.
 
-    def __init__(self, repository: Path, path: Path, base_sha: str) -> None:
+    A clone, not a worktree of the mirror: its refs, config and hooks are its own, so nothing the planner does inside
+    it reaches the mirror. The clone is ``--shared`` (it reads the mirror's objects through ``objects/info/alternates``
+    and never writes them; no hard links a planner could write through), detached at the base, with no remote. Defence in depth: the mirror's refs (``for-each-ref``, which reads loose and packed refs, and ``HEAD``),
+    its ``config`` and its ``hooks/`` are fingerprinted before the run and compared after it (``mirror_changes``).
+    Orchid itself keeps working on the mirror while a plan is generated (task branches, checkpoints, fetches, another
+    task's integration), so the comparison covers what integrity rests on: ``HEAD``, ``config``, ``hooks/``, every tag
+    and the integration branch ``refs/heads/<default_branch>``, whose moves are accepted only when
+    ``expected_ref_change(ref, old, new)`` recognises them as Orchid's own (an integrated commit it recorded)."""
+
+    def __init__(self, repository: Path, path: Path, base_sha: str,
+                 expected_ref_change: Callable[[str, str | None, str | None], bool] | None = None,
+                 default_branch: str | None = None) -> None:
         self.repository, self.path, self.base_sha = Path(repository), Path(path), base_sha
+        self.expected_ref_change = expected_ref_change or (lambda ref, old, new: False)
+        self.protected = {f"refs/heads/{default_branch}"} if default_branch else set()
+        self._before: dict[str, Any] = {}
 
     def __enter__(self) -> "ReadOnlyCheckout":
         self._remove()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        added = _git(self.repository, "worktree", "add", "--detach", "--force", str(self.path), self.base_sha)
-        if added.returncode != 0:
-            raise PlannerError(f"cannot check out {self.base_sha[:12]} for planning: {added.stderr.strip()[:300]}")
+        self._before = mirror_fingerprint(self.repository)
+        cloned = subprocess.run(
+            ["git", "clone", "--quiet", "--no-checkout", "--shared", "--",
+             str(self.repository), str(self.path)],
+            capture_output=True, text=True, check=False, timeout=600,
+        )
+        if cloned.returncode != 0:
+            self._remove()
+            raise PlannerError(f"cannot clone the mirror for planning: {cloned.stderr.strip()[:300]}")
+        steps = (("remote", "remove", "origin"), ("checkout", "--quiet", "--detach", self.base_sha))
+        for step in steps:
+            done = _git(self.path, *step)
+            if done.returncode != 0:
+                self._remove()
+                raise PlannerError(f"cannot check out {self.base_sha[:12]} for planning: {done.stderr.strip()[:300]}")
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -66,12 +93,11 @@ class ReadOnlyCheckout:
 
     def _remove(self) -> None:
         if self.path.exists():
-            _git(self.repository, "worktree", "remove", "--force", str(self.path))
             shutil.rmtree(self.path, ignore_errors=True)
-        _git(self.repository, "worktree", "prune")
 
     def changes(self) -> list[str]:
-        """What the run changed: a moved HEAD, or any path outside ``.orchid/``. Empty when untouched."""
+        """What the run changed: a moved HEAD, or any path outside ``.orchid/``, in the clone; and anything in the
+        mirror Orchid did not do itself. Empty when untouched."""
 
         head = _git(self.path, "rev-parse", "HEAD")
         problems = []
@@ -81,7 +107,46 @@ class ReadOnlyCheckout:
         if status.returncode != 0:
             problems.append("git status failed")
         problems.extend(line[3:] for line in status.stdout.splitlines() if line.strip())
+        return problems + self.mirror_changes()
+
+    def mirror_changes(self) -> list[str]:
+        after = mirror_fingerprint(self.repository)
+        problems = []
+        for key in ("config", "hooks", "HEAD"):
+            if self._before.get(key) != after.get(key):
+                problems.append(f"mirror {key} changed")
+        before_refs, after_refs = self._before.get("refs", {}), after.get("refs", {})
+        for ref in sorted(set(before_refs) | set(after_refs)):
+            if ref not in self.protected and not ref.startswith("refs/tags/"):
+                continue
+            old, new = before_refs.get(ref), after_refs.get(ref)
+            if old != new and not self.expected_ref_change(ref, old, new):
+                problems.append(f"mirror ref {ref} changed ({(old or 'none')[:12]} -> {(new or 'none')[:12]})")
         return problems
+
+
+def mirror_fingerprint(repository: Path) -> dict[str, Any]:
+    """The mirror's refs, ``HEAD``, ``config`` and ``hooks/`` (names and contents), for a before/after comparison."""
+
+    repository = Path(repository)
+    listed = _git(repository, "for-each-ref", "--format=%(refname) %(objectname)")
+    refs = {}
+    for line in listed.stdout.splitlines():
+        name, _, sha = line.partition(" ")
+        if sha:
+            refs[name] = sha
+    head = _git(repository, "symbolic-ref", "-q", "HEAD")
+    git_dir = Path(_git(repository, "rev-parse", "--absolute-git-dir").stdout.strip() or repository)
+
+    def digest(path: Path) -> str | None:
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return None
+
+    hooks_dir = git_dir / "hooks"
+    hooks = sorted((item.name, digest(item)) for item in hooks_dir.iterdir()) if hooks_dir.is_dir() else []
+    return {"refs": refs, "HEAD": head.stdout.strip(), "config": digest(git_dir / "config"), "hooks": hooks}
 
 
 def _plan_schema() -> dict[str, Any]:
@@ -194,6 +259,9 @@ def generate(
     planner: GatewayPlanner, plan: Mapping[str, Any], revision: int, *, repository: Path, checkout_root: Path,
     begin_attempt: Callable[[], int | None], validate: Callable[[Any], DraftCheck],
     owner_notes: str | None, previous_plan: Mapping[str, Any] | None,
+    cancellation: CancellationToken | None = None,
+    expected_ref_change: Callable[[str, str | None, str | None], bool] | None = None,
+    default_branch: str | None = None,
 ) -> GenerationOutcome | None:
     """Run the plan role until a draft validates (at most ``MAX_GENERATION_ATTEMPTS`` runs, counted durably by
     ``begin_attempt``). ``None`` when no run was due (the revision moved on); otherwise the draft or the failure."""
@@ -208,11 +276,12 @@ def generate(
             break
         path = checkout_root / f"{plan['plan_id']}-r{revision}"
         try:
-            with ReadOnlyCheckout(repository, path, plan["base_sha"]) as checkout:
+            with ReadOnlyCheckout(repository, path, plan["base_sha"], expected_ref_change,
+                                  default_branch) as checkout:
                 request = plan_request(plan, revision=revision, attempt=attempt, owner_notes=owner_notes,
                                        previous_plan=previous_plan, validation_errors=errors)
                 run = planner.run(plan=plan, revision=revision, attempt=attempt, checkout=checkout.path,
-                                  repository=repository, request=request)
+                                  repository=checkout.path, request=request, cancellation=cancellation)
                 changes = checkout.changes()
         except PlannerError as error:
             outcome.reason = str(error)
@@ -220,9 +289,12 @@ def generate(
             break
         record: dict[str, Any] = {"attempt": attempt, "provider": run.provider, "model": run.model, **run.details}
         outcome.attempts.append(record)
+        if cancellation is not None and cancellation.cancelled:
+            outcome.reason = record["failure"] = "the plan-role run was cancelled"
+            break
         if changes:
-            # A planner has no hands: a run that changed the checkout is not trusted, whatever it reported.
-            outcome.reason = "the plan role changed the repository checkout: " + ", ".join(changes[:5])
+            # A planner has no hands: a run that changed the checkout or the mirror is not trusted, whatever it reported.
+            outcome.reason = "the plan role changed the repository: " + ", ".join(changes[:5])
             record["failure"] = outcome.reason
             break
         if run.plan is None:

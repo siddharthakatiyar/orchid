@@ -25,7 +25,6 @@ from git.mirror import (
 from planner.model import STATUSES, DraftCheck, check_draft, derive_plan_id, node_order, plain, sha256_json
 from planner.store import PlanNotFound, PlanStore, rollup
 from state import IdempotencyConflictError, NotFoundError
-from state.store import ValidationError
 
 from . import schema, service
 from .service import EXIT_INVALID, EXIT_NOT_FOUND, EXIT_REFUSED, EXIT_REPOSITORY, CliError, Context
@@ -174,6 +173,9 @@ def _document(plan: Mapping[str, Any]) -> dict[str, Any]:
             view["task_id"] = task["task_id"]
             view["state"] = task["state"]
             view["state_reason"] = task["state_reason"]
+            view["held"] = task["state"] == "DRAFT" and task["released_at"] is None
+            if view["held"] and task["hold_reason"]:
+                view["hold_reason"] = task["hold_reason"]
             view["waiting_on"] = [by_task[dep]["node_id"] for dep in task["depends_on"]
                                   if dep in by_task and by_task[dep]["state"] != "DONE"]
         nodes.append(view)
@@ -251,19 +253,38 @@ def apply_action(ctx: Context, plan_id: str, request: Any) -> dict[str, Any]:
         outcome = PlanStore(ctx.store).decide(
             plan_id, action=action, revision=revision, idempotency_key=request["idempotency_key"],
             request_sha256=digest, notes=request.get("notes"), check=check,
+            approve_refusal=_approve_refusal(ctx, plan) if action == "approve" else None,
         )
     except IdempotencyConflictError as error:
         raise CliError("idempotency_conflict", str(error), EXIT_REFUSED) from None
-    except ValidationError as error:  # approval could not create a task (an id is taken): nothing was written
-        outcome = {"accepted": False, "reason": str(error)}
-    current = PlanStore(ctx.store).get(plan_id)
+    # The plan's status and revision as the decision left them (a replay returns the recorded receipt).
     result: dict[str, Any] = {
         "schema_version": schema.SCHEMA_VERSION, "kind": "plan_action_result", "action": action, "plan_id": plan_id,
-        "accepted": bool(outcome["accepted"]), "status": current["status"], "revision": current["revision"],
+        "accepted": bool(outcome["accepted"]), "status": outcome["status"], "revision": outcome["revision"],
     }
     if outcome.get("reason"):
         result["reason"] = str(outcome["reason"])[:2000]
     return result
+
+
+def _approve_refusal(ctx: Context, plan: Mapping[str, Any]) -> str | None:
+    """Why this plan cannot be approved for its project, or ``None``. A pull-request project integrates nothing locally,
+    so a dependent would start from the plan's base without its dependencies' work: a plan with dependency edges is
+    refused there (one without edges is a set of independent tasks and is fine)."""
+
+    from config.schema import IntegrationMode
+    from policy import PolicyStore
+
+    current = next((item for item in plan["revisions"] if item["revision"] == plan["revision"]), None)
+    draft = (current or {}).get("draft") or {}
+    if not any(node.get("depends_on") for node in draft.get("nodes", [])):
+        return None
+    record = PolicyStore(ctx.store).get(plan["project_id"])
+    if record is not None and record.policy.integration_mode is IntegrationMode.PULL_REQUEST:
+        return ("project " + plan["project_id"] + " integrates through pull requests, so a dependent task would start "
+                "without its dependencies' work; plans with depends_on need local integration (integration_mode "
+                "local_ff). Revise the plan without dependency edges, or change the project's policy")
+    return None
 
 
 def _request(action: str, revision: int, key: str | None, **fields: Any) -> dict[str, Any]:
@@ -298,7 +319,8 @@ def revise(ctx: Context, plan_id: str, *, revision: int | None = None, notes: st
 
 
 def plan_event_page(ctx: Context, plan_id: str, since: int = 0, *, limit: int = service.EVENT_PAGE_DEFAULT_LIMIT) -> dict[str, Any]:
-    """``GET /v1/events?plan_id=<id>``: the plan's own events and its tasks' events, in the global order."""
+    """``GET /v1/events?plan_id=<id>``: the plan's own events and its tasks' events, in the global order, as a
+    ``plan_event_page`` (plan.v1): its task events are execution-api ``event`` items, its plan events ``plan_event``."""
 
     if not 1 <= limit <= service.EVENT_PAGE_MAX_LIMIT:
         raise CliError("invalid_limit", f"limit must be between 1 and {service.EVENT_PAGE_MAX_LIMIT}", EXIT_INVALID)
@@ -318,4 +340,4 @@ def plan_event_page(ctx: Context, plan_id: str, since: int = 0, *, limit: int = 
         if converted is not None:
             events.append(converted)
     cursor = str(last) if scanned or since else None
-    return {"schema_version": schema.SCHEMA_VERSION, "kind": "event_page", "next_cursor": cursor, "events": events}
+    return {"schema_version": schema.SCHEMA_VERSION, "kind": "plan_event_page", "next_cursor": cursor, "events": events}

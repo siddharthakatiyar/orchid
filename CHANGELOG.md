@@ -18,14 +18,19 @@ code.
 - Planner: an objective decomposed into a DAG of up to 12 small tasks ([docs/PLANNER.md](docs/PLANNER.md)). A new
   read-only `plan` worker role (T3 `[t3.roles.plan]`, or `plan_outputs` in a mock `--loop-plan`) returns strict JSON
   validated against the new `contracts/plan.v1.json` (acyclic, unique ids, existing deps, node bound, safe scope); an
-  invalid draft is retried once with the errors, then the plan is `FAILED`. Hand-written drafts are accepted too.
-  Plans are `DRAFT` until the owner approves, rejects or revises a named revision; nothing executes before approval.
-  Approval creates the child tasks with `task_dependencies`; the supervisor loop releases a task only when all its
-  dependencies are `DONE` (on the integrated tip under local integration), holds dependents of a failed dependency as
-  `BLOCKED` (`reason_code: "dependency_blocked"`), and rolls the plan up to `RUNNING`/`BLOCKED`/`DONE`. Additive API:
-  `POST/GET /v1/plans`, `GET /v1/plans/{id}`, `POST /v1/plans/{id}/actions`, `GET /v1/events?plan_id=`, a
-  `plan_status_changed` event (the one event type without `task_id`), an optional `task.plan` field;
-  `orchidctl plan create|show|list|approve|reject|revise|events`. Migration `0009_plans.sql`.
+  invalid draft is retried once with the errors, then the plan is `FAILED`. The role runs on its own thread, in a
+  throwaway clone of the mirror, behind a read-only approval gate, and fails if the mirror changes. Hand-written drafts
+  are accepted too. Plans are `DRAFT` until the owner approves, rejects or revises a named revision (a stuck
+  `GENERATING` plan can be rejected or given a hand-written draft); nothing executes before approval, and every
+  decision, refusals included, is replayable by its idempotency key. Approval creates the child tasks, held in
+  `DRAFT`, with `task_dependencies`; the loop releases a task only when its dependencies are `DONE`, on the integrated
+  tip, and the supervisor's own accept step (including the `high_risk` gate) takes it on. Dependents of a failed
+  dependency stay held with a reason; the plan rolls up to `RUNNING`/`BLOCKED`/`DONE`. Plans with dependencies are
+  refused on pull-request projects. Additive API: `POST/GET /v1/plans`, `GET /v1/plans/{id}`,
+  `POST /v1/plans/{id}/actions`, and opt-in `GET /v1/events?plan_id=` / `?include=plans` (a `plan_event_page`; the
+  plain v1 feed is unchanged), an optional `task.plan` field; `orchidctl plan
+  create|show|list|approve|reject|revise|events`. Migration `0009_plans.sql`. The accept step's repository check now
+  also accepts a bare repository (a remote's mirror).
 - Affected-test selection through ContextOS impact (roadmap Phase 2 brownfield readiness; [docs/POLICY.md](docs/POLICY.md)):
   opt-in per project via `test_selection: {"mode": "affected", "fallback": "full"}` (with optional `always_run`,
   `full_run_patterns` and `depth`). In `SELF_TEST`, when `context_provider` is enabled, Orchid queries

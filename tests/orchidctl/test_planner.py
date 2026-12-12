@@ -44,6 +44,17 @@ def assert_plan_valid(document: dict, definition: str | None = None) -> None:
     assert schema.validate(document, definition, contract="plan") == []
 
 
+def assert_plan_page_valid(page: dict) -> None:
+    """A ``plan_event_page``: plan.v1 for the page and its plan events, execution-api.v1 for each task event."""
+
+    assert_plan_valid(page, "plan_event_page")
+    for event in page["events"]:
+        if "task_id" in event:
+            assert_valid(event, "event")
+        else:
+            assert_plan_valid(event, "plan_event")
+
+
 def node(node_id: str, *deps: str) -> dict[str, Any]:
     return {"id": node_id, "title": f"Step {node_id}", "description": f"Write the note for step {node_id}.",
             "acceptance": [f"notes/<task>.txt exists for {node_id}"], "scope": ["notes/*"], "depends_on": list(deps),
@@ -129,8 +140,17 @@ class Rig:
         for _ in range(passes):
             if predicate():
                 return
-            loop.tick()
+            self.tick(loop)
         assert predicate(), self.plan()
+
+    @staticmethod
+    def tick(loop: SupervisorLoop) -> None:
+        """One pass, then wait for a plan-role run it started (its own thread) and collect it on another pass."""
+
+        loop.tick()
+        if loop._executor is not None and loop._executor._generation is not None:
+            assert loop._executor.join_generation(30)
+            loop.tick()
 
     def main_tip(self) -> str:
         project = self.ctx.store.get_project(self.plan()["project_id"])
@@ -185,12 +205,20 @@ def test_a_hand_written_plan_is_a_draft_and_nothing_runs_before_approval(rig: Ri
     loop = rig.loop()
     loop.tick()
     assert rig.ctx.store.list_tasks() == [] and rig.plan()["status"] == "DRAFT"
-    # events: the plan's own event, on the global page and on the plan's page
+    # events: the plan's own event is on the plan's page and on ?include=plans, never on the plain v1 feed
     status, page = api.get(f"/v1/events?since=0&plan_id={PLAN_ID}")
     assert status == 200
-    assert_valid(page, "event_page")
+    assert_plan_page_valid(page)
     assert [(e["type"], e["payload"]["to"]) for e in page["events"]] == [("plan_status_changed", "DRAFT")]
     assert "task_id" not in page["events"][0] and page["events"][0]["plan_id"] == PLAN_ID
+    status, feed = api.get("/v1/events?since=0")
+    assert status == 200 and feed["events"] == [] and feed["kind"] == "event_page"
+    assert_valid(feed, "event_page")
+    status, feed = api.get("/v1/events?since=0&include=plans")
+    assert status == 200 and [e["type"] for e in feed["events"]] == ["plan_status_changed"]
+    assert_plan_page_valid(feed)
+    assert api.get("/v1/events?since=0&include=tasks")[0] == 400
+    assert api.get(f"/v1/events?since=0&include=plans&plan_id={PLAN_ID}")[0] == 400
     status, listing = api.get("/v1/plans?status=DRAFT")
     assert status == 200 and [p["plan_id"] for p in listing["plans"]] == [PLAN_ID]
     assert_plan_valid(listing)
@@ -213,7 +241,7 @@ def test_invalid_plans_are_refused_with_every_reason(rig: Rig, api: Client) -> N
 
 def test_approve_creates_the_dag_and_a_stale_or_repeated_decision_is_handled(rig: Rig, api: Client) -> None:
     api.post("/v1/plans", rig.submission())
-    status, refused = api.post(f"/v1/plans/{PLAN_ID}/actions", action("approve", 2))
+    status, refused = api.post(f"/v1/plans/{PLAN_ID}/actions", action("approve", 2, key="k0"))
     assert status == 409 and refused["accepted"] is False and "not the current revision" in refused["reason"]
     assert_plan_valid(refused)
     status, result = api.post(f"/v1/plans/{PLAN_ID}/actions", action("approve", 1))
@@ -230,7 +258,9 @@ def test_approve_creates_the_dag_and_a_stale_or_repeated_decision_is_handled(rig
     task = api.get(f"/v1/tasks/{PLAN_ID}-d")[1]
     assert_valid(task, "task")
     assert task["plan"] == {"plan_id": PLAN_ID, "node_id": "d", "revision": 1,
-                            "depends_on": [f"{PLAN_ID}-b", f"{PLAN_ID}-c"]}
+                            "depends_on": [f"{PLAN_ID}-b", f"{PLAN_ID}-c"], "held": True}
+    # the task's own revision is 1 (a new task); the plan revision lives in task.plan.revision only
+    assert rig.ctx.store.get_task(f"{PLAN_ID}-d")["contract"]["execution_api"]["revision"] == 1
     # a revise or reject after approval is refused; a second approval with a new key is an accepted no-op
     status, refused = api.post(f"/v1/plans/{PLAN_ID}/actions", action("revise", 1, key="k2", notes="smaller"))
     assert status == 409 and "cannot revise" in refused["reason"]
@@ -291,19 +321,19 @@ def test_the_plan_role_drafts_a_plan_and_a_bad_draft_is_retried_once_with_its_er
         return planner
 
     loop = rig.loop(planner_for=recording)
-    loop.tick()
+    rig.tick(loop)
     plan = rig.plan()
     assert plan["status"] == "DRAFT" and [n["id"] for n in plan["nodes"]] == ["a", "b", "c", "d"], plan
     assert plan["revisions"][0]["generation_attempts"] == 2
     assert "validation_errors" not in seen[0] and "dependency cycle: a -> b -> a" in seen[1]["validation_errors"]
     assert seen[0]["objective"] == plan["objective"] and seen[0]["plan_schema"]["$ref"] == "#/$defs/plan_draft"
-    # the checkout the planner read is gone, and the mirror has no leftover worktree
+    # the planner read a throwaway clone, now gone; the mirror has no worktree of it
     project = rig.ctx.store.get_project(plan["project_id"])
     listed = subprocess.run(["git", "-C", project["repo_path"], "worktree", "list"], capture_output=True, text=True)
-    assert "plans" not in listed.stdout
+    assert "plans" not in listed.stdout and list((rig.root / "worktrees" / "plans").iterdir()) == []
     # notes for a revision reach the plan role as data, with the previous draft
     api.post(f"/v1/plans/{PLAN_ID}/actions", action("revise", 1, notes="drop step d"))
-    loop.tick()
+    rig.tick(loop)
     assert seen[-1]["owner_notes"] == "drop step d" and seen[-1]["previous_plan"]["nodes"][3]["id"] == "d"
     assert rig.plan()["status"] == "DRAFT" and rig.plan()["revision"] == 2
 
@@ -311,11 +341,11 @@ def test_the_plan_role_drafts_a_plan_and_a_bad_draft_is_retried_once_with_its_er
 def test_two_bad_drafts_fail_clearly_and_revise_tries_again(rig: Rig, api: Client) -> None:
     api.post("/v1/plans", rig.submission(with_draft=None))
     loop = rig.loop(planner_for=mock_planner([draft(node("a", "zzz"))]))
-    loop.tick()
+    rig.tick(loop)
     plan = rig.plan()
     assert plan["status"] == "FAILED" and "invalid after 2 attempt(s)" in plan["status_reason"], plan
     assert "'zzz'" in plan["status_reason"] and plan["revisions"][0]["generation_attempts"] == 2
-    loop.tick()  # never a third run
+    rig.tick(loop)  # never a third run
     assert rig.plan()["revisions"][0]["generation_attempts"] == 2
     status, result = api.post(f"/v1/plans/{PLAN_ID}/actions", action("revise", 1, notes="fix the dependency"))
     assert status == 200 and result["status"] == "GENERATING"
@@ -329,11 +359,11 @@ def test_a_planner_that_changes_the_checkout_or_fails_is_not_trusted(rig: Rig, a
             (checkout / "greeting.py").write_text("hacked\n")
             return PlannerRun(DIAMOND)
 
-    rig.loop(planner_for=lambda ctx, project: Writer()).tick()
+    rig.tick(rig.loop(planner_for=lambda ctx, project: Writer()))
     plan = rig.plan()
-    assert plan["status"] == "FAILED" and "changed the repository checkout: greeting.py" in plan["status_reason"]
+    assert plan["status"] == "FAILED" and "changed the repository: greeting.py" in plan["status_reason"]
     api.post(f"/v1/plans/{PLAN_ID}/actions", action("revise", 1, notes="again"))
-    rig.loop(planner_for=mock_planner([{"schema": "orchid.plan/v1"}])).tick()  # schema-invalid twice
+    rig.tick(rig.loop(planner_for=mock_planner([{"schema": "orchid.plan/v1"}])))  # schema-invalid twice
     assert rig.plan()["status"] == "FAILED"
     api.post(f"/v1/plans/{PLAN_ID}/actions", action("revise", 2, key="k2", notes="again"))
 
@@ -342,7 +372,7 @@ def test_a_planner_that_changes_the_checkout_or_fails_is_not_trusted(rig: Rig, a
         planner.gateway._registry.get("mock_planner")._configured_plan = {"outcome": "FAILED"}
         return planner
 
-    rig.loop(planner_for=failing).tick()
+    rig.tick(rig.loop(planner_for=failing))
     plan = rig.plan()
     assert plan["status"] == "FAILED" and plan["status_reason"].startswith("plan role failed"), plan
 
@@ -352,7 +382,7 @@ def test_an_interrupted_generation_never_runs_a_third_time(rig: Rig, api: Client
     plans = PlanStore(rig.ctx.store)
     assert plans.begin_generation(PLAN_ID, 1, max_attempts=2) == 1
     assert plans.begin_generation(PLAN_ID, 1, max_attempts=2) == 2  # a crash after the second run started
-    rig.loop(planner_for=mock_planner([DIAMOND])).tick()
+    rig.tick(rig.loop(planner_for=mock_planner([DIAMOND])))
     plan = rig.plan()
     assert plan["status"] == "FAILED" and "interrupted" in plan["status_reason"]
 
@@ -401,7 +431,11 @@ def test_a_diamond_runs_in_dependency_order_and_each_task_builds_on_its_dependen
     assert_plan_valid(plan)
     assert plan["counts"] == {"total": 4, "done": 4, "active": 0, "waiting": 0, "blocked": 0}
     page = service.global_event_page(rig.ctx, 0, plan_id=PLAN_ID, limit=1000)
-    assert_valid(page, "event_page")
+    assert_plan_page_valid(page)
+    # every task went through the supervisor's own accept step (DRAFT -> READY), never straight from the planner
+    accepts = [e for e in rig.ctx.store.list_events() if e["event_type"] == "task_transitioned"
+               and e["from_state"] == "DRAFT" and e["to_state"] == "READY"]
+    assert sorted(e["task_id"][-1] for e in accepts) == list("abcd") and all(e["actor"] != "planner" for e in accepts)
     statuses = [e["payload"]["to"] for e in page["events"] if e["type"] == "plan_status_changed"]
     assert statuses == ["DRAFT", "APPROVED", "RUNNING", "DONE"]
     assert {e["task_id"] for e in page["events"] if e["type"] == "done"} == {f"{PLAN_ID}-{n}" for n in "abcd"}
@@ -411,23 +445,21 @@ def test_a_failed_dependency_holds_its_dependents_and_the_plan_reports_it(rig: R
     (rig.flags / f"fail-{PLAN_ID}-b").write_text("")
     _approve(rig, api)
     loop = rig.loop()
-    rig.run_until(loop, lambda: rig.plan()["status"] == "BLOCKED" and rig.state("d") == "BLOCKED")
+    held = lambda: (PlanStore(rig.ctx.store).task_link(f"{PLAN_ID}-d") or {}).get("hold_reason")  # noqa: E731
+    rig.run_until(loop, lambda: rig.plan()["status"] == "BLOCKED" and held())
     assert rig.state("a") == "DONE" and rig.state("c") == "DONE" and rig.state("b") in {"BLOCKED", "ESCALATED"}
+    # d never leaves DRAFT: it is held, with the reason naming the failed dependency, and never ran
     d = rig.ctx.store.get_task(f"{PLAN_ID}-d")
-    assert d["state_reason"].startswith(f"dependency_blocked: depends on {PLAN_ID}-b (node b), which is ")
-    assert d["attempts"] == []  # never ran
+    assert d["state"] == "DRAFT" and d["attempts"] == []
+    assert held().startswith(f"dependency_blocked: depends on {PLAN_ID}-b (node b), which is ")
     plan = rig.plan()
     assert plan["status_reason"].startswith(f"node b ({PLAN_ID}-b) is ")
     assert plan["counts"] == {"total": 4, "done": 2, "active": 0, "waiting": 1, "blocked": 1}
-    assert [n["waiting_on"] for n in plan["nodes"] if n["id"] == "d"] == [["b"]]
-    # the dependent's block is a contract event with its reason code
-    page = service.global_event_page(rig.ctx, 0, task_id=f"{PLAN_ID}-d")
-    blocked = [e for e in page["events"] if e["type"] == "blocked"]
-    assert blocked and blocked[0]["payload"]["reason_code"] == "dependency_blocked"
-    # retrying the held dependent is refused: it never ran; retry the dependency instead
-    refused = service.retry(rig.ctx, f"{PLAN_ID}-d")
-    assert refused["accepted"] is False and "retry that task instead" in refused["reason"]
-    assert_valid(refused, "action_result")
+    view = next(n for n in plan["nodes"] if n["id"] == "d")
+    assert view["waiting_on"] == ["b"] and view["held"] is True and view["hold_reason"] == held()
+    task = service.task_document(rig.ctx, f"{PLAN_ID}-d")
+    assert_valid(task, "task")
+    assert task["plan"]["held"] is True and task["plan"]["hold_reason"] == held()
     # the owner fixes and retries b: b, then d, run, and the plan rolls up to DONE
     (rig.flags / f"fail-{PLAN_ID}-b").unlink()
     if rig.state("b") == "BLOCKED":
@@ -438,20 +470,86 @@ def test_a_failed_dependency_holds_its_dependents_and_the_plan_reports_it(rig: R
     statuses = [e["payload"]["to"] for e in service.global_event_page(rig.ctx, 0, plan_id=PLAN_ID, limit=1000)["events"]
                 if e["type"] == "plan_status_changed"]
     assert statuses == ["DRAFT", "APPROVED", "RUNNING", "BLOCKED", "RUNNING", "DONE"]
+    assert PlanStore(rig.ctx.store).task_link(f"{PLAN_ID}-d")["hold_reason"] is None
 
 
-def test_a_cancelled_task_blocks_its_dependents_transitively(rig: Rig, api: Client) -> None:
+def test_a_cancelled_task_holds_its_dependents_transitively(rig: Rig, api: Client) -> None:
     chain = draft(node("a"), node("b", "a"), node("c", "b"))
     _approve(rig, api, rig.submission(with_draft=chain))
     assert service.cancel(rig.ctx, f"{PLAN_ID}-a")["accepted"]  # cancelled while still held
     loop = rig.loop()
-    rig.run_until(loop, lambda: rig.state("c") == "BLOCKED")
-    assert rig.state("a") == "CANCELLED" and rig.state("b") == "BLOCKED"
-    assert "depends on plan-FRI-PLAN-1-b (node b), which is BLOCKED: dependency_blocked" in \
-        rig.ctx.store.get_task(f"{PLAN_ID}-c")["state_reason"]
+    links = PlanStore(rig.ctx.store)
+    rig.run_until(loop, lambda: (links.task_link(f"{PLAN_ID}-c") or {}).get("hold_reason"))
+    assert rig.state("a") == "CANCELLED" and rig.state("b") == "DRAFT" and rig.state("c") == "DRAFT"
+    assert links.task_link(f"{PLAN_ID}-b")["hold_reason"].startswith(
+        f"dependency_blocked: depends on {PLAN_ID}-a (node a), which is CANCELLED")
+    assert f"depends on {PLAN_ID}-b (node b), which is held: dependency_blocked" in \
+        links.task_link(f"{PLAN_ID}-c")["hold_reason"]
     plan = rig.plan()
     assert plan["status"] == "BLOCKED" and plan["status_reason"].startswith(f"node a ({PLAN_ID}-a) is CANCELLED")
     assert rig.ctx.store.list_executions(f"{PLAN_ID}-b") == []
+    assert {t["id"] for t in loop.pending()} == set()  # nothing to drive: the held tasks wait
+
+
+def test_a_high_risk_plan_task_stops_at_the_human_gate(rig: Rig, api: Client) -> None:
+    document = rig.submission(with_draft=draft(node("a"), node("b", "a")))
+    document["task_defaults"]["risk"] = "high_risk"
+    _approve(rig, api, document)
+    loop = rig.loop()
+    rig.run_until(loop, lambda: rig.state("a") == "BLOCKED")
+    a = rig.ctx.store.get_task(f"{PLAN_ID}-a")
+    assert a["state_reason"] == "high_risk_requires_human" and a["attempts"] == []
+    for _ in range(3):
+        rig.tick(loop)
+    assert rig.state("a") == "BLOCKED" and rig.state("b") == "DRAFT"  # nothing ran without a human
+    plan = rig.plan()
+    assert plan["status"] == "BLOCKED" and "high_risk_requires_human" in plan["status_reason"]
+
+
+def test_dependents_never_start_without_their_dependencies_work(rig: Rig, api: Client) -> None:
+    _approve(rig, api)
+    loop = rig.loop()
+    while rig.state("a") != "DONE":
+        loop.tick()
+    # as in pull-request integration: a's commit is not on the integration branch
+    project = rig.ctx.store.get_project(rig.plan()["project_id"])
+    subprocess.run(["git", "-C", project["repo_path"], "update-ref", "refs/heads/main", rig.fixture.base_sha],
+                   check=True)
+    rig.tick(loop)
+    links = PlanStore(rig.ctx.store)
+    assert rig.state("b") == "DRAFT" and rig.state("c") == "DRAFT"
+    assert links.task_link(f"{PLAN_ID}-b")["hold_reason"].startswith(
+        f"dependency_not_integrated: the integrated work of {PLAN_ID}-a is not on main")
+    plan = rig.plan()
+    assert plan["status"] == "BLOCKED" and f"node b ({PLAN_ID}-b) is held: dependency_not_integrated" in \
+        plan["status_reason"]
+
+
+def test_a_pull_request_project_refuses_a_plan_with_dependency_edges(rig: Rig, api: Client) -> None:
+    from policy import PolicyStore
+
+    assert api.post("/v1/plans", rig.submission())[0] == 201
+    project_id = rig.plan()["project_id"]
+    PolicyStore(rig.ctx.store).set(project_id, {"integration_mode": "pull_request", "max_runtime_seconds": 3600},
+                                      actor="owner", reason="test")
+    status, refused = api.post(f"/v1/plans/{PLAN_ID}/actions", action("approve", 1))
+    assert status == 409 and "integrates through pull requests" in refused["reason"]
+    assert rig.ctx.store.list_tasks() == []
+    # the refusal is recorded: the same key and body replays it, even once the plan could be approved
+    api.post(f"/v1/plans/{PLAN_ID}/actions",
+             action("revise", 1, key="k2", draft=draft(node("a"), node("b"))))  # no edges
+    assert api.post(f"/v1/plans/{PLAN_ID}/actions", action("approve", 1)) == (409, refused)
+    status, approved = api.post(f"/v1/plans/{PLAN_ID}/actions", action("approve", 2, key="k3"))
+    assert status == 200 and approved["status"] == "APPROVED"
+
+
+def test_a_refused_action_is_recorded_and_replayed(rig: Rig, api: Client) -> None:
+    api.post("/v1/plans", rig.submission())
+    status, refused = api.post(f"/v1/plans/{PLAN_ID}/actions", action("approve", 2, key="stale"))
+    assert status == 409
+    assert api.post(f"/v1/plans/{PLAN_ID}/actions", action("approve", 2, key="stale")) == (409, refused)
+    status, error = api.post(f"/v1/plans/{PLAN_ID}/actions", action("approve", 1, key="stale"))
+    assert status == 409 and error["code"] == "idempotency_conflict"
 
 
 def test_a_restart_mid_dag_resumes_from_durable_state(rig: Rig, api: Client) -> None:
@@ -466,7 +564,7 @@ def test_a_restart_mid_dag_resumes_from_durable_state(rig: Rig, api: Client) -> 
     executor.tick()
     events = len(rig.ctx.store.list_events())
     executor.tick()
-    assert len(rig.ctx.store.list_events()) == events  # idempotent: nothing released or blocked twice
+    assert len(rig.ctx.store.list_events()) == events  # idempotent: nothing released or held twice
     second.start()
     try:
         import time
@@ -477,8 +575,7 @@ def test_a_restart_mid_dag_resumes_from_durable_state(rig: Rig, api: Client) -> 
     finally:
         assert second.stop(30)
     assert rig.plan()["status"] == "DONE"
-    releases = [e for e in rig.ctx.store.list_events() if e["event_type"] == "task_transitioned"
-                and e["to_state"] == "READY" and e["actor"] == "planner"]
+    releases = [e for e in rig.ctx.store.list_events() if e["event_type"] == "plan_task_released"]
     assert sorted(e["task_id"][-1] for e in releases) == ["a", "b", "c", "d"]
 
 
@@ -488,7 +585,112 @@ def test_a_held_task_is_not_driven_by_the_supervisor(rig: Rig, api: Client) -> N
     held = {t["id"] for t in loop.pending()}
     assert held == set()  # nothing released yet: the executor runs in tick(), not in pending()
     loop.reconcile_plans()
-    assert {t["id"] for t in loop.pending()} == {f"{PLAN_ID}-a"}
+    assert {t["id"] for t in loop.pending()} == {f"{PLAN_ID}-a"}  # released, still DRAFT: the supervisor accepts it
+    assert rig.state("a") == "DRAFT"
+
+
+def test_holding_is_decided_from_the_task_row(rig: Rig, api: Client) -> None:
+    """A task whose contract names a plan is held even before any plan_tasks row is visible (the approval race)."""
+
+    _approve(rig, api)
+    loop = rig.loop()
+    task = rig.ctx.store.list_tasks()[0]
+    assert loop._held(task) is True
+    assert loop._held({**task, "id": "plan-unknown-x"}) is True  # no plan_tasks row at all: still held
+    assert loop._held({**task, "contract": {"execution_api": {}}}) is False
+
+
+# --- generation runs on its own thread ------------------------------------------------------------------------
+
+
+class SlowPlanner:
+    """A plan role that waits until released (or cancelled), then reports a draft."""
+
+    def __init__(self, plan: dict[str, Any]) -> None:
+        self.plan, self.started, self.release = plan, threading.Event(), threading.Event()
+        self.cancelled = False
+
+    def run(self, *, cancellation: Any = None, **kw: Any) -> PlannerRun:
+        self.started.set()
+        while not self.release.wait(0.02):
+            if cancellation is not None and cancellation.cancelled:
+                self.cancelled = True
+                return PlannerRun(None, failure="plan role cancelled")
+        return PlannerRun(self.plan)
+
+
+def test_generation_never_blocks_the_loop_and_a_stuck_plan_can_be_rejected(rig: Rig, api: Client) -> None:
+    api.post("/v1/plans", rig.submission(with_draft=None))
+    slow = SlowPlanner(DIAMOND)
+    loop = rig.loop(planner_for=lambda ctx, project: slow)
+    import time
+
+    started = time.monotonic()
+    loop.tick()
+    assert slow.started.wait(10) and time.monotonic() - started < 5  # the pass returned while the planner runs
+    loop.tick()  # and the next one too
+    assert rig.plan()["status"] == "GENERATING"
+    # the owner gives up on it: reject from GENERATING; the run is cancelled and its late result dropped
+    status, result = api.post(f"/v1/plans/{PLAN_ID}/actions", action("reject", 1, notes="taking too long"))
+    assert status == 200 and result["status"] == "REJECTED"
+    loop.tick()
+    assert loop.plan_executor().join_generation(10) and slow.cancelled
+    loop.tick()
+    plan = rig.plan()
+    assert plan["status"] == "REJECTED" and plan["revisions"][0]["status"] == "rejected"
+
+
+def test_a_generating_plan_can_be_revised_with_a_hand_written_draft_only(rig: Rig, api: Client) -> None:
+    api.post("/v1/plans", rig.submission(with_draft=None))
+    slow = SlowPlanner(DIAMOND)
+    loop = rig.loop(planner_for=lambda ctx, project: slow)
+    loop.tick()
+    assert slow.started.wait(10)
+    status, refused = api.post(f"/v1/plans/{PLAN_ID}/actions", action("revise", 1, notes="smaller"))
+    assert status == 409 and "hand-written draft" in refused["reason"]
+    status, result = api.post(f"/v1/plans/{PLAN_ID}/actions",
+                              action("revise", 1, key="k2", draft=draft(node("a"), node("b", "a"))))
+    assert status == 200 and result["status"] == "DRAFT" and result["revision"] == 2
+    slow.release.set()  # the late result of revision 1 must not replace the owner's draft
+    assert loop.plan_executor().join_generation(10)
+    loop.tick()
+    plan = rig.plan()
+    assert plan["status"] == "DRAFT" and plan["revision"] == 2 and [n["id"] for n in plan["nodes"]] == ["a", "b"]
+    assert [r["status"] for r in plan["revisions"]] == ["superseded", "draft"]
+
+
+def test_stopping_the_loop_cancels_a_running_generation(rig: Rig, api: Client) -> None:
+    api.post("/v1/plans", rig.submission(with_draft=None))
+    slow = SlowPlanner(DIAMOND)
+    loop = rig.loop(planner_for=lambda ctx, project: slow)
+    loop.start()
+    try:
+        assert slow.started.wait(10)
+    finally:
+        assert loop.stop(10)
+    assert loop.plan_executor().join_generation(10) and slow.cancelled
+    assert rig.plan()["status"] == "GENERATING"  # durable: a restart picks it up with the attempt it has left
+    rig.tick(rig.loop(planner_for=mock_planner([DIAMOND])))
+    assert rig.plan()["status"] == "DRAFT"
+
+
+def test_a_planner_that_moves_a_mirror_ref_is_not_trusted(rig: Rig, api: Client) -> None:
+    api.post("/v1/plans", rig.submission(with_draft=None))
+    project = rig.ctx.store.get_project(rig.plan()["project_id"])
+    mirror = project["repo_path"]
+    subprocess.run(["git", "-C", mirror, "update-ref", "refs/heads/main", rig.fixture.base_sha], check=True)
+
+    class RefMover:
+        def run(self, *, checkout: Path, repository: Path, **kw: Any) -> PlannerRun:
+            assert Path(repository) == checkout  # the worker is never told where the mirror is
+            empty = subprocess.run(["git", "-C", mirror, "commit-tree", "-m", "x", f"{rig.fixture.base_sha}^{{tree}}"],
+                                   capture_output=True, text=True, check=True).stdout.strip()
+            subprocess.run(["git", "-C", mirror, "update-ref", "refs/heads/main", empty], check=True)
+            return PlannerRun(DIAMOND)
+
+    rig.tick(rig.loop(planner_for=lambda ctx, project: RefMover()))
+    plan = rig.plan()
+    assert plan["status"] == "FAILED" and "mirror ref refs/heads/main changed" in plan["status_reason"], plan
 
 
 # --- the CLI ----------------------------------------------------------------------------------------------------
@@ -533,10 +735,25 @@ def test_the_cli_mirrors_the_api(rig: Rig, capsys: pytest.CaptureFixture[str], t
     capsys.readouterr()
     assert cli.main(["plan", "show", PLAN_ID]) == 0
     text = capsys.readouterr().out
-    assert f"plan: {PLAN_ID}" in text and "node: b [xs] Step b (after: a) -> plan-FRI-PLAN-1-b DRAFT" in text
+    assert f"plan: {PLAN_ID}" in text and "node: b [xs] Step b (after: a) -> plan-FRI-PLAN-1-b DRAFT held" in text
 
 
 def test_validate_draft_matches_what_the_api_accepts(rig: Rig) -> None:
     document = rig.submission()
     result = validate_draft(PLAN_ID, {k: v for k, v in document.items() if k != "draft"}, DIAMOND, 1)
     assert result.ok and result.warnings  # independent b and c share notes/*: a warning, not an error
+
+
+def test_the_accept_step_validates_a_bare_mirror(rig: Rig, api: Client) -> None:
+    """The supervisor's accept step (``validate_task_repository``) works on a remote's bare mirror, where plan tasks
+    live, and still refuses a path that is not the repository itself."""
+
+    from contracts import ContractValidationError, validate_task_repository
+    from orchidctl.loop import prepare_integration_branch, ticket_for
+
+    _approve(rig, api)
+    ticket = ticket_for(rig.ctx, rig.ctx.store.get_task(f"{PLAN_ID}-a"))
+    prepare_integration_branch(ticket["repo_path"], ticket)  # as the loop does before every drive
+    validate_task_repository(ticket)
+    with pytest.raises(ContractValidationError, match="the repository itself"):
+        validate_task_repository({**ticket, "repo_path": str(Path(ticket["repo_path"]) / "refs")})

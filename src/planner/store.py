@@ -14,10 +14,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 from state import IdempotencyConflictError, NotFoundError, StateStore, TaskState
-from state.store import DependencyBlockedError, ValidationError
+from state.store import ValidationError
 
 from .model import (
-    DEPENDENCY_BLOCKED,
+    DEPENDENCY_NOT_INTEGRATED,
     EXECUTING_STATUSES,
     REVISABLE_STATUSES,
     DraftCheck,
@@ -45,17 +45,10 @@ def _dumps(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
-def is_dependency_blocked(task: Mapping[str, Any]) -> bool:
-    """BLOCKED only because a dependency failed (the executor's own block), not on its own account."""
-
-    return task["state"] == TaskState.BLOCKED.value and str(task.get("state_reason") or "").startswith(
-        DEPENDENCY_BLOCKED + ":"
-    )
-
-
 def rollup(tasks: Sequence[Mapping[str, Any]]) -> tuple[str, dict[str, int], Mapping[str, Any] | None]:
-    """``(status, counts, first blocking task)`` of a plan's tasks: DONE when all are, BLOCKED when one needs the owner
-    (BLOCKED, ESCALATED or CANCELLED on its own account), RUNNING otherwise."""
+    """``(status, counts, first blocking task)`` of a plan's tasks: DONE when all are; BLOCKED when one needs the owner
+    (BLOCKED, ESCALATED or CANCELLED), or a held task cannot be released because its dependencies' work is not on the
+    integration branch; RUNNING otherwise. A held task (DRAFT) counts as ``waiting``."""
 
     counts = {"total": len(tasks), "done": 0, "active": 0, "waiting": 0, "blocked": 0}
     blocking = None
@@ -63,8 +56,10 @@ def rollup(tasks: Sequence[Mapping[str, Any]]) -> tuple[str, dict[str, int], Map
         state = task["state"]
         if state == TaskState.DONE.value:
             counts["done"] += 1
-        elif state == TaskState.DRAFT.value or is_dependency_blocked(task):
+        elif state == TaskState.DRAFT.value:
             counts["waiting"] += 1
+            if str(task.get("hold_reason") or "").startswith(DEPENDENCY_NOT_INTEGRATED + ":"):
+                blocking = blocking or task
         elif state in FAILED_STATES:
             counts["blocked"] += 1
             blocking = blocking or task
@@ -72,7 +67,7 @@ def rollup(tasks: Sequence[Mapping[str, Any]]) -> tuple[str, dict[str, int], Map
             counts["active"] += 1
     if counts["total"] and counts["done"] == counts["total"]:
         return "DONE", counts, None
-    if counts["blocked"]:
+    if blocking is not None:
         return "BLOCKED", counts, blocking
     return "RUNNING", counts, None
 
@@ -106,7 +101,8 @@ class PlanStore:
 
     def _tasks(self, conn: sqlite3.Connection, plan_id: str) -> list[dict[str, Any]]:
         rows = conn.execute(
-            """SELECT p.node_id, p.task_id, p.revision, t.state, t.state_reason, t.base_sha, t.version
+            """SELECT p.node_id, p.task_id, p.revision, p.released_at, p.hold_reason, t.state, t.state_reason,
+                      t.base_sha, t.version
                  FROM plan_tasks AS p JOIN tasks AS t ON t.id = p.task_id
                 WHERE p.plan_id = ? ORDER BY t.created_at, p.task_id""",
             (plan_id,),
@@ -158,12 +154,23 @@ class PlanStore:
         finally:
             conn.close()
 
-    def task_ids(self) -> dict[str, str]:
-        """Every plan task id -> its plan id (the loop holds a plan's DRAFT tasks for the executor)."""
+    def task_link(self, task_id: str) -> dict[str, Any] | None:
+        """The ``plan_tasks`` row of a plan task (``released_at``, ``hold_reason`` ...), or ``None``."""
 
         conn = self.store._connect()
         try:
-            return {row["task_id"]: row["plan_id"] for row in conn.execute("SELECT task_id, plan_id FROM plan_tasks")}
+            row = conn.execute("SELECT * FROM plan_tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def is_released(self, task_id: str) -> bool:
+        """Whether the executor released this plan task to the supervisor (its dependencies were all DONE)."""
+
+        conn = self.store._connect()
+        try:
+            row = conn.execute("SELECT released_at FROM plan_tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return row is not None and row["released_at"] is not None
         finally:
             conn.close()
 
@@ -316,8 +323,12 @@ class PlanStore:
     def decide(
         self, plan_id: str, *, action: str, revision: int, idempotency_key: str, request_sha256: str,
         notes: str | None = None, check: DraftCheck | None = None, actor: str = "operator",
+        approve_refusal: str | None = None,
     ) -> dict[str, Any]:
         """``approve`` / ``reject`` / ``revise`` the current revision. Returns ``{accepted, reason, replayed}``.
+
+        ``approve_refusal`` is a reason the caller found to refuse an approval (a pull-request project and a plan with
+        dependency edges); it is recorded like any other refusal.
 
         Approval creates every task (DRAFT, held), its dependency edges and the ``plan_tasks`` rows in the same
         transaction: all of them or none. A decision on another revision than the current one is refused, so an owner
@@ -334,32 +345,47 @@ class PlanStore:
                         f"idempotency key {idempotency_key!r} was already used for a different plan action"
                     )
                 return {**json.loads(ledger["result_json"]), "replayed": True}
-            result = self._decide(conn, row, action=action, revision=revision, notes=notes, check=check, actor=actor)
-            if result["accepted"]:
-                conn.execute(
-                    "INSERT INTO plan_action_ledger(plan_id, idempotency_key, action, request_sha256, result_json,"
-                    " created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    (plan_id, idempotency_key, action, request_sha256, _dumps(result), _now()),
-                )
+            try:
+                # A savepoint: an approval that cannot create its tasks writes none of them, and is recorded as refused.
+                result = self.store._write(lambda inner: self._decide(
+                    inner, row, action=action, revision=revision, notes=notes, check=check, actor=actor,
+                    approve_refusal=approve_refusal,
+                ))
+            except ValidationError as error:
+                result = {"accepted": False, "reason": str(error)}
+            after = self._row(conn, plan_id)
+            result = {**result, "status": after["status"], "revision": after["revision"]}  # as decided, for a replay
+            # Accepted or refused, the outcome is recorded: a replay of the key returns it and decides nothing again.
+            conn.execute(
+                "INSERT INTO plan_action_ledger(plan_id, idempotency_key, action, request_sha256, result_json,"
+                " created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (plan_id, idempotency_key, action, request_sha256, _dumps(result), _now()),
+            )
             return {**result, "replayed": False}
 
         return self.store._write(operation)
 
     def _decide(
         self, conn: sqlite3.Connection, row: sqlite3.Row, *, action: str, revision: int, notes: str | None,
-        check: DraftCheck | None, actor: str,
+        check: DraftCheck | None, actor: str, approve_refusal: str | None = None,
     ) -> dict[str, Any]:
-        plan_id, status, current = row["id"], row["status"], row["revision"]
+        plan_id, current = row["id"], row["revision"]
+        status = self._row(conn, plan_id)["status"]
         if revision != current:
             return {"accepted": False, "reason": f"revision {revision} is not the current revision ({current})"}
         now = _now()
         if action in {"approve", "reject"}:
-            if status != "DRAFT":
+            # A plan stuck in GENERATING (no planner, a slow one) can be rejected; a late planner result is dropped.
+            allowed = {"DRAFT", "GENERATING"} if action == "reject" else {"DRAFT"}
+            if status not in allowed:
                 if action == "approve" and status in EXECUTING_STATUSES and row["approved_revision"] == revision:
                     return {"accepted": True, "reason": "already approved"}
                 if action == "reject" and status == "REJECTED":
                     return {"accepted": True, "reason": "already rejected"}
-                return {"accepted": False, "reason": f"cannot {action} a plan in status {status}; it needs DRAFT"}
+                return {"accepted": False,
+                        "reason": f"cannot {action} a plan in status {status}; it needs " + " or ".join(sorted(allowed))}
+            if action == "approve" and approve_refusal:
+                return {"accepted": False, "reason": approve_refusal}
             if action == "reject":
                 conn.execute(
                     "UPDATE plan_revisions SET status = 'rejected', reason = ?, decided_at = ? WHERE plan_id = ? AND revision = ?",
@@ -376,17 +402,22 @@ class PlanStore:
                              approved_revision=revision)
             return {"accepted": True, "reason": "approved; the supervisor loop starts the tasks whose dependencies are done"}
         # revise
-        if status not in REVISABLE_STATUSES:
+        manual = check is not None
+        if status == "GENERATING" and not manual:
+            return {"accepted": False,
+                    "reason": "the plan role is still generating this revision; revise it with a hand-written draft, "
+                              "or reject it first"}
+        if status not in REVISABLE_STATUSES and status != "GENERATING":
             return {"accepted": False,
                     "reason": f"cannot revise a plan in status {status}; revise needs one of: "
-                              + ", ".join(sorted(REVISABLE_STATUSES))}
+                              + ", ".join(sorted(REVISABLE_STATUSES | {"GENERATING"}))
+                              + " (GENERATING only with a hand-written draft)"}
         new_revision = current + 1
-        if status == "DRAFT":
+        if status in {"DRAFT", "GENERATING"}:
             conn.execute(
                 "UPDATE plan_revisions SET status = 'superseded', decided_at = ? WHERE plan_id = ? AND revision = ?",
                 (now, plan_id, current),
             )
-        manual = check is not None
         conn.execute(
             "INSERT INTO plan_revisions(plan_id, revision, source, status, owner_notes, draft_json, warnings_json,"
             " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -408,7 +439,8 @@ class PlanStore:
         nodes = node_order(draft)
         for node in nodes:
             task_id = child_task_id(plan_id, node["id"])
-            document = child_submission(submission, plan_id=plan_id, revision=revision, node=node)
+            document = child_submission(submission, plan_id=plan_id, node=node)
+            # ``plan`` in the contract marks the task held from the moment it exists (the loop reads it from the row).
             contract = {"execution_api": document,
                         "plan": {"plan_id": plan_id, "node_id": node["id"], "revision": revision}}
             try:
@@ -429,50 +461,52 @@ class PlanStore:
     # --- execution (the executor, driven by the loop) -------------------------------------------------------------
 
     def release_task(self, task_id: str, base_sha: str, *, reason: str, details: Mapping[str, Any]) -> bool:
-        """A held task whose dependencies are all DONE: set its base (the integrated tip they produced) and make it
-        READY, in one transaction. Only a DRAFT task, or one the executor blocked for a dependency and that never ran,
-        is released. False when it is not (any more) releasable."""
+        """Release a held task whose dependencies are all DONE: set its base (the integrated tip they produced) and mark
+        it released, in one transaction. The task stays DRAFT: the supervisor's own accept step (ticket, repository
+        checks, the ``high_risk`` gate) takes it to READY on its next pass. False when it is not (any more) held."""
 
         def operation(conn: sqlite3.Connection) -> bool:
             task = self.store._task_row(conn, task_id)
-            held = task["state"] == TaskState.DRAFT.value or (
-                is_dependency_blocked(dict(task))
-                and conn.execute("SELECT 1 FROM task_attempts WHERE task_id = ? LIMIT 1", (task_id,)).fetchone() is None
-            )
-            if not held:
+            link = conn.execute("SELECT released_at FROM plan_tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if task["state"] != TaskState.DRAFT.value or link is None or link["released_at"] is not None:
                 return False
-            try:
-                self.store._assert_dependencies_satisfied(conn, task_id)
-            except DependencyBlockedError:
+            deps = conn.execute(
+                "SELECT t.state FROM task_dependencies AS d JOIN tasks AS t ON t.id = d.depends_on_task_id"
+                " WHERE d.task_id = ?", (task_id,),
+            ).fetchall()
+            if any(dep["state"] != TaskState.DONE.value for dep in deps):
                 return False
+            now = _now()
             if base_sha != task["base_sha"]:
                 conn.execute(
                     "UPDATE tasks SET base_sha = ?, updated_at = ?, version = version + 1 WHERE id = ?",
-                    (base_sha, _now(), task_id),
+                    (base_sha, now, task_id),
                 )
-                self.store._append_event(
-                    conn, task_id=task_id, event_type="plan_task_base_set", from_state=None, to_state=None,
-                    actor=ACTOR,
-                    evidence=[{"kind": "commit", "id": "base_sha", "sha256": None, "git_sha": base_sha, "path": None}],
-                    details={"from": task["base_sha"], "to": base_sha, **dict(details)},
-                )
-            self.store.transition_task(
-                task_id, TaskState.READY, actor=ACTOR, reason=reason,
+            conn.execute("UPDATE plan_tasks SET released_at = ?, hold_reason = NULL WHERE task_id = ?", (now, task_id))
+            self.store._append_event(
+                conn, task_id=task_id, event_type="plan_task_released", from_state=None, to_state=None, actor=ACTOR,
                 evidence=[{"kind": "commit", "id": "base_sha", "sha256": None, "git_sha": base_sha, "path": None}],
+                details={"reason": reason, "from": task["base_sha"], "to": base_sha, **dict(details)},
             )
             return True
 
         return self.store._write(operation)
 
-    def block_task(self, task_id: str, reason: str) -> bool:
-        """DRAFT -> BLOCKED (``dependency_blocked: ...``): a dependency failed. False when the task is not DRAFT."""
+    def set_hold(self, task_id: str, reason: str | None) -> bool:
+        """Record why a held task cannot be released (``None``: it simply waits). One event per change; the task stays
+        DRAFT, so it never needs an owner action of its own: it is released once its dependencies are DONE."""
 
         def operation(conn: sqlite3.Connection) -> bool:
+            link = conn.execute("SELECT released_at, hold_reason FROM plan_tasks WHERE task_id = ?", (task_id,)).fetchone()
             task = self.store._task_row(conn, task_id)
-            if task["state"] != TaskState.DRAFT.value:
+            if link is None or link["released_at"] is not None or task["state"] != TaskState.DRAFT.value:
                 return False
-            self.store.transition_task(
-                task_id, TaskState.BLOCKED, actor=ACTOR, reason=reason, evidence=self.store._task_evidence(task)
+            if link["hold_reason"] == reason:
+                return False
+            conn.execute("UPDATE plan_tasks SET hold_reason = ? WHERE task_id = ?", (reason, task_id))
+            self.store._append_event(
+                conn, task_id=task_id, event_type="plan_task_held", from_state=None, to_state=None, actor=ACTOR,
+                evidence=self.store._task_evidence(task), details={"reason": reason},
             )
             return True
 
@@ -494,4 +528,4 @@ class PlanStore:
         return self.store._write(operation)
 
 
-__all__ = ["FAILED_STATES", "PlanNotFound", "PlanStore", "is_dependency_blocked", "rollup"]
+__all__ = ["FAILED_STATES", "PlanNotFound", "PlanStore", "rollup"]

@@ -31,7 +31,10 @@ EXECUTING_STATUSES = frozenset({"APPROVED", "RUNNING", "BLOCKED", "DONE"})
 # revised: cancel what is left and create a new plan instead.
 REVISABLE_STATUSES = frozenset({"DRAFT", "REJECTED", "FAILED"})
 
+# Why a held task (DRAFT, not released) cannot be released yet: a dependency failed or is itself held, or the
+# dependencies' integrated work is not on the integration branch (pull-request integration).
 DEPENDENCY_BLOCKED = "dependency_blocked"
+DEPENDENCY_NOT_INTEGRATED = "dependency_not_integrated"
 
 
 def plain(value: Any) -> Any:
@@ -202,10 +205,9 @@ def substitute_task_id(value: Any, task_id: str) -> Any:
     return value
 
 
-def child_submission(
-    submission: Mapping[str, Any], *, plan_id: str, revision: int, node: Mapping[str, Any]
-) -> dict[str, Any]:
-    """The ``task_submission`` (execution-api.v1) a node becomes when its plan is approved."""
+def child_submission(submission: Mapping[str, Any], *, plan_id: str, node: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``task_submission`` (execution-api.v1) a node becomes when its plan is approved. Its ``revision`` is the
+    task's own (1: a new task); the plan revision it came from is ``task.plan.revision``."""
 
     defaults = submission["task_defaults"]
     task_id = child_task_id(plan_id, str(node["id"]))
@@ -215,7 +217,7 @@ def child_submission(
         "schema_version": "orchid.execution-api/v1",
         "kind": "task_submission",
         "correlation_id": f"{plan_id}/{node['id']}",
-        "revision": revision,
+        "revision": 1,
         "repo": repo,
         "task": {
             "contract_version": "1",
@@ -284,7 +286,7 @@ def check_draft(
     for node in nodes:
         result.errors.extend(_scope_errors(node["id"], node["scope"], prohibited))
     for node in nodes:
-        document = child_submission(submission, plan_id=plan_id, revision=revision, node=node)
+        document = child_submission(submission, plan_id=plan_id, node=node)
         problems = submission_errors(document)
         if problems:
             result.errors.extend(f"node {node['id']}: {problem}" for problem in problems)

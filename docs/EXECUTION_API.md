@@ -56,6 +56,7 @@ curl -H "Authorization: Bearer $(cat ~/.orchid-api-token)" http://127.0.0.1:8765
 | `GET /v1/tasks/{id}` | `200` | `task` |
 | `POST /v1/tasks/{id}/actions` | `200` accepted; `409` refused by the transition table | `action_result` |
 | `GET /v1/events?since=<cursor>[&task_id=<id>][&limit=<n>]` | `200` | `event_page` |
+| `GET /v1/events?since=<cursor>&plan_id=<id>` or `&include=plans` | `200` | `plan_event_page` ([PLANNER.md](PLANNER.md)) |
 | `GET /v1/capacity` | `200` | `capacity` |
 | `POST /v1/plans`, `GET /v1/plans[/{id}]`, `POST /v1/plans/{id}/actions` | see [PLANNER.md](PLANNER.md) | `plan`, `plan_list`, `plan_action_result` |
 
@@ -212,10 +213,11 @@ contract form. Revise and per-task pause/resume are visible as `state_changed` e
 | `artifact` | every artifact recorded after this change, with a content hash and a regular file on disk | `{kind, sha256, bytes}`; `bytes` is the file's real size. Kinds: `test_result` and `flaky_test` → `test_report`, `diff` → `diff`, `execution_result`/`review`/`integration_result` → `other`. Internal artifacts (routing, policy authorisation, snapshots, context) and ones without a hash or file are not announced. No `url`: nothing serves artifacts yet. Artifacts recorded before this change have no event. |
 | `scope_amendment_requested`, `scope_amendment_approved`, `scope_amendment_denied` | a request to widen a task's `owned_files`, and its decision ([SCOPE_AMENDMENTS.md](SCOPE_AMENDMENTS.md)) | new output-only event types, additive in v1. `{amendment_id, paths, source: "explicit" \| "implicit", reason?}`; `approved`/`denied` add `decided_by: {kind: "policy" \| "owner", rule?}` and `decision_reason?`. Only for projects whose standing policy has a `scope_amendment` section; consumers MUST ignore event types and fields they do not know. |
 | `approval_required` | a scope amendment waiting for the owner | `{gate: "scope_amendment:<id>", summary, decisions: ["approve", "reject"], reason_code: "scope_amendment_required"}`; `reason_code` is a new optional field. A denial also appears as `blocked` with `reason_code: "scope_amendment_denied"`. |
-| `plan_status_changed` | a plan's status changed ([PLANNER.md](PLANNER.md)) | `{plan_id, revision, from, to, reason?, counts?}`; the event has `plan_id` and **no** `task_id`. Additive in v1. `GET /v1/events?plan_id=P` returns a plan's events plus its tasks' events. |
 | `cost` | a provider execution whose **provider reported** a dollar figure | `{usd, provider, model, input_tokens, output_tokens}`; `model` is the configured model **alias**, never the native model id, and `usd` is finite and non-negative. The event commits in the same transaction as the execution result it comes from, and recovery re-announces it from the hashed result (idempotent). Mock providers and subscription CLIs report none, so nothing is emitted: no estimate, no zero. |
 
 The schema also reserves `question` for worker questions (none exist yet).
+
+Plans ([PLANNER.md](PLANNER.md)) add no event type to this feed: a plan's `plan_status_changed` events (no `task_id`) are served only by the opt-in `GET /v1/events?plan_id=P` and `GET /v1/events?include=plans`, as a `plan_event_page` (`contracts/plan.v1.json`).
 
 ### Pull request integration
 

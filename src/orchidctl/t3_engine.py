@@ -30,7 +30,7 @@ from supervisor import remote_runs
 from providers.gateway import ProviderGateway
 from providers.registry import ProviderRegistry
 from providers.t3_adapter import T3ThreadAdapter
-from providers.t3_approvals import policy_authorizer_factory
+from providers.t3_approvals import policy_authorizer_factory, read_only_authorizer_factory
 from providers.t3_client import Secret
 from providers.t3_config import (
     DEFAULT_TOKEN_ENV,
@@ -277,8 +277,9 @@ class T3Engine:
 
     def planner_for(self, ctx: Any, project_id: str) -> Any:
         """The plan role for one project (docs/PLANNER.md), or ``None`` without ``[t3.roles.plan]``: a gateway with one
-        T3 adapter for the plan binding, approvals judged by the project's standing policy like every other role. The
-        run is read-only; the planner refuses a run that changed its checkout."""
+        T3 adapter for the plan binding behind the project's dispatch guard. Its approvals go to a read-only gate
+        (``ReadOnlyApprovalGate``: file reads and read-only git only), and the planner refuses a run that changed its
+        checkout or the mirror."""
 
         if self.plan is None:
             return None
@@ -293,7 +294,8 @@ class T3Engine:
         registry = ProviderRegistry()
         registry.register(alias, self._adapter(
             self.plan, config, availability=AvailabilityStore(ctx.store),
-            authorizer=policy_authorizer_factory(ctx.store, project_id, engine_alias=ENGINE_ALIAS, provider_alias=alias),
+            # Read-only whatever the project's policy allows: file reads in the clone and read-only git, nothing else.
+            authorizer=read_only_authorizer_factory(),
             dispatch_guard=self._dispatch_guard(ctx, project_id, self.plan),
         ))
         return GatewayPlanner(ProviderGateway(registry), alias, timeout_seconds=config.provider_timeout_seconds,

@@ -466,9 +466,12 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(200 if result["accepted"] else 409, result)
 
     def _get_events(self, query: dict[str, list[str]]) -> None:
-        unknown = sorted(set(query) - {"since", "task_id", "limit", "plan_id"})
+        unknown = sorted(set(query) - {"since", "task_id", "limit", "plan_id", "include"})
         if unknown:
             raise _HttpError(400, "invalid_query", f"unknown query parameter(s): {', '.join(unknown)}")
+        include = _one(query, "include")
+        if include not in (None, "plans"):
+            raise _HttpError(400, "invalid_query", "include must be 'plans'")
         cursor = service.parse_cursor(_one(query, "since"))
         limit_text = _one(query, "limit")
         if limit_text is None:
@@ -479,7 +482,7 @@ class _Handler(BaseHTTPRequestHandler):
             raise _HttpError(400, "invalid_limit", "limit must be a positive integer")
         with self.server.lock:
             page = service.global_event_page(self.server.ctx, cursor, task_id=_one(query, "task_id"), limit=limit,
-                                             plan_id=_one(query, "plan_id"))
+                                             plan_id=_one(query, "plan_id"), include_plans=include == "plans")
         self._send(200, page)
 
     # -- plans (docs/PLANNER.md) ----------------------------------------------------------------

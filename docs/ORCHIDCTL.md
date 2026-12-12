@@ -42,7 +42,7 @@ Every command accepts `--json`, `--root` and `--db`.
 | `revise <task_id> (--feedback TEXT \| --feedback-file PATH\|-) [--idempotency-key K]` | The `revise` action: queue a new attempt for a `DONE`, `BLOCKED` or `ESCALATED` task. | `action_result` |
 | `recover [--log-root DIR]` | Reconcile tasks, jobs and worktrees with what survived a reboot or crash ([RECOVERY.md](RECOVERY.md)). Refuses with exit 4 (`supervisor_running`) while a supervisor holds the database lease. | `recovery` (extension) |
 | `policy show [--project P] [--history]` / `policy set --project P <file\|-\|json> [--reason R]` / `policy clear --project P` | Standing per-project execution policy and its journal ([POLICY.md](POLICY.md)). | `policy`, `policy_list` (extensions) |
-| `plan create\|show\|list\|approve\|reject\|revise\|events` | Plans: an objective as a DAG of tasks, approved by the owner before anything runs ([PLANNER.md](PLANNER.md)). Exit 4 when an action is refused. | `plan`, `plan_list`, `plan_action_result`, `event_page` |
+| `plan create\|show\|list\|approve\|reject\|revise\|events` | Plans: an objective as a DAG of tasks, approved by the owner before anything runs ([PLANNER.md](PLANNER.md)). Exit 4 when an action is refused. | `plan`, `plan_list`, `plan_action_result`, `plan_event_page` |
 | `capacity` | Worker slots and live provider availability. | `capacity` |
 | `serve [--host H] [--port P] [--token-file F] [--slots N]` | Serve the Execution API over HTTP on a loopback address with a bearer token ([EXECUTION_API.md](EXECUTION_API.md)). | `server` (one line, extension) |
 | `provider-wait-tick` | Run one `PROVIDER_WAIT` reconcile pass: the existing `orchid-state provider-wait-tick` implementation. | `provider_wait_tick` (extension) |

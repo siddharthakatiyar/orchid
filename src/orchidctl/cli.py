@@ -503,7 +503,9 @@ def _plan_text(plan: dict[str, Any]) -> str:
         deps = ",".join(node["depends_on"]) or "-"
         line = f"node: {node['id']} [{node['size']}] {node['title']} (after: {deps})"
         if node.get("task_id"):
-            line += f" -> {node['task_id']} {node['state']}"
+            line += f" -> {node['task_id']} {node['state']}" + (" held" if node.get("held") else "")
+            if node.get("hold_reason"):
+                line += f" ({node['hold_reason'][:200]})"
         lines.append(line)
     lines.extend(f"warning: {warning}" for warning in plan.get("warnings", []))
     return "\n".join(lines)

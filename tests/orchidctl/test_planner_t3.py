@@ -104,3 +104,41 @@ def test_the_prompt_of_other_roles_is_unchanged_by_the_plan_role(tmp_path):
     )
     prompt = build_t3_prompt(ProviderRequest("i", worker, "p"))
     assert "plan_request" not in prompt and "You are the planner" not in prompt
+
+
+def test_the_plan_role_is_read_only_whatever_the_policy(tmp_path):
+    from providers.t3_approvals import ApprovalQuery, ReadOnlyApprovalGate, read_only_authorizer_factory
+
+    gate = ReadOnlyApprovalGate(tmp_path)
+    (tmp_path / "src").mkdir()
+
+    def decide(kind, command=None, paths=(), inner=None):
+        return gate.decide(ApprovalQuery("r", kind, command, tuple(paths), inner)).accept
+
+    assert decide("file-read", paths=["src/x.py"]) and decide("file-read", paths=[str(tmp_path / "README.md")])
+    assert not decide("file-read", paths=["../outside"]) and not decide("file-read", paths=[".git/config"])
+    assert not decide("file-read") and not decide("file-change", paths=["src/x.py"])
+    assert decide("command", ("git", "log", "--oneline", "-5")) and decide("command", ("git", "grep", "-n", "def"))
+    assert decide("command", ("/bin/bash", "-lc", "git status"), inner=("git", "status"))
+    for refused in (("git", "update-ref", "refs/heads/main", "x"), ("git", "commit", "-m", "x"),
+                    ("git", "-C", "/elsewhere", "log"), ("git", "diff", "--output=/tmp/x"),
+                    ("git", "grep", "-Ovim", "x"), ("git", "log", "--ext-diff"), ("rm", "-rf", "src"),
+                    ("python3", "-c", "print(1)"), ()):
+        assert not decide("command", refused), refused
+    assert not decide("mcp-tool")
+    # the engine wires this gate, never the project's policy gate, for the plan binding
+    request = SimpleNamespace(worker=SimpleNamespace(worktree_path=tmp_path))
+    assert isinstance(read_only_authorizer_factory()(request), ReadOnlyApprovalGate)
+
+
+def test_the_engine_gives_the_planner_the_read_only_gate(tmp_path):
+    from providers.t3_approvals import ReadOnlyApprovalGate
+
+    cfg = parse_t3_config(table(roles={"implementation": dict(IMPL), "review": {"instance_id": "codex",
+                                                                                "model": "gpt-5-codex"},
+                                       "plan": dict(PLAN)}))
+    store = StateStore(tmp_path / "state.db")
+    planner = T3Engine(cfg, Secret(TOKEN)).planner_for(SimpleNamespace(root=tmp_path, store=store), "acme")
+    adapter = planner.gateway._registry.get("t3-claudeAgent")
+    request = SimpleNamespace(worker=SimpleNamespace(worktree_path=tmp_path))
+    assert isinstance(adapter._authorizer(request), ReadOnlyApprovalGate)

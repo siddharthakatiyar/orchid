@@ -223,6 +223,63 @@ class PolicyApprovalGate:
         return None
 
 
+# Read-only git subcommands a read-only role (the planner) may run, and the options that would make them write a file,
+# run a program or look outside the checkout.
+_READ_ONLY_GIT = frozenset({
+    "status", "log", "show", "diff", "ls-files", "ls-tree", "grep", "rev-parse", "blame", "cat-file", "rev-list",
+    "describe", "shortlog", "merge-base", "name-rev", "for-each-ref", "show-ref", "count-objects",
+})
+# After the subcommand: options that write a file or run another program (a pager, a diff or textconv driver).
+_GIT_WRITE_OPTIONS = ("--output", "--open-files-in-pager", "--ext-diff", "--textconv", "--exec")
+
+
+def _read_only_git(argv: tuple[str, ...] | None) -> bool:
+    if not argv or Path(argv[0]).name != "git" or len(argv) < 2:
+        return False
+    if argv[1] not in _READ_ONLY_GIT:
+        return False  # global options before the subcommand (-C, -c, --git-dir, -p ...) are refused with it
+    for word in argv[2:]:
+        if word.startswith("-O") or any(word == option or word.startswith(option + "=") for option in _GIT_WRITE_OPTIONS):
+            return False
+    return True
+
+
+class ReadOnlyApprovalGate:
+    """Authorizer for a read-only role (the ``plan`` role, docs/PLANNER.md), independent of any standing policy: file
+    reads inside the checkout and read-only ``git`` commands are accepted; every file change and every other command
+    is declined. ``.git`` and ``.orchid`` are not readable through it either."""
+
+    def __init__(self, worktree: Path) -> None:
+        self._worktree = Path(worktree).resolve()
+
+    def decide(self, query: ApprovalQuery) -> ApprovalVerdict:
+        if query.kind == "file-read":
+            if not query.paths:
+                return ApprovalVerdict(False, "path_unknown")
+            for text in query.paths:
+                candidate = Path(text)
+                resolved = (candidate if candidate.is_absolute() else self._worktree / candidate).resolve()
+                if resolved != self._worktree and self._worktree not in resolved.parents:
+                    return ApprovalVerdict(False, "path_outside_worktree")
+                if _PROTECTED_PARTS & set(resolved.relative_to(self._worktree).parts):
+                    return ApprovalVerdict(False, "path_protected")
+            return ApprovalVerdict(True, "read_only_role")
+        if query.kind == "command":
+            if _read_only_git(query.command) or _read_only_git(query.inner):
+                return ApprovalVerdict(True, "read_only_git")
+            return ApprovalVerdict(False, "read_only_role")
+        return ApprovalVerdict(False, "read_only_role")  # file-change and anything else
+
+
+def read_only_authorizer_factory():
+    """A per-request factory of ``ReadOnlyApprovalGate`` for the request's own checkout."""
+
+    def build(request: Any) -> ReadOnlyApprovalGate:
+        return ReadOnlyApprovalGate(request.worker.worktree_path)
+
+    return build
+
+
 def policy_authorizer_factory(store: Any, project_id: str, *, engine_alias: str, provider_alias: str):
     """A per-request factory: each attempt is gated against its own worktree and ticket scope."""
 
@@ -242,6 +299,8 @@ def policy_authorizer_factory(store: Any, project_id: str, *, engine_alias: str,
 
 __all__ = [
     "policy_authorizer_factory",
+    "read_only_authorizer_factory",
+    "ReadOnlyApprovalGate",
     "ApprovalAuthorizer",
     "ApprovalQuery",
     "ApprovalVerdict",

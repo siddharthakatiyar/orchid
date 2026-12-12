@@ -20,6 +20,9 @@
       "$ref": "#/$defs/plan_action_result"
     },
     {
+      "$ref": "#/$defs/plan_event_page"
+    },
+    {
       "$ref": "#/$defs/plan_draft"
     }
   ],
@@ -420,7 +423,7 @@
             "ESCALATED",
             "CANCELLED"
           ],
-          "description": "The task's state. DRAFT means held: a dependency is not DONE yet."
+          "description": "The task's state. DRAFT with `held` means the plan executor has not released it yet (a dependency is not DONE); a released DRAFT task waits for the supervisor's accept step."
         },
         "state_reason": {
           "type": [
@@ -434,6 +437,14 @@
             "$ref": "#/$defs/node_id"
           },
           "description": "Dependencies that are not DONE yet."
+        },
+        "held": {
+          "type": "boolean",
+          "description": "Present once the plan is approved: the task is DRAFT and not released yet."
+        },
+        "hold_reason": {
+          "type": "string",
+          "description": "Why a held task cannot be released yet: `dependency_blocked: ...` (a dependency is BLOCKED, ESCALATED, CANCELLED or itself held) or `dependency_not_integrated: ...` (its dependencies' work is not on the integration branch)."
         }
       },
       "additionalProperties": false
@@ -799,6 +810,136 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 2000
+        }
+      },
+      "additionalProperties": false
+    },
+    "payload_plan_status_changed": {
+      "type": "object",
+      "description": "A plan changed status: created, drafted, approved, rejected, revised, or its tasks rolled up to RUNNING, BLOCKED or DONE. Fetch GET /v1/plans/{plan_id} for the nodes.",
+      "required": [
+        "plan_id",
+        "revision",
+        "from",
+        "to"
+      ],
+      "properties": {
+        "plan_id": {
+          "$ref": "#/$defs/plan_id"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "from": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/plan_status"
+            }
+          ]
+        },
+        "to": {
+          "$ref": "#/$defs/plan_status"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "counts": {
+          "$ref": "#/$defs/plan_counts"
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan_event": {
+      "type": "object",
+      "title": "A plan's own event (no task_id)",
+      "description": "Served only by `GET /v1/events?plan_id=` and `GET /v1/events?include=plans` (a `plan_event_page`); the unfiltered v1 feed never carries it, so every event there keeps its `task_id`.",
+      "required": [
+        "sequence",
+        "id",
+        "type",
+        "plan_id",
+        "timestamp",
+        "payload"
+      ],
+      "properties": {
+        "sequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "const": "plan_status_changed"
+        },
+        "plan_id": {
+          "$ref": "#/$defs/plan_id"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "actor": {
+          "type": "string",
+          "enum": [
+            "supervisor",
+            "worker",
+            "operator",
+            "system"
+          ]
+        },
+        "payload": {
+          "$ref": "#/$defs/payload_plan_status_changed"
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan_event_page": {
+      "type": "object",
+      "title": "GET /v1/events?plan_id=<id> or ?include=plans response body",
+      "description": "Like execution-api.v1 `event_page`, with plan events: each item is either a `plan_event` or a task event, which is an execution-api.v1 `event` (it has `task_id`; validated against that contract).",
+      "required": [
+        "schema_version",
+        "kind",
+        "next_cursor",
+        "events"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "#/$defs/schema_version"
+        },
+        "kind": {
+          "const": "plan_event_page"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/plan_event"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "task_id"
+                ],
+                "$comment": "an execution-api.v1 `event`"
+              }
+            ]
+          }
         }
       },
       "additionalProperties": false

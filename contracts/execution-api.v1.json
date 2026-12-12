@@ -545,7 +545,9 @@
             "plan_id": { "type": "string", "pattern": "^plan-[A-Za-z0-9][A-Za-z0-9._-]{0,90}$" },
             "node_id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
             "revision": { "type": "integer", "minimum": 1 },
-            "depends_on": { "type": "array", "items": { "$ref": "#/$defs/task_id" } }
+            "depends_on": { "type": "array", "items": { "$ref": "#/$defs/task_id" } },
+            "held": { "type": "boolean", "description": "DRAFT and not yet released by the plan executor: a dependency is not DONE." },
+            "hold_reason": { "type": "string", "description": "Why a held task cannot be released yet (`dependency_blocked: ...`, `dependency_not_integrated: ...`)." }
           },
           "additionalProperties": false
         },
@@ -710,8 +712,7 @@
 
     "event": {
       "type": "object",
-      "required": ["sequence", "id", "type", "timestamp", "payload"],
-      "$comment": "`task_id` is required for every event type except `plan_status_changed`, which belongs to a plan and carries `plan_id` instead (the if/then/else below; additive in v1, docs/PLANNER.md).",
+      "required": ["sequence", "id", "type", "task_id", "timestamp", "payload"],
       "properties": {
         "sequence": {
           "type": "integer",
@@ -736,17 +737,11 @@
             "failed",
             "scope_amendment_requested",
             "scope_amendment_approved",
-            "scope_amendment_denied",
-            "plan_status_changed"
+            "scope_amendment_denied"
           ],
-          "description": "The event types listed in PLATFORM_ROADMAP.md 3.2 A, plus the three scope-amendment events (docs/SCOPE_AMENDMENTS.md), added to this output-only enum additively and emitted only for projects that opted into `scope_amendment`, plus `plan_status_changed` (docs/PLANNER.md), emitted only once a plan exists. Consumers MUST ignore event types they do not know (see `x-forward-compatibility`)."
+          "description": "The event types listed in PLATFORM_ROADMAP.md 3.2 A, plus the three scope-amendment events (docs/SCOPE_AMENDMENTS.md), added to this output-only enum additively and emitted only for projects that opted into `scope_amendment`. Consumers MUST ignore event types they do not know (see `x-forward-compatibility`)."
         },
         "task_id": { "$ref": "#/$defs/task_id" },
-        "plan_id": {
-          "type": "string",
-          "pattern": "^plan-[A-Za-z0-9][A-Za-z0-9._-]{0,90}$",
-          "description": "The plan (docs/PLANNER.md) a `plan_status_changed` event belongs to. Optional, additive."
-        },
         "timestamp": { "$ref": "#/$defs/timestamp" },
         "actor": {
           "type": "string",
@@ -759,11 +754,6 @@
       },
       "additionalProperties": false,
       "allOf": [
-        {
-          "if": { "properties": { "type": { "const": "plan_status_changed" } }, "required": ["type"] },
-          "then": { "required": ["plan_id"], "properties": { "payload": { "$ref": "#/$defs/payload_plan_status_changed" } } },
-          "else": { "required": ["task_id"] }
-        },
         {
           "if": { "properties": { "type": { "const": "accepted" } } },
           "then": { "properties": { "payload": { "$ref": "#/$defs/payload_accepted" } } }
@@ -950,36 +940,6 @@
       "properties": {
         "summary": { "type": "string", "minLength": 1 },
         "integrated_sha": { "$ref": "#/$defs/git_oid" }
-      },
-      "additionalProperties": false
-    },
-    "payload_plan_status_changed": {
-      "type": "object",
-      "description": "A plan changed status (docs/PLANNER.md): created, drafted, approved, rejected, revised, or its tasks rolled up to RUNNING, BLOCKED or DONE. Fetch GET /v1/plans/{plan_id} for the nodes.",
-      "required": ["plan_id", "revision", "from", "to"],
-      "properties": {
-        "plan_id": { "type": "string", "pattern": "^plan-[A-Za-z0-9][A-Za-z0-9._-]{0,90}$" },
-        "revision": { "type": "integer", "minimum": 1 },
-        "from": {
-          "oneOf": [
-            { "type": "null" },
-            { "type": "string", "enum": ["GENERATING", "DRAFT", "REJECTED", "FAILED", "APPROVED", "RUNNING", "BLOCKED", "DONE"] }
-          ]
-        },
-        "to": { "type": "string", "enum": ["GENERATING", "DRAFT", "REJECTED", "FAILED", "APPROVED", "RUNNING", "BLOCKED", "DONE"] },
-        "reason": { "type": ["string", "null"] },
-        "counts": {
-          "type": "object",
-          "required": ["total", "done", "active", "waiting", "blocked"],
-          "properties": {
-            "total": { "type": "integer", "minimum": 0 },
-            "done": { "type": "integer", "minimum": 0 },
-            "active": { "type": "integer", "minimum": 0 },
-            "waiting": { "type": "integer", "minimum": 0 },
-            "blocked": { "type": "integer", "minimum": 0 }
-          },
-          "additionalProperties": false
-        }
       },
       "additionalProperties": false
     },
