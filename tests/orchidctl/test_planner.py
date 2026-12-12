@@ -667,8 +667,8 @@ def test_stopping_the_loop_cancels_a_running_generation(rig: Rig, api: Client) -
     try:
         assert slow.started.wait(10)
     finally:
-        assert loop.stop(10)
-    assert loop.plan_executor().join_generation(10) and slow.cancelled
+        assert loop.stop(10)  # waits for the cancelled run as well, within the same grace
+    assert loop.plan_executor().join_generation(0) and slow.cancelled
     assert rig.plan()["status"] == "GENERATING"  # durable: a restart picks it up with the attempt it has left
     rig.tick(rig.loop(planner_for=mock_planner([DIAMOND])))
     assert rig.plan()["status"] == "DRAFT"
@@ -742,6 +742,86 @@ def test_validate_draft_matches_what_the_api_accepts(rig: Rig) -> None:
     document = rig.submission()
     result = validate_draft(PLAN_ID, {k: v for k, v in document.items() if k != "draft"}, DIAMOND, 1)
     assert result.ok and result.warnings  # independent b and c share notes/*: a warning, not an error
+
+
+def test_the_mirror_check_accepts_only_orchids_own_moves(rig: Rig, api: Client) -> None:
+    """A planner may not roll the integration branch back, jump it to a commit nobody integrated, or add a branch;
+    Orchid's own fast-forward to a commit it integrated during the run, and its per-task branches, are not counted."""
+
+    api.post("/v1/plans", rig.submission(with_draft=None))
+    project = rig.ctx.store.get_project(rig.plan()["project_id"])
+    mirror, base = project["repo_path"], rig.fixture.base_sha
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", mirror, *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    def commit(parent: str, message: str) -> str:
+        return git("commit-tree", "-p", parent, "-m", message, f"{base}^{{tree}}")
+
+    integrated = commit(base, "integrated earlier")
+    git("update-ref", "refs/heads/main", integrated)
+    rig.ctx.store.create_task("other-task", project["id"], "other", base, contract={}, max_retries=0)
+
+    def record(sha: str, previous: str) -> None:
+        rig.ctx.store.record_integration_result({
+            "id": f"int-{sha[:8]}", "task_id": "other-task", "candidate_sha": sha, "previous_default_sha": previous,
+            "integrated_sha": sha, "rebase_status": "not_needed", "tests_passed": True, "fast_forwarded": True,
+            "default_head_verified": True,
+        })
+
+    record(integrated, base)  # integrated before the run: not a licence to move main back to it later
+
+    class Planner:
+        def __init__(self, act) -> None:
+            self.act = act
+
+        def run(self, **kw: Any) -> PlannerRun:
+            self.act()
+            return PlannerRun(DIAMOND)
+
+    def attempt(act, revision: int) -> dict[str, Any]:
+        if revision > 1:
+            api.post(f"/v1/plans/{PLAN_ID}/actions", action("revise", revision - 1, key=f"r{revision}", notes="again"))
+        rig.tick(rig.loop(planner_for=lambda ctx, project_id: Planner(act)))
+        return rig.plan()
+
+    plan = attempt(lambda: git("update-ref", "refs/heads/main", base), 1)  # a roll-back to the original base
+    assert plan["status"] == "FAILED" and "mirror ref refs/heads/main changed" in plan["status_reason"], plan
+    git("update-ref", "refs/heads/main", integrated)
+    plan = attempt(lambda: git("update-ref", "refs/heads/injected", base), 2)  # a new branch
+    assert plan["status"] == "FAILED" and "mirror ref refs/heads/injected changed" in plan["status_reason"], plan
+    git("update-ref", "-d", "refs/heads/injected")
+    unrecorded = commit(integrated, "nobody integrated this")
+    plan = attempt(lambda: git("update-ref", "refs/heads/main", unrecorded), 3)  # a fast-forward nobody recorded
+    assert plan["status"] == "FAILED" and "refs/heads/main" in plan["status_reason"], plan
+    git("update-ref", "refs/heads/main", integrated)
+    plan = attempt(lambda: git("update-ref", "refs/heads/task/ghost-task/exec-1", base), 4)  # no such task
+    assert plan["status"] == "FAILED" and "refs/heads/task/ghost-task/exec-1" in plan["status_reason"], plan
+    git("update-ref", "-d", "refs/heads/task/ghost-task/exec-1")
+
+    def orchid_meanwhile() -> None:  # what the loop does while a plan is generated: integrate, work on task branches
+        later = commit(integrated, "integrated during the run")
+        git("update-ref", "refs/heads/main", later)
+        record(later, integrated)
+        git("update-ref", "refs/heads/task/other-task/exec-1", later)
+        git("update-ref", "refs/heads/agent/impl/other-task", base)
+
+    plan = attempt(orchid_meanwhile, 5)
+    assert plan["status"] == "DRAFT", plan
+
+
+def test_the_planner_tables_must_be_the_final_migration(rig: Rig) -> None:
+    from planner.store import PlanSchemaError, PlanStore
+
+    conn = rig.ctx.store._connect()
+    try:
+        conn.execute("ALTER TABLE plan_tasks DROP COLUMN hold_reason")
+        conn.commit()
+    finally:
+        conn.close()
+    rig.ctx.store._plan_schema_checked = False
+    with pytest.raises(PlanSchemaError, match="Rebuild the database"):
+        PlanStore(rig.ctx.store)
 
 
 def test_the_accept_step_validates_a_bare_mirror(rig: Rig, api: Client) -> None:

@@ -119,11 +119,21 @@ def test_the_plan_role_is_read_only_whatever_the_policy(tmp_path):
     assert not decide("file-read", paths=["../outside"]) and not decide("file-read", paths=[".git/config"])
     assert not decide("file-read") and not decide("file-change", paths=["src/x.py"])
     assert decide("command", ("git", "log", "--oneline", "-5")) and decide("command", ("git", "grep", "-n", "def"))
+    assert decide("command", ("git", "log", "-p", "main..HEAD", "--", "src/x.py"))
+    assert decide("command", ("git", "show", f"HEAD:{tmp_path / 'src'}".replace(str(tmp_path) + "/", "")))
+    assert decide("command", ("git", "diff", "HEAD~1", "--", str(tmp_path / "src")))
     assert decide("command", ("/bin/bash", "-lc", "git status"), inner=("git", "status"))
     for refused in (("git", "update-ref", "refs/heads/main", "x"), ("git", "commit", "-m", "x"),
                     ("git", "-C", "/elsewhere", "log"), ("git", "diff", "--output=/tmp/x"),
                     ("git", "grep", "-Ovim", "x"), ("git", "log", "--ext-diff"), ("rm", "-rf", "src"),
-                    ("python3", "-c", "print(1)"), ()):
+                    ("python3", "-c", "print(1)"), (),
+                    ("git", "diff", "--no-index", "/etc/passwd", "x"), ("git", "blame", "--contents=/etc/passwd", "x"),
+                    ("git", "blame", "--contents", "/etc/passwd", "x"), ("git", "grep", "-nf", "/etc/passwd"),
+                    ("git", "grep", "--file=/etc/passwd"), ("git", "ls-files", "--exclude-from=/etc/passwd"),
+                    ("git", "ls-files", "-X", "/etc/passwd"), ("git", "log", "--pathspec-from-file=/etc/passwd"),
+                    ("git", "blame", "--ignore-revs-file", "/etc/passwd", "x"), ("git", "rev-list", "--stdin"),
+                    ("git", "show", "HEAD", "--", "/etc/passwd"), ("git", "log", "--", "../outside"),
+                    ("git", "log", "--", "~/secret")):
         assert not decide("command", refused), refused
     assert not decide("mcp-tool")
     # the engine wires this gate, never the project's policy gate, for the plan binding

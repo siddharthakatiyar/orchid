@@ -18,6 +18,7 @@ transaction that checks its own precondition, so a step is never applied twice.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import threading
 from collections.abc import Callable, Mapping
@@ -33,6 +34,10 @@ from .model import DEPENDENCY_BLOCKED, DEPENDENCY_NOT_INTEGRATED, DraftCheck
 from .store import FAILED_STATES, PlanStore, rollup
 
 PlannerFor = Callable[[str], "GatewayPlanner | None"]
+# Orchid's own per-task branches in a mirror (git.worktree, supervisor.pull_request).
+_TASK_BRANCH = re.compile(
+    r"refs/heads/(?:agent/[^/]+/(?P<a>[^/]+)|(?:task|review|integration)/(?P<b>[^/]+)/[^/]+|orchid/(?P<c>[^/]+))"
+)
 _REASON_CHARS = 300
 # Plans whose tasks the executor still reconciles. A DONE plan is finished: it is left out of every pass.
 RECONCILED_STATUSES = ("APPROVED", "RUNNING", "BLOCKED")
@@ -121,8 +126,8 @@ class PlanExecutor:
                     plan_id, revision, max_attempts=MAX_GENERATION_ATTEMPTS)),
                 validate=lambda draft: self.validate(plan, draft, revision),
                 owner_notes=current["owner_notes"], previous_plan=previous, cancellation=job.token,
-                expected_ref_change=lambda ref, old, new: self._orchid_moved(plan["project_id"], new),
-                default_branch=project["default_branch"],
+                expected_ref_change=lambda ref, old, new, since: self._orchid_moved(project, ref, old, new, since),
+                orchid_branch=self._orchid_branch,
             )
         except Exception as error:  # reported by the collecting pass; the plan stays GENERATING
             job.error = f"{type(error).__name__}: {error}"
@@ -130,19 +135,40 @@ class PlanExecutor:
             job.finished.set()
             self.on_generation_done()
 
-    def _orchid_moved(self, project_id: str, new: str | None) -> bool:
-        """Whether the integration branch now points where Orchid itself put it: a task's integrated commit, or (a
-        branch created for the first task) a task's base."""
+    def _orchid_moved(self, project: Mapping[str, Any], ref: str, old: str | None, new: str | None,
+                      since: str) -> bool:
+        """Whether a branch move seen during a plan-role run is Orchid's own: only the integration branch, only a
+        fast-forward, and only to a commit Orchid recorded as integrated (a task of this project) after the run began.
+        Anything else (a roll-back, a jump to an older integrated commit, a new or deleted branch) is not."""
 
-        if not new:
+        if ref != f"refs/heads/{project['default_branch']}" or not old or not new:
             return False
-        for task in self.store.list_tasks(project_id=project_id):
-            if task["base_sha"] == new:
-                return True
-            result = self.store.get_integration_result(task["id"])
-            if result and result.get("integrated_sha") == new:
-                return True
-        return False
+        if not _is_ancestor(project["repo_path"], old, new):
+            return False
+        conn = self.store._connect()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM integration_results AS r JOIN tasks AS t ON t.id = r.task_id"
+                " WHERE t.project_id = ? AND r.integrated_sha = ? AND r.created_at >= ? LIMIT 1",
+                (project["id"], new, since),
+            ).fetchone()
+        finally:
+            conn.close()
+        return row is not None
+
+    def _orchid_branch(self, ref: str) -> bool:
+        """An Orchid per-task branch of an existing task (``agent/<domain>/<task>``, ``task|review|integration/<task>/
+        <execution>``, ``orchid/<task>`` for pull requests): moved by the supervisor, not compared."""
+
+        match = _TASK_BRANCH.fullmatch(ref)
+        if match is None:
+            return False
+        task_id = match.group("a") or match.group("b") or match.group("c")
+        conn = self.store._connect()
+        try:
+            return conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is not None
+        finally:
+            conn.close()
 
     def collect_generation(self) -> bool:
         """Apply a finished run's result (the loop thread). A cancelled run, or one whose plan moved on (rejected,

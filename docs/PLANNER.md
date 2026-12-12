@@ -55,17 +55,23 @@ The plan role is a read-only worker run through the normal provider gateway:
   under `ORCHID_HOME/worktrees/plans` and is removed after the run. Its refs, config and hooks are its own.
 - On the T3 engine the plan role's approvals go to a **read-only gate** (`ReadOnlyApprovalGate`), whatever the
   project's standing policy allows: file reads inside the clone (not `.git`/`.orchid`) and read-only `git`
-  subcommands (`status`, `log`, `show`, `diff`, `grep`, `ls-files`, ...; no global options, no `--output`, pager,
-  external diff or textconv) are accepted; every file change and every other command is declined.
+  subcommands (`status`, `log`, `show`, `diff`, `grep`, `ls-files`, ...) are accepted; every file change and every
+  other command is declined. A git command is refused with any global option, with an option that writes a file or
+  runs a program (`--output`, a pager, an external diff, textconv), with one that reads a file instead of the
+  repository (`--no-index`, `blame --contents`, `grep -f`/`--file`, `ls-files --exclude-from`/`-X`,
+  `--pathspec-from-file`, `--ignore-revs-file`, `--stdin`), or with a path argument outside the clone (absolute,
+  `~`, or climbing out with `..`).
 - The context packet carries `plan_request`: the objective, `max_nodes`, the `plan_draft` JSON Schema, sizes, a summary
   of the task defaults, owner notes, the previous draft, and on a retry the validation errors.
 - The worker reports `worker_output` with role `plan`. It must have no commits and no changed files, and
   `head_sha == input_sha`. The draft goes in the new `plan` field. A run that moves HEAD or leaves changes in the
-  clone fails the plan. So does any change to the mirror itself: its `HEAD`, `config`, `hooks/`, tags and the
-  integration branch are fingerprinted before the run (`for-each-ref`, which reads loose and packed refs) and compared
-  after it. Orchid keeps working on the mirror meanwhile, so a move of the integration branch to a commit Orchid
-  recorded (a task's integrated commit or base) is not counted; task branches, checkpoints and fetched refs are not
-  compared.
+  clone fails the plan. So does any change to the mirror itself: its `HEAD`, `config`, `hooks/`, every tag and every
+  branch are fingerprinted before the run (`for-each-ref`, which reads loose and packed refs) and compared after it.
+  Orchid keeps working on the mirror meanwhile, so two kinds of change are its own and not counted: Orchid's
+  per-task branches of existing tasks (`agent/<domain>/<task>`, `task|review|integration/<task>/<execution>`,
+  `orchid/<task>`), and a **fast-forward** of the integration branch to a commit Orchid recorded as integrated, for a
+  task of the project, **during the run**. A roll-back, a jump to an older integrated commit, any other new, moved or
+  deleted branch or tag fails the plan.
 - The draft is validated: against the `plan_draft` schema, then the graph checks below, then each node's derived
   `task_submission` against the Execution API schema. An invalid draft is retried **once** with the errors listed. A
   second invalid draft, or a provider failure, makes the plan `FAILED` with a clear `status_reason`.
@@ -210,6 +216,8 @@ actor?, payload: {plan_id, revision, from, to, reason?, counts?}}`. No `task_id`
 
 **`task.plan`** (new optional field on `task`): `{plan_id, node_id, revision, depends_on[], held?, hold_reason?}`, set
 on a plan's child tasks. `depends_on` lists task ids; `revision` is the plan revision.
+A v1 client reads a task's hold from here (or from the plan's nodes) by polling: a hold has no event on the v1 feed
+(see Limits).
 
 ## CLI
 
@@ -237,7 +245,15 @@ action exits 4.
 - Plans and nodes are capped at 12 nodes and 20 scope entries per node.
 - The planner's T3 thread is not tracked by remote-run recovery. A crash mid-generation fails the plan (see above)
   rather than reattaching to the thread.
-- The mirror comparison after generation covers `HEAD`, `config`, `hooks/`, tags and the integration branch. Task
-  branches, checkpoint refs and fetched refs, which Orchid itself changes while a plan is generated, are not compared;
-  a planner creating one could at worst make a later task fail to start, not change integrated work.
+- The mirror comparison after generation does not cover checkpoint refs (`refs/orchid/*`), fetched refs
+  (`refs/remotes/*`) or Orchid's per-task branches, which Orchid itself changes while a plan is generated; a planner
+  touching one could at worst make a later task fail to start, not change integrated work.
+- `stop` cancels a running plan-role run and waits for it within the same grace period as the task in flight.
+- **Holds have no v1 event.** A held task stays DRAFT, so the plain v1 feed shows nothing when a hold starts, changes
+  or ends. A v1 client learns of it by polling `GET /v1/tasks/{id}` (`task.plan.held`, `task.plan.hold_reason`) or
+  `GET /v1/plans/{id}` (each node's `held` and `hold_reason`; the plan's `status_reason`), or by following
+  `GET /v1/events?plan_id=P`, where the plan's `plan_status_changed` events show the plan becoming BLOCKED.
+- Migration 0009 changed in place before release. A database migrated by an early build of the planner branch lacks
+  `plan_tasks.released_at`/`hold_reason`; the planner refuses it (`PlanSchemaError`: rebuild the database, i.e. move
+  it aside and run `orchidctl init`) rather than fail later.
 - A plan-role run cancelled by a stop keeps the attempt it used; after a restart the plan gets what is left of its two.

@@ -72,9 +72,40 @@ def rollup(tasks: Sequence[Mapping[str, Any]]) -> tuple[str, dict[str, int], Map
     return "RUNNING", counts, None
 
 
+class PlanSchemaError(RuntimeError):
+    """The database's planner tables predate the final migration 0009 (a development build of the planner)."""
+
+
+# Columns migration 0009 must have created. 0009 changed in place while the planner was unreleased: a database migrated
+# by an early build of the branch has the tables without these, and no later migration adds them.
+_REQUIRED_COLUMNS = {"plan_tasks": {"released_at", "hold_reason"}}
+
+
+def check_schema(store: StateStore) -> None:
+    """Refuse, with a clear message, a database whose planner tables are not the final migration 0009's. Checked once
+    per ``StateStore``; a database without the planner tables at all is left to the ordinary migration check."""
+
+    if getattr(store, "_plan_schema_checked", False):
+        return
+    conn = store._connect()
+    try:
+        for table, required in _REQUIRED_COLUMNS.items():
+            columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if columns and not required <= columns:
+                raise PlanSchemaError(
+                    f"table {table} lacks {', '.join(sorted(required - columns))}: this database was migrated by a "
+                    "pre-release build of the planner (migration 0009 changed before release). Rebuild the database: "
+                    "move it aside and run `orchidctl init`"
+                )
+    finally:
+        conn.close()
+    store._plan_schema_checked = True  # type: ignore[attr-defined]
+
+
 class PlanStore:
     def __init__(self, store: StateStore) -> None:
         self.store = store
+        check_schema(store)
 
     # --- reads ------------------------------------------------------------------------------------------------
 
@@ -528,4 +559,4 @@ class PlanStore:
         return self.store._write(operation)
 
 
-__all__ = ["FAILED_STATES", "PlanNotFound", "PlanStore", "rollup"]
+__all__ = ["FAILED_STATES", "PlanNotFound", "PlanSchemaError", "PlanStore", "check_schema", "rollup"]

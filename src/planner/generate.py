@@ -14,6 +14,7 @@ import hashlib
 import shutil
 import subprocess
 import uuid
+from datetime import UTC, datetime
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,22 +56,26 @@ class ReadOnlyCheckout:
     it reaches the mirror. The clone is ``--shared`` (it reads the mirror's objects through ``objects/info/alternates``
     and never writes them; no hard links a planner could write through), detached at the base, with no remote. Defence in depth: the mirror's refs (``for-each-ref``, which reads loose and packed refs, and ``HEAD``),
     its ``config`` and its ``hooks/`` are fingerprinted before the run and compared after it (``mirror_changes``).
-    Orchid itself keeps working on the mirror while a plan is generated (task branches, checkpoints, fetches, another
-    task's integration), so the comparison covers what integrity rests on: ``HEAD``, ``config``, ``hooks/``, every tag
-    and the integration branch ``refs/heads/<default_branch>``, whose moves are accepted only when
-    ``expected_ref_change(ref, old, new)`` recognises them as Orchid's own (an integrated commit it recorded)."""
+    Orchid itself keeps working on the mirror while a plan is generated (its per-task branches, checkpoints, fetches,
+    another task's integration), so the comparison covers ``HEAD``, ``config``, ``hooks/``, every tag and every branch
+    (``refs/heads/*``) except the ones ``orchid_branch(ref)`` names as Orchid's own per-task branches. A branch that
+    moved counts as Orchid's own only when ``expected_ref_change(ref, old, new, since)`` says so: for the integration
+    branch, a fast-forward to a commit Orchid recorded as integrated during the run (``since`` is when it started).
+    Checkpoint refs (``refs/orchid/*``) and fetched refs (``refs/remotes/*``) are not compared."""
 
     def __init__(self, repository: Path, path: Path, base_sha: str,
-                 expected_ref_change: Callable[[str, str | None, str | None], bool] | None = None,
-                 default_branch: str | None = None) -> None:
+                 expected_ref_change: Callable[[str, str | None, str | None, str], bool] | None = None,
+                 orchid_branch: Callable[[str], bool] | None = None) -> None:
         self.repository, self.path, self.base_sha = Path(repository), Path(path), base_sha
-        self.expected_ref_change = expected_ref_change or (lambda ref, old, new: False)
-        self.protected = {f"refs/heads/{default_branch}"} if default_branch else set()
+        self.expected_ref_change = expected_ref_change or (lambda ref, old, new, since: False)
+        self.orchid_branch = orchid_branch or (lambda ref: False)
+        self.started_at = ""
         self._before: dict[str, Any] = {}
 
     def __enter__(self) -> "ReadOnlyCheckout":
         self._remove()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.started_at = datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
         self._before = mirror_fingerprint(self.repository)
         cloned = subprocess.run(
             ["git", "clone", "--quiet", "--no-checkout", "--shared", "--",
@@ -117,10 +122,10 @@ class ReadOnlyCheckout:
                 problems.append(f"mirror {key} changed")
         before_refs, after_refs = self._before.get("refs", {}), after.get("refs", {})
         for ref in sorted(set(before_refs) | set(after_refs)):
-            if ref not in self.protected and not ref.startswith("refs/tags/"):
+            if not ref.startswith(("refs/heads/", "refs/tags/")) or self.orchid_branch(ref):
                 continue
             old, new = before_refs.get(ref), after_refs.get(ref)
-            if old != new and not self.expected_ref_change(ref, old, new):
+            if old != new and not self.expected_ref_change(ref, old, new, self.started_at):
                 problems.append(f"mirror ref {ref} changed ({(old or 'none')[:12]} -> {(new or 'none')[:12]})")
         return problems
 
@@ -260,8 +265,8 @@ def generate(
     begin_attempt: Callable[[], int | None], validate: Callable[[Any], DraftCheck],
     owner_notes: str | None, previous_plan: Mapping[str, Any] | None,
     cancellation: CancellationToken | None = None,
-    expected_ref_change: Callable[[str, str | None, str | None], bool] | None = None,
-    default_branch: str | None = None,
+    expected_ref_change: Callable[[str, str | None, str | None, str], bool] | None = None,
+    orchid_branch: Callable[[str], bool] | None = None,
 ) -> GenerationOutcome | None:
     """Run the plan role until a draft validates (at most ``MAX_GENERATION_ATTEMPTS`` runs, counted durably by
     ``begin_attempt``). ``None`` when no run was due (the revision moved on); otherwise the draft or the failure."""
@@ -277,7 +282,7 @@ def generate(
         path = checkout_root / f"{plan['plan_id']}-r{revision}"
         try:
             with ReadOnlyCheckout(repository, path, plan["base_sha"], expected_ref_change,
-                                  default_branch) as checkout:
+                                  orchid_branch) as checkout:
                 request = plan_request(plan, revision=revision, attempt=attempt, owner_notes=owner_notes,
                                        previous_plan=previous_plan, validation_errors=errors)
                 run = planner.run(plan=plan, revision=revision, attempt=attempt, checkout=checkout.path,

@@ -372,19 +372,24 @@ class SupervisorLoop:
                 self._wake.wait(self.interval)
 
     def stop(self, grace_seconds: float = 30.0) -> bool:
-        """Stop picking up work and wait up to ``grace_seconds`` for the task in flight. True if the loop exited.
+        """Stop picking up work and wait up to ``grace_seconds`` for the task in flight and a plan-role run (cancelled).
+        True if both ended.
 
         A task still running after the grace period is left as it is: its state is durable, nothing is cancelled, and
         the next start resumes it through recovery."""
 
+        deadline = time.monotonic() + grace_seconds
         self._stop.set()
         self._wake.set()
         if self._executor is not None:
             self._executor.cancel_generation()  # a plan-role run stops too; its plan stays GENERATING for the restart
-        if self._thread is None:
-            return True
-        self._thread.join(grace_seconds)
-        return not self._thread.is_alive()
+        exited = True
+        if self._thread is not None:
+            self._thread.join(grace_seconds)
+            exited = not self._thread.is_alive()
+        if self._executor is not None:  # the plan-role run gets what is left of the same grace period
+            exited = self._executor.join_generation(max(0.0, deadline - time.monotonic())) and exited
+        return exited
 
 
 def wait_streak(events: list[Mapping[str, Any]]) -> tuple[int, datetime | None]:
