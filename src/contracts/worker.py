@@ -21,6 +21,9 @@ from .review_report import ReviewReportPathError, validate_review_report_path
 
 CONTRACT_VERSION = "1"
 WORKER_OUTPUT_SCHEMA = "worker_output/v1"
+# ``plan`` (additive, docs/PLANNER.md): a read-only run whose report carries a ``plan`` object (``plan.v1.json``
+# ``plan_draft``); it changes nothing in the repository.
+WORKER_ROLES = frozenset({"implement", "revise", "review", "plan"})
 
 
 class ContractValidationError(ValueError):
@@ -102,10 +105,13 @@ class WorkerInput:
             raise ContractValidationError("timeout_seconds must be positive and maximum_attempts >= 1")
         if self.output_schema != WORKER_OUTPUT_SCHEMA:
             raise ContractValidationError("unsupported worker output schema")
-        if self.role not in {"implement", "revise", "review"}:
-            raise ContractValidationError("worker role must be implement, revise, or review")
+        if self.role not in WORKER_ROLES:
+            raise ContractValidationError("worker role must be implement, revise, review, or plan")
         if self.role == "review" and not self.candidate_sha:
             raise ContractValidationError("review worker input requires candidate_sha")
+        if self.role == "plan" and not self.input_sha:
+            # The planner (docs/PLANNER.md) reads a checkout of the plan's base and writes nothing.
+            raise ContractValidationError("plan worker input requires input_sha")
 
     @property
     def task_id(self) -> str:
@@ -194,6 +200,9 @@ class WorkerOutput:
     # Optional, additive (docs/SCOPE_AMENDMENTS.md): ``{"paths": [...], "reason": "..."}``, a request to add paths to the
     # task's ``owned_files``. A request, never a grant: the supervisor decides (policy or owner) and records it.
     scope_amendment: Mapping[str, Any] | None = None
+    # Optional, additive (docs/PLANNER.md): the ``plan`` role's plan, validated by the planner against
+    # ``contracts/plan.v1.json``. Absent for every other role.
+    plan: Mapping[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         def plain(value: Any) -> Any:
@@ -213,6 +222,8 @@ class WorkerOutput:
         }
         if self.scope_amendment is not None:  # absent when unused, so existing reports and their hashes do not change
             document["scope_amendment"] = plain(self.scope_amendment)
+        if self.plan is not None:  # likewise absent for every role but ``plan``
+            document["plan"] = plain(self.plan)
         return document
 
 
@@ -230,7 +241,7 @@ def validate_worker_output(payload: Mapping[str, Any], request: ProviderRequest 
         raise ContractValidationError("unsupported worker output contract version or schema")
     if payload["status"] not in {"completed", "blocked", "failed"}:
         raise ContractValidationError("worker output has an unknown status")
-    if payload["role"] not in {"implement", "revise", "review"}:
+    if payload["role"] not in WORKER_ROLES:
         raise ContractValidationError("worker output has an unknown role")
     if not isinstance(payload["summary"], str) or not payload["summary"].strip():
         raise ContractValidationError("worker output summary must be non-empty")
@@ -259,6 +270,20 @@ def validate_worker_output(payload: Mapping[str, Any], request: ProviderRequest 
     amendment = _validate_scope_amendment(payload.get("scope_amendment"), payload["role"])
     if request and payload["role"] == "review" and payload["head_sha"] != request.worker.candidate_sha:
         raise ContractValidationError("review output head_sha must match candidate_sha")
+    plan = payload.get("plan")
+    if payload["role"] == "plan":
+        # Read-only: no commit, no changed file, the head is the input; the plan itself is checked by the planner.
+        if payload["commit_shas"] or payload["changed_files"]:
+            raise ContractValidationError("plan output must not report commits or changed files")
+        if payload["status"] == "completed":
+            if payload["head_sha"] != payload["input_sha"]:
+                raise ContractValidationError("plan output head_sha must equal input_sha")
+            if not isinstance(plan, Mapping):
+                raise ContractValidationError("completed plan output requires a plan object")
+        elif plan is not None and not isinstance(plan, Mapping):
+            raise ContractValidationError("plan output plan must be an object")
+    elif plan is not None:
+        raise ContractValidationError("plan is permitted only in plan output")
     return WorkerOutput(
         execution_id=payload["execution_id"], task_id=payload["task_id"], role=payload["role"], status=payload["status"], summary=payload["summary"],
         files_changed=tuple(payload["changed_files"]), commands_executed=tuple(payload.get("commands_executed", [])), test_results=tuple(payload["tests_claimed"]),
@@ -267,6 +292,7 @@ def validate_worker_output(payload: Mapping[str, Any], request: ProviderRequest 
         commit_shas=tuple(payload.get("commit_shas", [])), requirements_addressed=tuple(payload.get("requirements_addressed", [])), findings=tuple(payload.get("findings", [])),
         blockers=tuple(payload.get("blockers", [])), open_questions=tuple(payload.get("open_questions", [])),
         scope_amendment=amendment,
+        plan=_frozen(dict(plan)) if isinstance(plan, Mapping) else None,
     )
 
 

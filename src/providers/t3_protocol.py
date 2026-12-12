@@ -316,7 +316,7 @@ def worker_output_json_schema() -> dict[str, Any]:
             "schema": {"const": "worker_output/v1"},
             "execution_id": {"type": "string"},
             "task_id": {"type": "string"},
-            "role": {"enum": ["implement", "revise", "review"]},
+            "role": {"enum": ["implement", "revise", "review", "plan"]},
             "status": {"enum": ["completed", "blocked", "failed"]},
             "summary": {"type": "string", "minLength": 1},
             "input_sha": sha,
@@ -328,6 +328,9 @@ def worker_output_json_schema() -> dict[str, Any]:
             "findings": objects,
             "blockers": strings,
             "open_questions": strings,
+            # Optional, ``plan`` role only: the plan (contracts/plan.v1.json ``plan_draft``; docs/PLANNER.md). The planner
+            # validates it strictly; this only makes T3 reject a non-object early.
+            "plan": {"type": "object"},
             # Optional: ask to add paths to owned_files (docs/SCOPE_AMENDMENTS.md). A request, never a grant.
             "scope_amendment": {
                 "type": "object",

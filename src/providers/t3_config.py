@@ -81,7 +81,8 @@ _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 DEFAULT_TOKEN_ENV = "ORCHID_T3_TOKEN"
 KNOWN_APPROVAL_MODES = ("approval-required", "auto-accept-edits", "auto", "full-access")
-ROLE_NAMES = ("implementation", "review")
+# ``plan`` (optional): the planner role, a read-only run that writes a plan (docs/PLANNER.md).
+ROLE_NAMES = ("implementation", "review", "plan")
 _REVIEW_KEYS = frozenset({"instance_id", "model", "candidates", "same_model_last_resort"})
 _IMPLEMENTATION_KEYS = frozenset({"candidates", "allow_switch"})
 _IMPLEMENTER_KEYS = frozenset({"instance_id", "model", "prior", "risk", "size"})
@@ -213,7 +214,7 @@ def t3_availability_key(instance_id: str, model: str) -> tuple[str, str]:
 
 @dataclass(frozen=True)
 class T3RoleBinding:
-    """Which declared instance and model serve one Orchid role (``implementation`` or ``review``)."""
+    """Which declared instance and model serve one Orchid role (``implementation``, ``review`` or ``plan``)."""
 
     role: str
     instance_id: str

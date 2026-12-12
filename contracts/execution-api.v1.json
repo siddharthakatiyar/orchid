@@ -537,6 +537,20 @@
             "additionalProperties": false
           }
         },
+        "plan": {
+          "type": "object",
+          "description": "Present when the task belongs to a plan (docs/PLANNER.md). Optional, additive.",
+          "required": ["plan_id", "node_id", "revision"],
+          "properties": {
+            "plan_id": { "type": "string", "pattern": "^plan-[A-Za-z0-9][A-Za-z0-9._-]{0,90}$" },
+            "node_id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+            "revision": { "type": "integer", "minimum": 1 },
+            "depends_on": { "type": "array", "items": { "$ref": "#/$defs/task_id" } },
+            "held": { "type": "boolean", "description": "DRAFT and not yet released by the plan executor: a dependency is not DONE." },
+            "hold_reason": { "type": "string", "description": "Why a held task cannot be released yet (`dependency_blocked: ...`, `dependency_not_integrated: ...`)." }
+          },
+          "additionalProperties": false
+        },
         "cost": {
           "type": "object",
           "required": ["usd"],

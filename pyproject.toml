@@ -31,7 +31,7 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = [
     "src/bench", "src/config", "src/contracts", "src/execution", "src/git", "src/host",
-    "src/orchidctl", "src/policy", "src/providers", "src/state", "src/supervisor", "src/tmux",
+    "src/orchidctl", "src/planner", "src/policy", "src/providers", "src/state", "src/supervisor", "src/tmux",
 ]
 
 [tool.uv]

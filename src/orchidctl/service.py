@@ -499,6 +499,16 @@ def task_document(ctx: Context, task_id: str) -> dict[str, Any]:
     gates = _gates(ctx, task_id)
     if gates:
         document["gates"] = gates
+    plan = task["contract"].get("plan")
+    if isinstance(plan, Mapping):  # a task of an approved plan (docs/PLANNER.md)
+        from planner.store import PlanStore
+
+        link = PlanStore(ctx.store).task_link(task_id) or {}
+        document["plan"] = {"plan_id": plan["plan_id"], "node_id": plan["node_id"], "revision": plan["revision"],
+                            "depends_on": list(task["dependencies"]),
+                            "held": task["state"] == TaskState.DRAFT.value and not link.get("released_at")}
+        if document["plan"]["held"] and link.get("hold_reason"):
+            document["plan"]["hold_reason"] = link["hold_reason"]
     return document
 
 
@@ -696,6 +706,16 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
     elif kind == "review_recorded":
         contract_type = "gate_result"
         payload = {"gate": "review", "status": _REVIEW_STATUS.get(details.get("verdict", ""), "blocked")}
+    elif kind == "plan_status_changed" and event["task_id"] is None:
+        # A plan's own event (docs/PLANNER.md): no task, a ``plan_id`` instead.
+        payload = {key: details[key] for key in ("plan_id", "revision", "from", "to", "reason", "counts") if key in details}
+        if not isinstance(payload.get("plan_id"), str) or not isinstance(payload.get("to"), str):
+            return None
+        return {
+            "sequence": event["sequence"], "id": event["id"], "type": "plan_status_changed",
+            "plan_id": payload["plan_id"], "timestamp": event["created_at"],
+            "actor": _ACTOR_MAP.get(event["actor"], "system"), "payload": payload,
+        }
     else:
         return None
     return {
@@ -730,14 +750,27 @@ EVENT_PAGE_MAX_LIMIT = 1000
 
 
 def global_event_page(
-    ctx: Context, since: int = 0, *, task_id: str | None = None, limit: int = EVENT_PAGE_DEFAULT_LIMIT
+    ctx: Context, since: int = 0, *, task_id: str | None = None, limit: int = EVENT_PAGE_DEFAULT_LIMIT,
+    plan_id: str | None = None, include_plans: bool = False,
 ) -> dict[str, Any]:
     """The ``event_page`` document for ``GET /v1/events?since=<cursor>``: the ordered log across all tasks.
 
     The cursor is the durable event sequence (a single total order). At most ``limit`` raw events are
     scanned per page, so ``next_cursor`` advances past events that have no contract form as well.
+
+    Plans (docs/PLANNER.md) are opt-in, so the v1 feed keeps its shape (every event has a ``task_id``): ``plan_id``
+    narrows the page to one plan's events and its tasks' events, and ``include_plans`` (``?include=plans``) adds every
+    plan's ``plan_status_changed`` events to the unfiltered feed. Either returns a ``plan_event_page`` (plan.v1).
     """
 
+    if plan_id is not None:
+        if task_id is not None or include_plans:
+            raise CliError("invalid_query", "plan_id excludes task_id and include=plans", EXIT_INVALID)
+        from .plans import plan_event_page
+
+        return plan_event_page(ctx, plan_id, since, limit=limit)
+    if include_plans and task_id is not None:
+        raise CliError("invalid_query", "include=plans applies to the unfiltered feed only", EXIT_INVALID)
     if not 1 <= limit <= EVENT_PAGE_MAX_LIMIT:
         raise CliError("invalid_limit", f"limit must be between 1 and {EVENT_PAGE_MAX_LIMIT}", EXIT_INVALID)
     if task_id is not None:
@@ -756,10 +789,11 @@ def global_event_page(
                 _find_task(ctx, raw["task_id"]) or {"contract": {}}
             )["contract"].get("execution_api", {}).get("revision", 1)
         converted = _contract_event(ctx, raw, revision)
-        if converted is not None:
+        if converted is not None and (include_plans or "task_id" in converted):
             events.append(converted)
     cursor = str(last) if scanned or since else None
-    return {"schema_version": schema.SCHEMA_VERSION, "kind": "event_page", "next_cursor": cursor, "events": events}
+    kind = "plan_event_page" if include_plans else "event_page"
+    return {"schema_version": schema.SCHEMA_VERSION, "kind": kind, "next_cursor": cursor, "events": events}
 
 
 def is_terminal(ctx: Context, task_id: str) -> bool:

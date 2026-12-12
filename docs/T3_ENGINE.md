@@ -68,6 +68,11 @@ Code: `src/providers/t3_adapter.py` (engine), `t3_client.py` (WebSocket client),
    candidates = [{ instance_id = "codex", model = "gpt-5-codex" }]
    same_model_last_resort = true      # default; false = never review on the implementer's model
 
+   # Optional: the read-only planner (docs/PLANNER.md). Without it, plans wait in GENERATING.
+   # [t3.roles.plan]
+   # instance_id = "claudeAgent"
+   # model = "claude-sonnet-5-5"
+
    # Optional: Orchid project id -> T3 project id (others use project_id).
    [t3.project_ids]
    "acme-api" = "<T3 project id for acme-api>"

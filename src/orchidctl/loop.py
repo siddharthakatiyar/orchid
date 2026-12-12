@@ -30,6 +30,8 @@ from . import service
 from .service import Context
 
 OptionsFor = Callable[[Context, str], Mapping[str, Any]]
+# The plan role for a project (docs/PLANNER.md): a ``planner.generate.GatewayPlanner``, or ``None`` when the loop has none.
+PlannerFor = Callable[[Context, str], Any]
 
 # States a supervisor advances on its own. PROVIDER_WAIT and RETRYABLE are woken by this loop's reconcile steps
 # (below) and become READY; BLOCKED, ESCALATED and the terminal states need intake (a human) to move.
@@ -85,6 +87,10 @@ class SupervisorLoop:
     # Confirms remote workers (T3 threads) stopped during start-up recovery; ``None`` blocks tasks with one.
     remote_run_prober: Callable[[Mapping[str, Any]], bool] | None = None
     max_context_build_attempts: int = MAX_CONTEXT_BUILD_ATTEMPTS
+    # The plan role (docs/PLANNER.md). Without one, plans written by hand still execute; a plan waiting for a generated
+    # draft stays GENERATING until a loop with a planner runs.
+    planner_for: PlannerFor | None = None
+    _executor: Any = field(default=None, init=False)
     _reconciler: ProviderWaitReconciler | None = field(default=None, init=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
     _wake: threading.Event = field(default_factory=threading.Event, init=False)
@@ -111,6 +117,10 @@ class SupervisorLoop:
             has_retry = not paused and any(r["status"] == "pending" for r in store.list_retries(task_id))
             # A scope amendment waiting for the owner is not work: nothing to run until an answer is queued.
             waiting = task["state"] == TaskState.SELF_TEST.value and store.awaiting_owner_amendment(task_id)
+            # A plan's task in DRAFT is held until the plan executor releases it (its dependencies are DONE); the
+            # supervisor then accepts it like any DRAFT task. Decided from the row itself: the task carries ``plan`` in
+            # its contract from the transaction that created it, so a task approved mid-pass is never driven early.
+            waiting = waiting or (task["state"] == TaskState.DRAFT.value and self._held(task))
             driven = task["state"] in DRIVEN_STATES and not paused and not waiting
             if driven or has_cancel or has_revision or has_retry:
                 work.append(task)
@@ -124,6 +134,7 @@ class SupervisorLoop:
         driven = 0
         self._progress = False
         self.reconcile_waits()
+        self.reconcile_plans()
         for task in self.pending():
             if self._stop.is_set():
                 break
@@ -167,6 +178,49 @@ class SupervisorLoop:
                 self._auto_retry(task)
         except Exception as error:  # reading or writing the store failed; the next pass tries again
             self.log(f"orchid loop: wait reconcile failed: {type(error).__name__}: {error}")
+
+    # --- plans: generation, release, dependency blocks, roll-up (docs/PLANNER.md) ----------------------------
+
+    def _held(self, task: Mapping[str, Any]) -> bool:
+        if not isinstance(task.get("contract"), Mapping) or "plan" not in task["contract"]:
+            return False
+        from planner.store import PlanStore
+
+        return not PlanStore(self.ctx.store).is_released(task["id"])
+
+    def plan_executor(self) -> Any:
+        if self._executor is None:
+            from planner.executor import PlanExecutor
+
+            from .plans import executor_validate
+
+            self._executor = PlanExecutor(
+                self.ctx.store, checkout_root=Path(self.ctx.root) / "worktrees" / "plans", validate=executor_validate,
+                log=self.log, on_generation_done=self.wake,
+            )
+        return self._executor
+
+    def reconcile_plans(self) -> None:
+        """Release, hold and roll up approved plans; start the plan role for a GENERATING one and collect a finished
+        run. Never raises, never waits for a plan-role run (it has its own thread, one plan at a time).
+
+        Under STOPPED nothing moves; under PAUSED the bookkeeping continues and a finished run is collected, but no new
+        plan-role run (a model call) starts."""
+
+        try:
+            mode = self.ctx.store.get_control_mode()["mode"]
+            if mode == "STOPPED":
+                return
+            executor = self.plan_executor()
+            changed = executor.tick()
+            planner_for = self.planner_for
+            changed |= executor.generate_pending(
+                (lambda project_id: planner_for(self.ctx, project_id)) if planner_for is not None else None,
+                start=mode == "RUNNING" and not self._stop.is_set(),
+            )
+            self._progress = self._progress or changed
+        except Exception as error:  # the next pass tries again
+            self.log(f"orchid loop: plan reconcile failed: {type(error).__name__}: {error}")
 
     def _provider_reconciler(self) -> ProviderWaitReconciler:
         if self._reconciler is None:
@@ -318,17 +372,24 @@ class SupervisorLoop:
                 self._wake.wait(self.interval)
 
     def stop(self, grace_seconds: float = 30.0) -> bool:
-        """Stop picking up work and wait up to ``grace_seconds`` for the task in flight. True if the loop exited.
+        """Stop picking up work and wait up to ``grace_seconds`` for the task in flight and a plan-role run (cancelled).
+        True if both ended.
 
         A task still running after the grace period is left as it is: its state is durable, nothing is cancelled, and
         the next start resumes it through recovery."""
 
+        deadline = time.monotonic() + grace_seconds
         self._stop.set()
         self._wake.set()
-        if self._thread is None:
-            return True
-        self._thread.join(grace_seconds)
-        return not self._thread.is_alive()
+        if self._executor is not None:
+            self._executor.cancel_generation()  # a plan-role run stops too; its plan stays GENERATING for the restart
+        exited = True
+        if self._thread is not None:
+            self._thread.join(grace_seconds)
+            exited = not self._thread.is_alive()
+        if self._executor is not None:  # the plan-role run gets what is left of the same grace period
+            exited = self._executor.join_generation(max(0.0, deadline - time.monotonic())) and exited
+        return exited
 
 
 def wait_streak(events: list[Mapping[str, Any]]) -> tuple[int, datetime | None]:
