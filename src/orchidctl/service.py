@@ -624,10 +624,11 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
         else:
             contract_type = "state_changed"
             payload = {"from": event["from_state"], "to": target, "reason": reason}
-    elif kind in {"revision_requested", "task_paused", "task_resumed", "cancel_requested", "cancel_refused",
-                  "retry_requested", "retry_refused"} and event["to_state"]:
+    elif kind in {"revision_requested", "revision_refused", "task_paused", "task_resumed", "cancel_requested",
+                  "cancel_refused", "retry_requested", "retry_refused"} and event["to_state"]:
         contract_type = "state_changed"
-        label = {"revision_requested": "revision requested", "task_paused": "task paused", "task_resumed": "task resumed",
+        label = {"revision_requested": "revision requested", "revision_refused": "revision refused",
+                 "task_paused": "task paused", "task_resumed": "task resumed",
                  "cancel_requested": "cancel requested", "cancel_refused": "cancel refused",
                  "retry_requested": "retry requested", "retry_refused": "retry refused"}[kind]
         payload = {"from": event["to_state"], "to": event["to_state"],

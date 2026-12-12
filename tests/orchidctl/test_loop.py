@@ -179,10 +179,88 @@ def test_a_revision_queued_before_the_high_risk_gate_is_not_applied(rig: Rig, ap
         "INSERT INTO task_revisions(task_id, idempotency_key, feedback, feedback_sha256, requested_from_state,"
         " requested_by, requested_at) VALUES (?, 'old', 'status?', 'x', 'BLOCKED', 'operator', '2026-01-01T00:00:00Z')",
         (TASK,)))
+    assert loop.pending() == []
     assert rig.ctx.store.begin_revision(TASK) is None
+    assert [r["status"] for r in rig.ctx.store.list_revisions(TASK)] == ["refused"]
     loop.tick()
     task = rig.ctx.store.get_task(TASK)
     assert task["state"] == "BLOCKED" and task["state_reason"] == "high_risk_requires_human" and task["attempts"] == []
+
+
+def test_a_revision_queued_before_a_task_reaches_the_high_risk_gate_is_refused_not_run_later(
+        rig: Rig, api: Client, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contracts import ContractValidationError
+    from supervisor import supervisor as supervisor_module
+
+    real = supervisor_module.validate_task_repository
+    failures = [1]
+
+    def flaky(task: Any) -> None:
+        if failures[0]:
+            failures[0] -= 1
+            raise ContractValidationError("task base_sha is not reachable from the default branch")
+        real(task)
+
+    monkeypatch.setattr(supervisor_module, "validate_task_repository", flaky)
+    document = rig.submission()
+    document["task"]["risk"] = "high_risk"
+    api.post("/v1/tasks", document)
+    loop = _loop(rig)
+    loop.tick()
+    assert rig.ctx.store.get_task(TASK)["state_reason"].startswith("repository_check_failed: ")
+
+    status, retried = api.post(f"/v1/tasks/{TASK}/actions", _action("retry", "r-1"))
+    assert status == 200 and retried["status"] == "pending"
+    status, queued = api.post(f"/v1/tasks/{TASK}/actions", _action("revise", "v-1", feedback="fixed the branch"))
+    assert status == 200 and queued["accepted"] is True
+
+    loop.tick()
+    task = rig.ctx.store.get_task(TASK)
+    assert task["state"] == "BLOCKED" and task["state_reason"] == "high_risk_requires_human" and task["attempts"] == []
+    refusal = "the task is blocked with high_risk_requires_human: approve it with retry before revising"
+    [revision] = rig.ctx.store.list_revisions(TASK)
+    assert revision["status"] == "refused" and revision["refused_reason"] == refusal
+    assert revision["attempt_number"] is None and revision["refused_at"]
+    [event] = [e for e in rig.ctx.store.list_events(task_id=TASK) if e["event_type"] == "revision_refused"]
+    assert (event["from_state"], event["to_state"]) == ("BLOCKED", "BLOCKED")
+    assert event["details"] == {"revision_id": revision["id"], "reason": refusal}
+    assert loop.pending() == [] and loop.tick() == 0
+
+    status, page = api.get(f"/v1/events?task_id={TASK}")
+    assert_valid(page, "event_page")
+    assert {"from": "BLOCKED", "to": "BLOCKED", "reason": f"revision refused: {refusal}"} in [
+        e["payload"] for e in page["events"] if e["type"] == "state_changed"]
+
+    status, replay = api.post(f"/v1/tasks/{TASK}/actions", _action("revise", "v-1", feedback="fixed the branch"))
+    assert replay["accepted"] is False and replay["reason"] == refusal
+    assert_valid(replay, "action_result")
+
+    status, approved = api.post(f"/v1/tasks/{TASK}/actions", _action("retry", "r-2"))
+    assert status == 200 and approved["status"] == "pending"
+    loop.tick()
+    task = rig.ctx.store.get_task(TASK)
+    assert task["state"] == "DONE" and len(task["attempts"]) == 1
+    assert loop.pending() == [] and loop.tick() == 0
+    assert len(rig.ctx.store.get_task(TASK)["attempts"]) == 1
+
+
+def test_an_owner_retry_of_the_high_risk_gate_refuses_a_revision_left_pending_by_an_older_version(
+        rig: Rig, api: Client) -> None:
+    document = rig.submission()
+    document["task"]["risk"] = "high_risk"
+    api.post("/v1/tasks", document)
+    loop = _loop(rig)
+    loop.tick()
+    rig.ctx.store._write(lambda conn: conn.execute(
+        "INSERT INTO task_revisions(task_id, idempotency_key, feedback, feedback_sha256, requested_from_state,"
+        " requested_by, requested_at) VALUES (?, 'old', 'status?', 'x', 'BLOCKED', 'operator', '2026-01-01T00:00:00Z')",
+        (TASK,)))
+    api.post(f"/v1/tasks/{TASK}/actions", _action("retry", "r-1"))
+    loop.tick()
+    task = rig.ctx.store.get_task(TASK)
+    assert task["state"] == "DONE" and len(task["attempts"]) == 1
+    assert [r["status"] for r in rig.ctx.store.list_revisions(TASK)] == ["refused"]
+    assert loop.pending() == [] and loop.tick() == 0
 
 
 def test_a_failing_repository_check_blocks_an_api_task_and_retry_or_revise_reruns_it(
@@ -384,3 +462,36 @@ def test_sigterm_stops_the_server_and_the_loop(rig: Rig, tmp_path: Path) -> None
         if process.poll() is None:
             process.kill()
 
+
+
+def test_a_one_off_git_failure_in_the_accept_checks_is_retried_before_blocking(
+        rig: Rig, api: Client, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contracts import ContractValidationError
+    from supervisor import supervisor as supervisor_module
+
+    real = supervisor_module.validate_task_repository
+    calls = []
+
+    def flaky(task: Any) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise ContractValidationError("git rev-parse --verify refs/heads/main failed: index.lock exists")
+        real(task)
+
+    monkeypatch.setattr(supervisor_module, "validate_task_repository", flaky)
+    monkeypatch.setattr(supervisor_module, "REPOSITORY_CHECK_GIT_RETRY_SECONDS", 0)
+    api.post("/v1/tasks", rig.submission())
+    _loop(rig).tick()
+    assert rig.ctx.store.get_task(TASK)["state"] == "DONE" and len(calls) == 2
+
+    def broken(task: Any) -> None:
+        calls.append(1)
+        raise ContractValidationError("git rev-parse --show-toplevel failed: not a git repository")
+
+    calls.clear()
+    monkeypatch.setattr(supervisor_module, "validate_task_repository", broken)
+    api.post("/v1/tasks", rig.submission("DEMO-2"))
+    _loop(rig).tick()
+    task = rig.ctx.store.get_task("DEMO-2-r1")
+    assert task["state"] == "BLOCKED" and task["state_reason"].startswith("repository_check_failed: git rev-parse")
+    assert len(calls) == 3

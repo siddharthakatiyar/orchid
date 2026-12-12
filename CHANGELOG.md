@@ -337,7 +337,9 @@ code.
   accept step, as plan tasks do. Intake used to move them `DRAFT` → `READY` itself, so the repository checks, the
   ticket artifact and the `high_risk` gate never ran and a `risk: "high_risk"` submission ran without a human. A submit
   now leaves the task `DRAFT` (the returned `task.state`); the accept step moves it to `READY`, to `BLOCKED`
-  `high_risk_requires_human` (released only by an owner `retry`; `revise` is refused), or to `BLOCKED`
+  `high_risk_requires_human` (released only by an owner `retry`; `revise` is refused, and a revision already queued
+  when the task reaches the gate is marked `refused` with a `revision_refused` event, so it never runs later as an
+  unrequested attempt; migration `0010_revision_refusal.sql`), or to `BLOCKED`
   `repository_check_failed: <cause>` (fix the repository, then `retry` or `revise`). Both `blocked` events carry a
   matching `reason_code`. A task an older intake left `READY` with no attempt and no ticket runs the same checks
   before its first dispatch, so an existing `high_risk` task stops at the gate.

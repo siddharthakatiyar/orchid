@@ -110,6 +110,8 @@ def _org_key(value: Any) -> str:
 _NEEDS_HUMAN_FAILURE = "provider_unavailable"
 _NOTE_TEXT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{0,127}$")
 REPOSITORY_CHECK_CAUSE_CHARS = 200
+REPOSITORY_CHECK_GIT_ATTEMPTS = 3
+REPOSITORY_CHECK_GIT_RETRY_SECONDS = 0.2
 
 
 def _owner_allowed_same_family(selection: Mapping[str, Any] | None, normalized: Mapping[str, Any]) -> bool:
@@ -607,13 +609,24 @@ class TruthSliceSupervisor:
             task, evidence=[self._commit_evidence("base", str(task["base_sha"]))], reason=verdict.reason
         )
 
+    @staticmethod
+    def _validate_repository(task: Mapping[str, Any]) -> None:
+        for remaining in reversed(range(REPOSITORY_CHECK_GIT_ATTEMPTS)):
+            try:
+                validate_task_repository(task)
+                return
+            except ContractValidationError as error:
+                if not remaining or not str(error).startswith("git "):
+                    raise
+                time.sleep(REPOSITORY_CHECK_GIT_RETRY_SECONDS)
+
     def _accept_checks(self, task: Mapping[str, Any]) -> str | None:
         """The accept step's checks: repository, ticket, the ``high_risk`` gate. Returns the ticket's sha256, or
         ``None`` when the task was BLOCKED (``repository_check_failed: <cause>`` or ``HIGH_RISK_BLOCK_REASON``)."""
 
         task_id = str(task["task_id"])
         try:
-            validate_task_repository(task)
+            self._validate_repository(task)
         except ContractValidationError as error:
             cause = " ".join(str(error).split())[:REPOSITORY_CHECK_CAUSE_CHARS] or type(error).__name__
             self._block(

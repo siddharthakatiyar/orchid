@@ -177,7 +177,12 @@ state.**
   `CANCELLED` is final. A second `revise` while one is still pending is refused too (`a revision is already pending`).
 - **Not past the `high_risk` gate.** A task `BLOCKED` with `high_risk_requires_human` refuses `revise` (`409`, reason
   `the task is blocked with high_risk_requires_human: approve it with retry before revising`): the owner's `retry` is
-  the one explicit approval. After it, the task runs and can be revised like any other.
+  the one explicit approval. After it, the task runs and can be revised like any other. A revision queued before the
+  task reached the gate (for example while it was `BLOCKED` `repository_check_failed`) is refused when the task
+  stops there: its `task_revisions` row becomes `refused` (with `refused_at` and `refused_reason`, the same reason as
+  the `409`), a `revision_refused` event is appended (a `state_changed` `BLOCKED` → `BLOCKED` event whose `reason`
+  starts with `revision refused`), and replaying its key reports `accepted: false` with that reason. It never runs
+  after the approving `retry`.
 - **The request writes intake only.** It inserts a `pending` row in `task_revisions` and one `revision_requested` event;
   the task state does not change (`action_result.state` is the pre-revision state, `accepted: true` means queued).
 - **The supervisor reconciles it** (level-triggered, at the top of every loop pass, `StateStore.begin_revision`): in one
