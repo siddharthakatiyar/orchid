@@ -33,6 +33,7 @@ from config import (
 )
 from config.schema import IntegrationMode
 from contracts import (
+    ContractValidationError,
     path_matches,
     AuditMetadata,
     CancellationToken,
@@ -60,7 +61,7 @@ from policy.scope_amendment import ScopeAmendmentPolicy, decide as decide_scope_
 from providers import DeterministicMockProvider, ProviderGateway, ProviderRegistry
 from state import ClaimUnavailableError, InvalidTransitionError, NotFoundError, StateStore, TaskState
 from state.availability import DEFAULT_ACCOUNT, AvailabilityStore
-from state.store import PULL_REQUEST_FAILURE_PREFIX
+from state.store import HIGH_RISK_BLOCK_REASON, PULL_REQUEST_FAILURE_PREFIX, REPOSITORY_CHECK_FAILED
 
 from .context import ContextBuildError, ContextBuilder, scope_amendment_context, wrap_operator_feedback
 from .remote_runs import confirm_remote_runs_stopped, unresolved_remote_runs
@@ -108,6 +109,7 @@ def _org_key(value: Any) -> str:
 # adapter could not confirm, such as a remote run that may still be going) is blocked, never retried automatically.
 _NEEDS_HUMAN_FAILURE = "provider_unavailable"
 _NOTE_TEXT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{0,127}$")
+REPOSITORY_CHECK_CAUSE_CHARS = 200
 
 
 def _owner_allowed_same_family(selection: Mapping[str, Any] | None, normalized: Mapping[str, Any]) -> bool:
@@ -469,6 +471,9 @@ class TruthSliceSupervisor:
             if state is TaskState.DRAFT:
                 self._accept(task)
             elif state is TaskState.READY:
+                if (not durable["attempts"] and self.store.get_artifact(f"ticket-{task['task_id']}") is None
+                        and self._accept_checks(task) is None):
+                    continue
                 self._dispatch_implementation(task, durable)
             elif state is TaskState.RUNNING:
                 terminal = self._execute_implementation(task)
@@ -602,9 +607,21 @@ class TruthSliceSupervisor:
             task, evidence=[self._commit_evidence("base", str(task["base_sha"]))], reason=verdict.reason
         )
 
-    def _accept(self, task: Mapping[str, Any]) -> None:
-        validate_task_repository(task)
+    def _accept_checks(self, task: Mapping[str, Any]) -> str | None:
+        """The accept step's checks: repository, ticket, the ``high_risk`` gate. Returns the ticket's sha256, or
+        ``None`` when the task was BLOCKED (``repository_check_failed: <cause>`` or ``HIGH_RISK_BLOCK_REASON``)."""
+
         task_id = str(task["task_id"])
+        try:
+            validate_task_repository(task)
+        except ContractValidationError as error:
+            cause = " ".join(str(error).split())[:REPOSITORY_CHECK_CAUSE_CHARS] or type(error).__name__
+            self._block(
+                task,
+                evidence=[self._commit_evidence("base", str(task["base_sha"]))],
+                reason=f"{REPOSITORY_CHECK_FAILED}: {cause}",
+            )
+            return None
         ticket_path, ticket_hash = self._write_json_immutable(
             self._task_artifacts(task_id) / "ticket.json", task
         )
@@ -623,9 +640,16 @@ class TruthSliceSupervisor:
                 task_id,
                 TaskState.BLOCKED,
                 evidence=[self._file_evidence("ticket", ticket_path, ticket_hash, kind="diff")],
-                reason="high_risk_requires_human",
+                reason=HIGH_RISK_BLOCK_REASON,
             )
             self._after_transition(TaskState.BLOCKED)
+            return None
+        return ticket_hash
+
+    def _accept(self, task: Mapping[str, Any]) -> None:
+        task_id = str(task["task_id"])
+        ticket_hash = self._accept_checks(task)
+        if ticket_hash is None:
             return
         action = self._plan_action(
             task_id,

@@ -39,7 +39,7 @@ Every command accepts `--json`, `--root` and `--db`.
 | `retry <task_id> [--reason R] [--idempotency-key K]` | The `retry` action for a `BLOCKED` or `RETRYABLE` task: intake that the supervisor loop applies (`→ READY`, or `→ INTEGRATION` after a publication failure). | `action_result` |
 | `pause [--reason R]` / `resume [--reason R]` | Set Orchid's global control mode (`PAUSED` / `RUNNING`). | `control_mode` (extension) |
 | `pause --task ID [--reason R] [--idempotency-key K]` / `resume --task ID …` | The per-task `pause` / `resume` actions. | `action_result` |
-| `revise <task_id> (--feedback TEXT \| --feedback-file PATH\|-) [--idempotency-key K]` | The `revise` action: queue a new attempt for a `DONE`, `BLOCKED` or `ESCALATED` task. | `action_result` |
+| `revise <task_id> (--feedback TEXT \| --feedback-file PATH\|-) [--idempotency-key K]` | The `revise` action: queue a new attempt for a `DONE`, `BLOCKED` or `ESCALATED` task (refused while `BLOCKED` with `high_risk_requires_human`: approve with `retry`). | `action_result` |
 | `recover [--log-root DIR]` | Reconcile tasks, jobs and worktrees with what survived a reboot or crash ([RECOVERY.md](RECOVERY.md)). Refuses with exit 4 (`supervisor_running`) while a supervisor holds the database lease. | `recovery` (extension) |
 | `policy show [--project P] [--history]` / `policy set --project P <file\|-\|json> [--reason R]` / `policy clear --project P` | Standing per-project execution policy and its journal ([POLICY.md](POLICY.md)). | `policy`, `policy_list` (extensions) |
 | `plan create\|show\|list\|approve\|reject\|revise\|events` | Plans: an objective as a DAG of tasks, approved by the owner before anything runs ([PLANNER.md](PLANNER.md)). Exit 4 when an action is refused. | `plan`, `plan_list`, `plan_action_result`, `plan_event_page` |
@@ -87,9 +87,9 @@ the JSON Schema (all violations are listed in `details`), then the checks the sc
 - **Mapping.** `budget.attempts` becomes the attempt limit (`max_retries = attempts - 1`). The whole accepted
   document is stored in the task's `contract` under `execution_api`, with `repo.url` reduced to its
   credential-free canonical form. A project is registered per remote, with the mirror as its `repo_path`.
-- **Dispatch is separate.** `submit` leaves the task `DRAFT`. A supervisor driver accepts it (ticket, repository checks, the
-  `high_risk` gate: a task whose `risk` is not `ordinary` stops at `BLOCKED` `high_risk_requires_human` until an owner
-  `retry`) and runs it (the
+- **Dispatch is separate.** `submit` leaves the task `DRAFT`. A supervisor driver accepts it and runs it: a task whose
+  `risk` is not `ordinary` stops at `BLOCKED` `high_risk_requires_human` until an owner `retry`, and a failed repository
+  check stops it at `BLOCKED` `repository_check_failed: <cause>` ([accept](EXECUTION_API.md#accept)) (the
   "API writes an intake table, the supervisor reconciles" axiom). See [pull request integration](EXECUTION_API.md#pull-request-integration)
   for publishing task branches and opening GitHub PRs.
 

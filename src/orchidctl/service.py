@@ -39,6 +39,7 @@ from host.root import (
 )
 from state import IdempotencyConflictError, NotFoundError, StateStore, StateStoreError, TaskState
 from state.models import TERMINAL_STATES
+from state.store import HIGH_RISK_BLOCK_REASON, REPOSITORY_CHECK_FAILED
 
 from . import schema
 
@@ -614,6 +615,10 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
                 payload["reason_code"] = "budget_cap"
             elif isinstance(reason, str) and reason.startswith("scope_amendment_denied"):
                 payload["reason_code"] = "scope_amendment_denied"
+            elif reason == HIGH_RISK_BLOCK_REASON:
+                payload["reason_code"] = HIGH_RISK_BLOCK_REASON
+            elif isinstance(reason, str) and reason.startswith(f"{REPOSITORY_CHECK_FAILED}:"):
+                payload["reason_code"] = REPOSITORY_CHECK_FAILED
         elif target == "RETRYABLE":
             contract_type, payload = "failed", {"reason": reason or "attempt failed", "retryable": True}
         else:

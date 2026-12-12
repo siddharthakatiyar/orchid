@@ -333,6 +333,14 @@ code.
 
 ### Security
 
+- Tasks submitted through the Execution API (`POST /v1/tasks`, `orchidctl submit`) now go through the supervisor's
+  accept step, as plan tasks do. Intake used to move them `DRAFT` → `READY` itself, so the repository checks, the
+  ticket artifact and the `high_risk` gate never ran and a `risk: "high_risk"` submission ran without a human. A submit
+  now leaves the task `DRAFT` (the returned `task.state`); the accept step moves it to `READY`, to `BLOCKED`
+  `high_risk_requires_human` (released only by an owner `retry`; `revise` is refused), or to `BLOCKED`
+  `repository_check_failed: <cause>` (fix the repository, then `retry` or `revise`). Both `blocked` events carry a
+  matching `reason_code`. A task an older intake left `READY` with no attempt and no ticket runs the same checks
+  before its first dispatch, so an existing `high_risk` task stops at the gate.
 - Standing-policy commands are now checked past their allowed prefix (`policy/arguments.py`). An entry such as
   `git diff` or `python3 -m pytest` no longer approves `git diff --output=<path>` (writes anywhere),
   `python3 -m pytest -p <plugin>` (imports code by name) or `cat ~/.ssh/id_rsa`. git uses a per-subcommand allowlist of
