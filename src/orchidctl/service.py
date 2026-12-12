@@ -417,8 +417,9 @@ def submit(ctx: Context, document: Any) -> tuple[dict[str, Any], bool]:
         except sqlite3.IntegrityError:  # another submit registered the project first
             pass
     try:
-        # Compare-or-insert and DRAFT -> READY are one store transaction: a concurrent submitter of the same key
-        # (another process, the CLI) either wins and we compare against its contract, or loses the same way.
+        # Compare-or-insert is one store transaction: a concurrent submitter of the same key (another process, the CLI)
+        # either wins and we compare against its contract, or loses the same way. The task stays DRAFT for the
+        # supervisor's accept step.
         _, created = ctx.store.submit_intake(
             task_id,
             project_id,

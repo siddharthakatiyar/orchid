@@ -87,9 +87,9 @@ def _loop(rig: Rig, **kw: Any) -> SupervisorLoop:
 
 def test_the_loop_drives_an_http_submitted_task_to_done_and_events_stream(rig: Rig, api: Client) -> None:
     status, created = api.post("/v1/tasks", rig.submission())
-    assert status == 201 and created["state"] == "READY"
+    assert status == 201 and created["state"] == "DRAFT"
     time.sleep(0.3)
-    assert api.get(f"/v1/tasks/{TASK}")[1]["state"] == "READY"  # the API alone drives nothing
+    assert api.get(f"/v1/tasks/{TASK}")[1]["state"] == "DRAFT"  # the API alone drives nothing
 
     loop = _loop(rig)
     loop.start()
@@ -108,6 +108,59 @@ def test_the_loop_drives_an_http_submitted_task_to_done_and_events_stream(rig: R
     project = rig.ctx.store.get_project(task["project_id"])
     head = subprocess.run(["git", "-C", project["repo_path"], "rev-parse", "main"], capture_output=True, text=True).stdout.strip()
     assert head != rig.fixture.base_sha
+
+
+def _transitions(rig: Rig) -> list[tuple[str, str, str]]:
+    return [(e["from_state"], e["to_state"], e["actor"]) for e in rig.ctx.store.list_events(task_id=TASK)
+            if e["event_type"] == "task_transitioned"]
+
+
+def test_an_ordinary_api_task_is_accepted_by_the_supervisor_and_runs_to_done(rig: Rig, api: Client) -> None:
+    api.post("/v1/tasks", rig.submission())
+    assert _transitions(rig) == []
+    assert _loop(rig).tick() == 1 and rig.ctx.store.get_task(TASK)["state"] == "DONE"
+    assert _transitions(rig)[0] == ("DRAFT", "READY", "supervisor")
+    assert rig.ctx.store.get_artifact(f"ticket-{TASK}")["kind"] == "task_contract"
+
+
+def test_a_high_risk_api_task_stops_at_the_human_gate(rig: Rig, api: Client) -> None:
+    document = rig.submission()
+    document["task"]["risk"] = "high_risk"
+    status, created = api.post("/v1/tasks", document)
+    assert status == 201 and created["state"] == "DRAFT"
+    loop = _loop(rig)
+    assert loop.tick() == 1
+    task = rig.ctx.store.get_task(TASK)
+    assert task["state"] == "BLOCKED" and task["state_reason"] == "high_risk_requires_human" and task["attempts"] == []
+    assert _transitions(rig) == [("DRAFT", "BLOCKED", "supervisor")]
+    assert rig.ctx.store.get_artifact(f"ticket-{TASK}")["payload"] == {"risk": "high_risk"}
+    assert loop.pending() == [] and loop.tick() == 0  # a human decides; the loop never runs it on its own
+    status, page = api.get("/v1/events?since=0")
+    assert status == 200
+    assert_valid(page, "event_page")
+    blocked = [e["payload"] for e in page["events"] if e["type"] == "blocked"]
+    assert blocked == [{"reason": "high_risk_requires_human"}]
+
+    count = len(rig.ctx.store.list_events(task_id=TASK))
+    status, replay = api.post("/v1/tasks", document)  # an identical resubmit is a replay: it changes nothing
+    assert status == 200 and replay["state"] == "BLOCKED"
+    assert len(rig.ctx.store.list_events(task_id=TASK)) == count
+
+    status, result = api.post(f"/v1/tasks/{TASK}/actions", {
+        "schema_version": "orchid.execution-api/v1", "kind": "action_request", "idempotency_key": "r-1",
+        "action": "retry"})
+    assert status == 200 and result["status"] == "pending"
+    loop.tick()
+    assert rig.ctx.store.get_task(TASK)["state"] == "DONE"  # the owner's retry is the human decision
+
+
+def test_a_replay_of_an_api_task_before_the_supervisor_runs_leaves_it_draft(rig: Rig, api: Client) -> None:
+    status, created = api.post("/v1/tasks", rig.submission())
+    assert status == 201
+    count = len(rig.ctx.store.list_events(task_id=TASK))
+    status, replay = api.post("/v1/tasks", rig.submission())
+    assert status == 200 and replay == created and replay["state"] == "DRAFT"
+    assert len(rig.ctx.store.list_events(task_id=TASK)) == count
 
 
 def test_a_restart_resumes_from_durable_state_and_a_driven_task_is_left_alone(rig: Rig, api: Client) -> None:
@@ -170,7 +223,7 @@ def test_a_failing_task_backs_off_and_does_not_stop_the_loop(rig: Rig, api: Clie
     assert loop.tick() == 0  # backed off, not hot-looping
     now[0] += 3
     assert loop.tick() == 2
-    assert rig.ctx.store.get_task(TASK)["state"] == "READY"  # nothing was lost or half-applied
+    assert rig.ctx.store.get_task(TASK)["state"] == "DRAFT"  # nothing was lost or half-applied
 
 
 def test_ticket_for_is_the_wire_task_plus_server_fields(rig: Rig, api: Client) -> None:

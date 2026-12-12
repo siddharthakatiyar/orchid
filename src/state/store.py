@@ -2021,9 +2021,9 @@ class StateStore:
     # --- atomic idempotent intake (Execution API submit) ------------------------------------------
 
     def _replay_intake(
-        self, conn: sqlite3.Connection, task_id: str, contract: Mapping[str, Any], contract_key: str, actor: str
+        self, conn: sqlite3.Connection, task_id: str, contract: Mapping[str, Any], contract_key: str
     ) -> dict[str, Any] | None:
-        """Compare an existing task's stored contract with ``contract`` and finish its DRAFT -> READY step.
+        """Compare an existing task's stored contract with ``contract``; the task's state is left as it is.
 
         Runs inside the caller's write transaction. Raises ``IdempotencyConflictError`` on a different contract.
         """
@@ -2036,23 +2036,21 @@ class StateStore:
             raise IdempotencyConflictError(
                 f"task {task_id} already exists for this idempotency key with a different contract"
             )
-        if row["state"] == TaskState.DRAFT.value:
-            self.transition_task(task_id, TaskState.READY, evidence=self._task_evidence(row), actor=actor)
-        return self._task_from_row(self._task_row(conn, task_id))
+        return self._task_from_row(row)
 
     def replay_intake(
         self, task_id: str, *, contract: Mapping[str, Any], contract_key: str = "execution_api",
-        actor: str = "orchidctl",
     ) -> dict[str, Any] | None:
-        """One transaction: ``None`` if the task does not exist, else compare-contract and make it READY."""
+        """One transaction: ``None`` if the task does not exist, else compare its contract and return it."""
 
-        return self._write(lambda conn: self._replay_intake(conn, task_id, contract, contract_key, actor))
+        return self._write(lambda conn: self._replay_intake(conn, task_id, contract, contract_key))
 
     def submit_intake(
         self, task_id: str, project_id: str, title: str, base_sha: str, *, contract: Mapping[str, Any],
         max_retries: int, actor: str = "orchidctl", contract_key: str = "execution_api",
     ) -> tuple[dict[str, Any], bool]:
-        """Compare-or-insert the task and take it DRAFT -> READY in one ``BEGIN IMMEDIATE`` transaction.
+        """Compare-or-insert the task, as DRAFT, in one ``BEGIN IMMEDIATE`` transaction. The supervisor's accept step
+        (ticket, repository checks, the ``high_risk`` gate) takes it out of DRAFT; intake never does.
 
         Two processes submitting the same key serialize here: the second sees the first's committed task and
         goes through the same contract comparison as any replay, so a different contract is a conflict and
@@ -2060,14 +2058,12 @@ class StateStore:
         """
 
         def operation(conn: sqlite3.Connection) -> tuple[dict[str, Any], bool]:
-            existing = self._replay_intake(conn, task_id, contract, contract_key, actor)
+            existing = self._replay_intake(conn, task_id, contract, contract_key)
             if existing is not None:
                 return existing, False
             self.create_task(
                 task_id, project_id, title, base_sha, contract=contract, max_retries=max_retries, actor=actor
             )
-            task = self._task_row(conn, task_id)
-            self.transition_task(task_id, TaskState.READY, evidence=self._task_evidence(task), actor=actor)
             return self._task_from_row(self._task_row(conn, task_id)), True
 
         return self._write(operation)

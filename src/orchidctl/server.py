@@ -1,7 +1,7 @@
 """Loopback HTTP transport for the Execution API v1 (``orchidctl serve``).
 
 A thin layer over :mod:`orchidctl.service`, the same functions ``orchidctl`` calls. Requests never
-drive task state directly: ``POST /v1/tasks`` writes a ``READY`` task into the durable intake and the
+drive task state directly: ``POST /v1/tasks`` writes a ``DRAFT`` task into the durable intake and the
 supervisor reconciles it, exactly as with ``orchidctl submit``. Standard library only.
 
 Security model: bind to a loopback address only (anything else is refused before a socket is opened),

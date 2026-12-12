@@ -4,8 +4,9 @@
 loopback address. It is a transport over the same functions `orchidctl` calls (`src/orchidctl/service.py`), so an HTTP
 response and the matching `orchidctl … --json` output are the same document; the test-suite checks that.
 
-**The API writes into intake and the supervisor reconciles.** `POST /v1/tasks` persists a `READY` task through
-`StateStore`, exactly like `orchidctl submit`; `POST …/actions` records an intake row (cancellation, revision, hold)
+**The API writes into intake and the supervisor reconciles.** `POST /v1/tasks` persists a `DRAFT` task through
+`StateStore`, exactly like `orchidctl submit`; the supervisor's accept step (ticket, repository checks, the
+`high_risk` gate) takes it to `READY`, or to `BLOCKED` with `high_risk_requires_human` when `risk` is not `ordinary`; `POST …/actions` records an intake row (cancellation, revision, hold)
 and an event. A request never claims a task, starts a worker or sets a task state itself: `cancel` included, which the
 supervisor applies or refuses.
 
@@ -88,7 +89,7 @@ revision), the id is derived from a digest of the whole key instead (`<slug-pref
 validated before any repository or database change, so a submit can never leave a task it cannot render. Resubmitting an identical document returns the existing task (`200`, no new events); a
 different document under the same pair is `409 idempotency_conflict`; a new `revision` is a new task. Validation order
 is the CLI's: JSON Schema (all violations in `details`), then server-side checks, then the repository (mirror fetch and
-base verification) before anything is written, so a failed submit leaves no task. Compare-or-insert and the `DRAFT` → `READY` step are **one store transaction**
+base verification) before anything is written, so a failed submit leaves no task. Compare-or-insert is **one store transaction**
 (`StateStore.submit_intake`, `BEGIN IMMEDIATE`), so two processes (HTTP and CLI, or two servers) submitting one key
 create one task, and whichever arrives second goes through the same contract comparison as any replay: an identical
 contract is a replay, a different one is `409 idempotency_conflict`, never an acknowledged replay.
@@ -269,7 +270,7 @@ with a probe time → `CIRCUIT_OPEN`. The tracker keys rows by provider and acco
 ## Not done yet
 
 SSE and signed webhooks for events; `GET /v1/tasks` (list); per-principal tokens and TLS; a real `REVISING` state;
-revising from the previous candidate instead of the base; and every action marked `501` above. The supervisor driver that picks up `READY` tasks is separate from this
+revising from the previous candidate instead of the base; and every action marked `501` above. The supervisor driver that accepts `DRAFT` tasks and runs them is separate from this
 server by default; `orchidctl serve --loop` adds an opt-in single-host one ([SUPERVISOR_LOOP.md](SUPERVISOR_LOOP.md)).
 
 ## Contract tests

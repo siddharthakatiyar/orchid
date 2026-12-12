@@ -30,7 +30,7 @@ Every command accepts `--json`, `--root` and `--db`.
 | Command | What it does | `--json` document |
 | --- | --- | --- |
 | `init [--fix-permissions]` | Create or vet the durable root and migrate the state database. | `root` (extension) |
-| `submit <file\|-\|json>` | Validate a `task_submission`, fetch the mirror, verify the base, persist a `READY` task. | `task` |
+| `submit <file\|-\|json>` | Validate a `task_submission`, fetch the mirror, verify the base, persist a `DRAFT` task (the supervisor accepts it). | `task` |
 | `status <task_id>` | Current state, attempts, gates, candidate. | `task` |
 | `events <task_id> [--since CURSOR] [--follow]` | The task's event log. | `event_page` (one per line with `--follow`) |
 | `list [--project P] [--state S]` | All tasks, oldest first. | `task_list` (extension: `tasks[]` are `task` documents) |
@@ -87,7 +87,9 @@ the JSON Schema (all violations are listed in `details`), then the checks the sc
 - **Mapping.** `budget.attempts` becomes the attempt limit (`max_retries = attempts - 1`). The whole accepted
   document is stored in the task's `contract` under `execution_api`, with `repo.url` reduced to its
   credential-free canonical form. A project is registered per remote, with the mirror as its `repo_path`.
-- **Dispatch is separate.** `submit` leaves the task `READY`. A supervisor driver picks it up (the
+- **Dispatch is separate.** `submit` leaves the task `DRAFT`. A supervisor driver accepts it (ticket, repository checks, the
+  `high_risk` gate: a task whose `risk` is not `ordinary` stops at `BLOCKED` `high_risk_requires_human` until an owner
+  `retry`) and runs it (the
   "API writes an intake table, the supervisor reconciles" axiom). See [pull request integration](EXECUTION_API.md#pull-request-integration)
   for publishing task branches and opening GitHub PRs.
 
