@@ -594,6 +594,8 @@ class StateStore:
                          **({"review_continuation": continuation["id"]} if continuation is not None else {}),
                          **({"integration_mode": "pull_request"} if pull_request is not None else {})},
             )
+            if target is TaskState.BLOCKED and reason == HIGH_RISK_BLOCK_REASON:
+                self._refuse_pending_revisions(conn, task, target, actor, now)
             return self._task_from_row(self._task_row(conn, task_id))
 
         return self._write(operation)
@@ -1888,6 +1890,12 @@ class StateStore:
             task = self._task_row(conn, task_id)
             replay = self._ledger_replay(conn, task_id, idempotency_key, request_sha256)
             if replay is not None:
+                row = conn.execute(
+                    "SELECT status, refused_reason FROM task_revisions WHERE task_id = ? AND idempotency_key = ?",
+                    (task_id, idempotency_key),
+                ).fetchone()
+                if row is not None and row["status"] == "refused":
+                    return {**replay, "accepted": False, "reason": row["refused_reason"], "replayed": True}
                 return {**replay, "replayed": True}
             state = self._parse_state(task["state"])
 
@@ -1899,7 +1907,7 @@ class StateStore:
                 allowed = ", ".join(sorted(s.value for s in self.REVISABLE_STATES))
                 return refused(f"cannot revise a task in state {state.value}; revise needs one of: {allowed}")
             if state is TaskState.BLOCKED and task["state_reason"] == HIGH_RISK_BLOCK_REASON:
-                return refused(f"the task is blocked with {HIGH_RISK_BLOCK_REASON}: approve it with retry before revising")
+                return refused(self.HIGH_RISK_REVISION_REFUSAL)
             if conn.execute(
                 "SELECT 1 FROM task_revisions WHERE task_id = ? AND status = 'pending'", (task_id,)
             ).fetchone():
@@ -1924,6 +1932,28 @@ class StateStore:
 
         return self._write(operation)
 
+    HIGH_RISK_REVISION_REFUSAL = (
+        f"the task is blocked with {HIGH_RISK_BLOCK_REASON}: approve it with retry before revising"
+    )
+
+    def _refuse_pending_revisions(
+        self, conn: sqlite3.Connection, task: sqlite3.Row, state: TaskState, actor: str, now: str
+    ) -> list[int]:
+        rows = conn.execute(
+            "SELECT id FROM task_revisions WHERE task_id = ? AND status = 'pending' ORDER BY id", (task["id"],)
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                "UPDATE task_revisions SET status = 'refused', refused_at = ?, refused_reason = ? WHERE id = ?",
+                (now, self.HIGH_RISK_REVISION_REFUSAL, row["id"]),
+            )
+            self._append_event(
+                conn, task_id=task["id"], event_type="revision_refused", from_state=state, to_state=state,
+                actor=actor, evidence=self._task_evidence(task),
+                details={"revision_id": row["id"], "reason": self.HIGH_RISK_REVISION_REFUSAL},
+            )
+        return [row["id"] for row in rows]
+
     def begin_revision(self, task_id: str, *, actor: str = "supervisor") -> dict[str, Any] | None:
         """Reconcile the oldest pending revision into READY, atomically.
 
@@ -1944,6 +1974,7 @@ class StateStore:
             if source not in self.REVISABLE_STATES or self._continuations(conn, task_id):
                 return None
             if source is TaskState.BLOCKED and task["state_reason"] == HIGH_RISK_BLOCK_REASON:
+                self._refuse_pending_revisions(conn, task, source, actor, _utc_now())
                 return None
             self._assert_dependencies_satisfied(conn, task_id)
             now = _utc_now()
@@ -2283,6 +2314,8 @@ class StateStore:
                 elif state not in self.RETRYABLE_BY_OWNER:
                     status, note = "refused", f"task is {state.value}, not BLOCKED or RETRYABLE"
                 else:
+                    if state is TaskState.BLOCKED and task["state_reason"] == HIGH_RISK_BLOCK_REASON:
+                        self._refuse_pending_revisions(conn, task, state, actor, now)
                     try:
                         publishing = resume_pull_request and (task["state_reason"] or "").startswith(
                             PULL_REQUEST_FAILURE_PREFIX

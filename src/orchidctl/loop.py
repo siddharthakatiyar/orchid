@@ -22,6 +22,7 @@ from typing import Any, Callable, Mapping
 from contracts.limits import format_utc, parse_utc
 from state import StateStoreError, TaskState
 from state.availability import AvailabilityStore
+from state.store import HIGH_RISK_BLOCK_REASON
 from supervisor.context import ContextBuildError
 from supervisor.provider_wait import ProviderWaitReconciler, RetryAtElapsedProber
 from supervisor.supervisor import SupervisorAlreadyRunning
@@ -113,7 +114,10 @@ class SupervisorLoop:
             if failure is not None and failure.retry_at > now and not has_cancel:
                 continue  # backed off; a pending cancel is never held up by it
             paused = store.is_task_paused(task_id)
-            has_revision = not paused and any(r["status"] == "pending" for r in store.list_revisions(task_id))
+            gated = task["state"] == TaskState.BLOCKED.value and task["state_reason"] == HIGH_RISK_BLOCK_REASON
+            has_revision = not paused and not gated and any(
+                r["status"] == "pending" for r in store.list_revisions(task_id)
+            )
             has_retry = not paused and any(r["status"] == "pending" for r in store.list_retries(task_id))
             # A scope amendment waiting for the owner is not work: nothing to run until an answer is queued.
             waiting = task["state"] == TaskState.SELF_TEST.value and store.awaiting_owner_amendment(task_id)
