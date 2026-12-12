@@ -11,6 +11,7 @@ Owner: Orchid. Consumers: F.R.I.D.A.Y. (and later any other client).
 | File | What it is |
 |---|---|
 | `execution-api.v1.json` | JSON Schema (draft 2020-12) for every Execution API document. `kind` is the discriminator. |
+| `plan.v1.json` | JSON Schema for the planner's documents (`plan_submission`, `plan`, `plan_list`, `plan_action_request`, `plan_action_result`, and the `plan_draft` a planner returns). See [docs/PLANNER.md](../docs/PLANNER.md). |
 | `examples/valid/*.json` | Documents that must validate. |
 | `examples/invalid/*.json` | Documents that must be rejected; each exercises one rule. |
 | `validate_examples.py` | Runs both sets. `uv run --with jsonschema python3 contracts/validate_examples.py` |

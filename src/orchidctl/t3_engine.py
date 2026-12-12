@@ -110,6 +110,8 @@ class T3Engine:
             )
         # The first choice (kept for callers that name one reviewer).
         self.review: T3RoleBinding = self.review_chain[0] if self.review_chain else self.last_resort  # type: ignore[assignment]
+        # The optional plan role (``[t3.roles.plan]``, docs/PLANNER.md): a read-only run in its own gateway.
+        self.plan: T3RoleBinding | None = config.role("plan")
         problems = [f"{binding.role} {binding.instance_id}: {code}" for binding, code in self.preflight() if code]
         if problems:
             raise T3EngineError("t3 engine is not ready: " + ", ".join(problems))
@@ -163,7 +165,7 @@ class T3Engine:
         """Each role's adapter preflight (declared, enabled, model, restricted mode, family, token). No network."""
 
         results = []
-        for binding in self._bindings():
+        for binding in (*self._bindings(), *((self.plan,) if self.plan is not None else ())):
             result = self._adapter(binding, self.config).preflight()
             results.append((binding, None if result.status == "ready" else (result.reason_code or result.status)))
         return results
@@ -191,7 +193,8 @@ class T3Engine:
             )
         else:
             implementation = f"implementation {provider_alias(self.implementation.instance_id)}/{self.implementation.model}"
-        return f"t3 engine: {implementation}, review chain {' -> '.join(chain)}"
+        planning = f", plan {provider_alias(self.plan.instance_id)}/{self.plan.model}" if self.plan is not None else ""
+        return f"t3 engine: {implementation}, review chain {' -> '.join(chain)}{planning}"
 
     def implementer_candidates(self) -> tuple[ImplementerCandidate, ...]:
         """The ranked implementers as the supervisor sees them (empty for a single binding)."""
@@ -271,6 +274,30 @@ class T3Engine:
             "provider_timeout_seconds": config.provider_timeout_seconds,
             "remote_run_prober": self.remote_run_prober,
         }
+
+    def planner_for(self, ctx: Any, project_id: str) -> Any:
+        """The plan role for one project (docs/PLANNER.md), or ``None`` without ``[t3.roles.plan]``: a gateway with one
+        T3 adapter for the plan binding, approvals judged by the project's standing policy like every other role. The
+        run is read-only; the planner refuses a run that changed its checkout."""
+
+        if self.plan is None:
+            return None
+        from planner.generate import GatewayPlanner
+
+        config = replace(
+            self.config,
+            project_id=self.config.project_for(project_id),
+            state_dir=self.config.state_dir or Path(ctx.root) / "t3",
+        )
+        alias = provider_alias(self.plan.instance_id)
+        registry = ProviderRegistry()
+        registry.register(alias, self._adapter(
+            self.plan, config, availability=AvailabilityStore(ctx.store),
+            authorizer=policy_authorizer_factory(ctx.store, project_id, engine_alias=ENGINE_ALIAS, provider_alias=alias),
+            dispatch_guard=self._dispatch_guard(ctx, project_id, self.plan),
+        ))
+        return GatewayPlanner(ProviderGateway(registry), alias, timeout_seconds=config.provider_timeout_seconds,
+                              describe=f"{alias}/{self.plan.model}")
 
     @staticmethod
     def _recorder(ctx: Any, *, stopped: bool):

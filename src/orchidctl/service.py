@@ -499,6 +499,10 @@ def task_document(ctx: Context, task_id: str) -> dict[str, Any]:
     gates = _gates(ctx, task_id)
     if gates:
         document["gates"] = gates
+    plan = task["contract"].get("plan")
+    if isinstance(plan, Mapping):  # a task of an approved plan (docs/PLANNER.md)
+        document["plan"] = {"plan_id": plan["plan_id"], "node_id": plan["node_id"], "revision": plan["revision"],
+                            "depends_on": list(task["dependencies"])}
     return document
 
 
@@ -603,6 +607,8 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
                 payload["reason_code"] = "budget_cap"
             elif isinstance(reason, str) and reason.startswith("scope_amendment_denied"):
                 payload["reason_code"] = "scope_amendment_denied"
+            elif isinstance(reason, str) and reason.startswith("dependency_blocked:"):
+                payload["reason_code"] = "dependency_blocked"  # a plan task whose dependency failed (docs/PLANNER.md)
         elif target == "RETRYABLE":
             contract_type, payload = "failed", {"reason": reason or "attempt failed", "retryable": True}
         else:
@@ -696,6 +702,16 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
     elif kind == "review_recorded":
         contract_type = "gate_result"
         payload = {"gate": "review", "status": _REVIEW_STATUS.get(details.get("verdict", ""), "blocked")}
+    elif kind == "plan_status_changed" and event["task_id"] is None:
+        # A plan's own event (docs/PLANNER.md): no task, a ``plan_id`` instead.
+        payload = {key: details[key] for key in ("plan_id", "revision", "from", "to", "reason", "counts") if key in details}
+        if not isinstance(payload.get("plan_id"), str) or not isinstance(payload.get("to"), str):
+            return None
+        return {
+            "sequence": event["sequence"], "id": event["id"], "type": "plan_status_changed",
+            "plan_id": payload["plan_id"], "timestamp": event["created_at"],
+            "actor": _ACTOR_MAP.get(event["actor"], "system"), "payload": payload,
+        }
     else:
         return None
     return {
@@ -730,14 +746,22 @@ EVENT_PAGE_MAX_LIMIT = 1000
 
 
 def global_event_page(
-    ctx: Context, since: int = 0, *, task_id: str | None = None, limit: int = EVENT_PAGE_DEFAULT_LIMIT
+    ctx: Context, since: int = 0, *, task_id: str | None = None, limit: int = EVENT_PAGE_DEFAULT_LIMIT,
+    plan_id: str | None = None,
 ) -> dict[str, Any]:
     """The ``event_page`` document for ``GET /v1/events?since=<cursor>``: the ordered log across all tasks.
 
     The cursor is the durable event sequence (a single total order). At most ``limit`` raw events are
-    scanned per page, so ``next_cursor`` advances past events that have no contract form as well.
+    scanned per page, so ``next_cursor`` advances past events that have no contract form as well. ``plan_id``
+    narrows the page to one plan's events and its tasks' events (docs/PLANNER.md).
     """
 
+    if plan_id is not None:
+        if task_id is not None:
+            raise CliError("invalid_query", "task_id and plan_id are alternatives", EXIT_INVALID)
+        from .plans import plan_event_page
+
+        return plan_event_page(ctx, plan_id, since, limit=limit)
     if not 1 <= limit <= EVENT_PAGE_MAX_LIMIT:
         raise CliError("invalid_limit", f"limit must be between 1 and {EVENT_PAGE_MAX_LIMIT}", EXIT_INVALID)
     if task_id is not None:
@@ -842,9 +866,16 @@ def retry(ctx: Context, task_id: str, *, reason: str | None = None, idempotency_
     the allowed states in ``reason``. BLOCKED and ESCALATED stay human decisions: only the owner's call moves them.
     """
 
-    _require_task(ctx, task_id)
+    task = _require_task(ctx, task_id)
     if reason is not None and not reason.strip():
         raise CliError("invalid_reason", "reason must be non-empty when provided", EXIT_INVALID)
+    if task["state"] == TaskState.BLOCKED.value and str(task["state_reason"] or "").startswith("dependency_blocked:"):
+        # A plan task blocked only by a failed dependency never ran: retrying it cannot help. The plan executor releases
+        # it by itself once the dependency is DONE, so the owner retries (or revises) the dependency instead.
+        return _action_result(
+            "retry", task, False, "this task waits for a failed dependency (docs/PLANNER.md); retry that task instead: "
+            + str(task["state_reason"]), ctx.store.last_event_sequence(task_id), status="refused",
+        )
     try:
         outcome = ctx.store.request_retry(
             task_id, idempotency_key=idempotency_key or _new_key(), request_sha256=_digest("retry", reason=reason),

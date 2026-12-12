@@ -40,7 +40,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from git.mirror import redact
 
-from . import service
+from . import plans, service
 from .service import CliError, Context
 
 TOKEN_ENV = "ORCHID_API_TOKEN"
@@ -57,10 +57,13 @@ _LIMIT = re.compile(r"[0-9]{1,6}")
 
 _TASK_PATH = re.compile(r"^/v1/tasks/([^/]+)$")
 _ACTIONS_PATH = re.compile(r"^/v1/tasks/([^/]+)/actions$")
+_PLAN_PATH = re.compile(r"^/v1/plans/([^/]+)$")
+_PLAN_ACTIONS_PATH = re.compile(r"^/v1/plans/([^/]+)/actions$")
 
 # CliError.code -> HTTP status. Anything unlisted falls back on the exit code.
 _STATUS_BY_CODE = {
     "not_found": 404,
+    "invalid_plan": 422,
     "idempotency_conflict": 409,
     "not_implemented": 501,
     "invalid_repo_url": 422,
@@ -403,6 +406,14 @@ class _Handler(BaseHTTPRequestHandler):
             return self._get_events if method == "GET" else False
         if path == "/v1/capacity":
             return self._get_capacity if method == "GET" else False
+        if path == "/v1/plans":
+            return {"POST": self._post_plans, "GET": self._get_plans}.get(method, False)
+        match = _PLAN_ACTIONS_PATH.match(path)
+        if match:
+            return (lambda query: self._post_plan_action(match.group(1))) if method == "POST" else False
+        match = _PLAN_PATH.match(path)
+        if match:
+            return (lambda query: self._get_plan(match.group(1))) if method == "GET" else False
         match = _ACTIONS_PATH.match(path)
         if match:
             return (lambda query: self._post_action(match.group(1))) if method == "POST" else False
@@ -455,7 +466,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(200 if result["accepted"] else 409, result)
 
     def _get_events(self, query: dict[str, list[str]]) -> None:
-        unknown = sorted(set(query) - {"since", "task_id", "limit"})
+        unknown = sorted(set(query) - {"since", "task_id", "limit", "plan_id"})
         if unknown:
             raise _HttpError(400, "invalid_query", f"unknown query parameter(s): {', '.join(unknown)}")
         cursor = service.parse_cursor(_one(query, "since"))
@@ -467,8 +478,39 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             raise _HttpError(400, "invalid_limit", "limit must be a positive integer")
         with self.server.lock:
-            page = service.global_event_page(self.server.ctx, cursor, task_id=_one(query, "task_id"), limit=limit)
+            page = service.global_event_page(self.server.ctx, cursor, task_id=_one(query, "task_id"), limit=limit,
+                                             plan_id=_one(query, "plan_id"))
         self._send(200, page)
+
+    # -- plans (docs/PLANNER.md) ----------------------------------------------------------------
+
+    def _post_plans(self, query: dict[str, list[str]]) -> None:
+        document = self._read_json()
+        with self.server.submit_lock:  # mirror fetches serialize, as for tasks
+            plan, created = plans.create(self.server.ctx, document)
+        self.server.intake_written()
+        self._send(201 if created else 200, plan, {"Location": f"/v1/plans/{plan['plan_id']}"})
+
+    def _get_plans(self, query: dict[str, list[str]]) -> None:
+        unknown = sorted(set(query) - {"status"})
+        if unknown:
+            raise _HttpError(400, "invalid_query", f"unknown query parameter(s): {', '.join(unknown)}")
+        with self.server.lock:
+            document = plans.plan_list(self.server.ctx, status=_one(query, "status"))
+        self._send(200, document)
+
+    def _get_plan(self, plan_id: str) -> None:
+        with self.server.lock:
+            document = plans.plan_document(self.server.ctx, plan_id)
+        self._send(200, document)
+
+    def _post_plan_action(self, plan_id: str) -> None:
+        request = self._read_json()
+        with self.server.lock:
+            result = plans.apply_action(self.server.ctx, plan_id, request)
+        if result["accepted"]:
+            self.server.intake_written()
+        self._send(200 if result["accepted"] else 409, result)
 
     def _get_capacity(self, query: dict[str, list[str]]) -> None:
         with self.server.lock:

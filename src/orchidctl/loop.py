@@ -30,6 +30,8 @@ from . import service
 from .service import Context
 
 OptionsFor = Callable[[Context, str], Mapping[str, Any]]
+# The plan role for a project (docs/PLANNER.md): a ``planner.generate.GatewayPlanner``, or ``None`` when the loop has none.
+PlannerFor = Callable[[Context, str], Any]
 
 # States a supervisor advances on its own. PROVIDER_WAIT and RETRYABLE are woken by this loop's reconcile steps
 # (below) and become READY; BLOCKED, ESCALATED and the terminal states need intake (a human) to move.
@@ -85,6 +87,10 @@ class SupervisorLoop:
     # Confirms remote workers (T3 threads) stopped during start-up recovery; ``None`` blocks tasks with one.
     remote_run_prober: Callable[[Mapping[str, Any]], bool] | None = None
     max_context_build_attempts: int = MAX_CONTEXT_BUILD_ATTEMPTS
+    # The plan role (docs/PLANNER.md). Without one, plans written by hand still execute; a plan waiting for a generated
+    # draft stays GENERATING until a loop with a planner runs.
+    planner_for: PlannerFor | None = None
+    _executor: Any = field(default=None, init=False)
     _reconciler: ProviderWaitReconciler | None = field(default=None, init=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
     _wake: threading.Event = field(default_factory=threading.Event, init=False)
@@ -100,6 +106,7 @@ class SupervisorLoop:
 
         store, now = self.ctx.store, self.clock()
         work: list[dict[str, Any]] = []
+        held = self._plan_tasks()
         for task in store.list_tasks():
             task_id = task["id"]
             has_cancel = any(r["status"] == "pending" for r in store.list_cancellations(task_id))
@@ -111,6 +118,8 @@ class SupervisorLoop:
             has_retry = not paused and any(r["status"] == "pending" for r in store.list_retries(task_id))
             # A scope amendment waiting for the owner is not work: nothing to run until an answer is queued.
             waiting = task["state"] == TaskState.SELF_TEST.value and store.awaiting_owner_amendment(task_id)
+            # A plan's task in DRAFT is held for its dependencies: the plan executor releases it, never the supervisor.
+            waiting = waiting or (task["state"] == TaskState.DRAFT.value and task_id in held)
             driven = task["state"] in DRIVEN_STATES and not paused and not waiting
             if driven or has_cancel or has_revision or has_retry:
                 work.append(task)
@@ -124,6 +133,7 @@ class SupervisorLoop:
         driven = 0
         self._progress = False
         self.reconcile_waits()
+        self.reconcile_plans()
         for task in self.pending():
             if self._stop.is_set():
                 break
@@ -167,6 +177,47 @@ class SupervisorLoop:
                 self._auto_retry(task)
         except Exception as error:  # reading or writing the store failed; the next pass tries again
             self.log(f"orchid loop: wait reconcile failed: {type(error).__name__}: {error}")
+
+    # --- plans: generation, release, dependency blocks, roll-up (docs/PLANNER.md) ----------------------------
+
+    def _plan_tasks(self) -> set[str]:
+        from planner.store import PlanStore
+
+        return set(PlanStore(self.ctx.store).task_ids())
+
+    def plan_executor(self) -> Any:
+        if self._executor is None:
+            from planner.executor import PlanExecutor
+
+            from .plans import executor_validate
+
+            self._executor = PlanExecutor(
+                self.ctx.store, checkout_root=Path(self.ctx.root) / "worktrees" / "plans", validate=executor_validate,
+                log=self.log,
+            )
+        return self._executor
+
+    def reconcile_plans(self) -> None:
+        """Release, block and roll up approved plans; run the plan role for GENERATING ones. Never raises.
+
+        Under STOPPED nothing moves; under PAUSED the bookkeeping continues but no plan role runs (a model call)."""
+
+        try:
+            mode = self.ctx.store.get_control_mode()["mode"]
+            if mode == "STOPPED":
+                return
+            executor = self.plan_executor()
+            changed = executor.tick()
+            if mode == "RUNNING" and not self._stop.is_set():
+                planner_for = self.planner_for
+                changed |= executor.generate_pending(
+                    (lambda project_id: planner_for(self.ctx, project_id)) if planner_for is not None else None
+                )
+                if changed:
+                    changed |= executor.tick()  # a plan approved meanwhile, or a draft that became one
+            self._progress = self._progress or changed
+        except Exception as error:  # the next pass tries again
+            self.log(f"orchid loop: plan reconcile failed: {type(error).__name__}: {error}")
 
     def _provider_reconciler(self) -> ProviderWaitReconciler:
         if self._reconciler is None:

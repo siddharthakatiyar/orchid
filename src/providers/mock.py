@@ -293,6 +293,17 @@ class DeterministicMockProvider:
         tests_claimed = tuple(
             result for result in command_results if result.get("test_id") is not None
         ) or tuple(plan.get("test_results", []))
+        plan_output = None
+        if request.worker.role == "plan":
+            # The planner (docs/PLANNER.md): ``plan_outputs[n]`` is the plan reported on attempt n+1 (the last one
+            # repeats), so a fixture can give an invalid first draft and a valid retry. Data, never generated behavior.
+            outputs = plan.get("plan_outputs")
+            if isinstance(outputs, (list, tuple)) and outputs:
+                plan_output = outputs[min(max(request.worker.attempt, 1), len(outputs)) - 1]
+            else:
+                plan_output = plan.get("plan_output")
+            if not isinstance(plan_output, Mapping):
+                return raw(AdapterStatus.INVALID_OUTPUT, safe_error_code="mock_plan_output_missing")
         output = WorkerOutput(
             execution_id=request.worker.execution_id, task_id=request.worker.task_id, role=request.worker.role,
             status="completed", summary=str(plan.get("summary", "Applied deterministic mock plan.")), files_changed=tuple(changed),
@@ -307,6 +318,7 @@ class DeterministicMockProvider:
             ), blockers=tuple(plan.get("blockers", [])),
             open_questions=tuple(plan.get("open_questions", [])),
             scope_amendment=plan.get("scope_amendment"),
+            plan=deepcopy(dict(plan_output)) if plan_output is not None else None,
         )
         request.output_path.parent.mkdir(parents=True, exist_ok=True)
         request.output_path.write_text(json.dumps(output.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")

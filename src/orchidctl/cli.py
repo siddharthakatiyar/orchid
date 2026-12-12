@@ -126,6 +126,35 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("capacity", parents=[common], help="worker slots and provider availability")
 
+    plan = commands.add_parser("plan", help="plans: an objective decomposed into a DAG of tasks (docs/PLANNER.md)")
+    plan_commands = plan.add_subparsers(dest="plan_command", required=True, metavar="action")
+    pcreate = plan_commands.add_parser(
+        "create", parents=[common],
+        help="submit a plan_submission (with a hand-written draft, or for the plan role to draft)")
+    pcreate.add_argument("plan", help="path to a JSON file, '-' for stdin, or an inline JSON object")
+    pshow = plan_commands.add_parser("show", parents=[common], help="show one plan: its nodes and, once approved, their tasks")
+    pshow.add_argument("plan_id")
+    plist = plan_commands.add_parser("list", parents=[common], help="list plans")
+    plist.add_argument("--status", help="only plans in this status")
+    for name, text in (("approve", "approve the current draft: its tasks are created and run in dependency order"),
+                       ("reject", "reject the current draft"),
+                       ("revise", "ask for a new draft (owner notes for the plan role, or a hand-written draft)")):
+        action = plan_commands.add_parser(name, parents=[common], help=text)
+        action.add_argument("plan_id")
+        action.add_argument("--revision", type=int,
+                            help="the revision you decide on (default: the current one; a stale revision is refused)")
+        action.add_argument("--idempotency-key", help="deduplicates a retried command")
+        if name == "reject":
+            action.add_argument("--reason", help="why; recorded with the revision")
+        if name == "revise":
+            source = action.add_mutually_exclusive_group(required=True)
+            source.add_argument("--notes", help="what to change, for the plan role")
+            source.add_argument("--notes-file", help="file with the notes, or '-' for stdin")
+            source.add_argument("--draft", help="a hand-written plan_draft: JSON file, '-' or inline JSON")
+    pevents = plan_commands.add_parser("events", parents=[common], help="the plan's events and its tasks' events")
+    pevents.add_argument("plan_id")
+    pevents.add_argument("--since", help="cursor: a previous page's next_cursor")
+
     serve = commands.add_parser(
         "serve", parents=[common],
         help="serve the Execution API over HTTP on a loopback address (docs/EXECUTION_API.md)",
@@ -193,6 +222,9 @@ def _event_line(event: dict[str, Any]) -> str:
         summary = f"{payload['gate']} {payload['status']}"
     elif event["type"] == "approval_required":
         summary = f"{payload['gate']}: {payload['summary']}"
+    elif event["type"] == "plan_status_changed":
+        summary = f"{payload['plan_id']} r{payload['revision']} {payload['from'] or '-'} -> {payload['to']}" + (
+            f" ({payload['reason']})" if payload.get("reason") else "")
     elif event["type"].startswith("scope_amendment_"):
         by = payload.get("decided_by")
         summary = f"#{payload['amendment_id']} {', '.join(payload['paths'])}" + (
@@ -455,6 +487,87 @@ def _cmd_capacity(ctx: Context, args: argparse.Namespace) -> int:
     return service.EXIT_OK
 
 
+def _plan_text(plan: dict[str, Any]) -> str:
+    lines = [
+        f"plan: {plan['plan_id']}",
+        f"status: {plan['status']}" + (f" ({plan['status_reason']})" if plan.get("status_reason") else ""),
+        f"revision: {plan['revision']}" + (f" (approved: {plan['approved_revision']})" if plan.get("approved_revision") else ""),
+        f"project: {plan['project_id']}",
+        f"objective: {plan['objective'].splitlines()[0][:200]}",
+    ]
+    if plan.get("counts"):
+        counts = plan["counts"]
+        lines.append(f"tasks: {counts['done']}/{counts['total']} done, {counts['active']} active, "
+                     f"{counts['waiting']} waiting, {counts['blocked']} blocked")
+    for node in plan["nodes"]:
+        deps = ",".join(node["depends_on"]) or "-"
+        line = f"node: {node['id']} [{node['size']}] {node['title']} (after: {deps})"
+        if node.get("task_id"):
+            line += f" -> {node['task_id']} {node['state']}"
+        lines.append(line)
+    lines.extend(f"warning: {warning}" for warning in plan.get("warnings", []))
+    return "\n".join(lines)
+
+
+def _cmd_plan(ctx: Context, args: argparse.Namespace) -> int:
+    from . import plans
+
+    command = args.plan_command
+    if command in {"create", "show"}:
+        if command == "create":
+            document, created = plans.create(ctx, _read_submission(args.plan))
+        else:
+            document, created = plans.plan_document(ctx, args.plan_id), None
+        if args.json:
+            _out(_dump(document))
+        else:
+            if created is not None:
+                _out(("created " if created else "already created ") + document["plan_id"])
+            _out(_plan_text(document))
+        return service.EXIT_OK
+    if command == "list":
+        listing = plans.plan_list(ctx, status=args.status)
+        if args.json:
+            _out(_dump(listing))
+        else:
+            for item in listing["plans"]:
+                _out("\t".join([item["plan_id"], item["status"], f"r{item['revision']}", item["project_id"],
+                                item["objective"].splitlines()[0][:100]]))
+        return service.EXIT_OK
+    if command == "events":
+        page = service.global_event_page(ctx, service.parse_cursor(args.since), plan_id=args.plan_id)
+        if args.json:
+            _out(_dump(page))
+        else:
+            for event in page["events"]:
+                _out(_event_line(event))
+        return service.EXIT_OK
+    if command == "approve":
+        result = plans.approve(ctx, args.plan_id, revision=args.revision, idempotency_key=args.idempotency_key)
+    elif command == "reject":
+        result = plans.reject(ctx, args.plan_id, revision=args.revision, notes=args.reason,
+                              idempotency_key=args.idempotency_key)
+    else:
+        notes, draft = args.notes, None
+        if args.notes_file is not None:
+            try:
+                notes = sys.stdin.read() if args.notes_file == "-" else Path(args.notes_file).read_text(encoding="utf-8")
+            except OSError as error:
+                raise CliError("invalid_notes", f"cannot read notes file: {error.strerror}", service.EXIT_INVALID) from None
+        if args.draft is not None:
+            draft = _read_submission(args.draft)
+        result = plans.revise(ctx, args.plan_id, revision=args.revision, notes=notes, draft=draft,
+                              idempotency_key=args.idempotency_key)
+    if args.json:
+        _out(_dump(result))
+    elif result["accepted"]:
+        _out(f"{command}: {result['plan_id']} is {result['status']} (revision {result['revision']})"
+             + (f": {result['reason']}" if result.get("reason") else ""))
+    else:
+        _out(f"refused: {result.get('reason', 'action refused')} (status {result['status']}, revision {result['revision']})")
+    return service.EXIT_OK if result["accepted"] else service.EXIT_REFUSED
+
+
 def _loop_options(path: str | None, t3_config: str | None = None) -> Callable[[Context, str], dict[str, Any]]:
     if t3_config:
         if path:
@@ -481,6 +594,28 @@ def _loop_options(path: str | None, t3_config: str | None = None) -> Callable[[C
     return lambda ctx, project_id: dict(options)
 
 
+def _loop_planner(path: str | None, engine: Any) -> Callable[[Context, str], Any] | None:
+    """The loop's plan role (docs/PLANNER.md): ``[t3.roles.plan]`` under ``--t3-config``, or the mock fed by the
+    ``plan_outputs`` list of a ``--loop-plan`` file. ``None`` when neither configures one."""
+
+    if engine is not None:
+        return engine.planner_for if getattr(engine, "plan", None) is not None else None
+    if not path:
+        return None
+    try:
+        outputs = json.loads(Path(path).read_text(encoding="utf-8")).get("plan_outputs")
+    except (OSError, ValueError, AttributeError) as error:
+        raise CliError("invalid_server_config", f"cannot use --loop-plan {path}: {error}", service.EXIT_INVALID) from None
+    if outputs is None:
+        return None
+    if not isinstance(outputs, list) or not outputs or not all(isinstance(item, dict) for item in outputs):
+        raise CliError("invalid_server_config", f"--loop-plan {path}: plan_outputs must be a non-empty list of objects",
+                       service.EXIT_INVALID)
+    from planner.generate import mock_planner
+
+    return mock_planner(outputs)
+
+
 def _cmd_serve(ctx: Context, args: argparse.Namespace) -> int:
     import signal
     import threading
@@ -499,6 +634,7 @@ def _cmd_serve(ctx: Context, args: argparse.Namespace) -> int:
         loop = SupervisorLoop(
             ctx, options_for, interval=args.loop_interval,
             remote_run_prober=getattr(engine, "remote_run_prober", None),
+            planner_for=_loop_planner(args.loop_plan, engine),
         )
     try:
         token = server.read_token(args.token_file)
@@ -544,6 +680,7 @@ _COMMANDS: dict[str, Callable[[Context, argparse.Namespace], int]] = {
     "recover": _cmd_recover,
     "policy": _cmd_policy,
     "capacity": _cmd_capacity,
+    "plan": _cmd_plan,
     "serve": _cmd_serve,
     "provider-wait-tick": _cmd_tick,
     "topped-up": _cmd_topped_up,
