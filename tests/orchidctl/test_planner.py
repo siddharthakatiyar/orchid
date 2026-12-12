@@ -506,6 +506,32 @@ def test_a_high_risk_plan_task_stops_at_the_human_gate(rig: Rig, api: Client) ->
     assert plan["status"] == "BLOCKED" and "high_risk_requires_human" in plan["status_reason"]
 
 
+def test_a_plan_task_whose_repository_check_fails_is_blocked_and_retry_runs_it(
+        rig: Rig, api: Client, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contracts import ContractValidationError
+    from supervisor import supervisor as supervisor_module
+
+    real = supervisor_module.validate_task_repository
+    failing = {f"{PLAN_ID}-a"}
+
+    def check(task: Any) -> None:
+        if task["task_id"] in failing:
+            raise ContractValidationError("frozen interface location is not readable at base_sha: api.py")
+        real(task)
+
+    monkeypatch.setattr(supervisor_module, "validate_task_repository", check)
+    _approve(rig, api, rig.submission(with_draft=draft(node("a"), node("b", "a"))))
+    loop = rig.loop()
+    rig.run_until(loop, lambda: rig.state("a") == "BLOCKED")
+    a = rig.ctx.store.get_task(f"{PLAN_ID}-a")
+    assert a["state_reason"] == "repository_check_failed: frozen interface location is not readable at base_sha: api.py"
+    assert a["attempts"] == [] and rig.state("b") == "DRAFT"
+    failing.clear()
+    assert service.retry(rig.ctx, f"{PLAN_ID}-a")["accepted"]
+    rig.run_until(loop, lambda: rig.plan()["status"] == "DONE")
+    assert rig.state("a") == rig.state("b") == "DONE"
+
+
 def test_dependents_never_start_without_their_dependencies_work(rig: Rig, api: Client) -> None:
     _approve(rig, api)
     loop = rig.loop()

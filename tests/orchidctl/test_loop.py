@@ -14,6 +14,7 @@ from typing import Any, Iterator
 import pytest
 
 from orchidctl import cli, loop as loop_module, server, service
+from state import TaskState
 from orchidctl.loop import SupervisorLoop, ticket_for
 from supervisor.demo import create_demo_fixture
 from tests.orchidctl.conftest import assert_valid
@@ -87,9 +88,9 @@ def _loop(rig: Rig, **kw: Any) -> SupervisorLoop:
 
 def test_the_loop_drives_an_http_submitted_task_to_done_and_events_stream(rig: Rig, api: Client) -> None:
     status, created = api.post("/v1/tasks", rig.submission())
-    assert status == 201 and created["state"] == "READY"
+    assert status == 201 and created["state"] == "DRAFT"
     time.sleep(0.3)
-    assert api.get(f"/v1/tasks/{TASK}")[1]["state"] == "READY"  # the API alone drives nothing
+    assert api.get(f"/v1/tasks/{TASK}")[1]["state"] == "DRAFT"  # the API alone drives nothing
 
     loop = _loop(rig)
     loop.start()
@@ -108,6 +109,147 @@ def test_the_loop_drives_an_http_submitted_task_to_done_and_events_stream(rig: R
     project = rig.ctx.store.get_project(task["project_id"])
     head = subprocess.run(["git", "-C", project["repo_path"], "rev-parse", "main"], capture_output=True, text=True).stdout.strip()
     assert head != rig.fixture.base_sha
+
+
+def _transitions(rig: Rig) -> list[tuple[str, str, str]]:
+    return [(e["from_state"], e["to_state"], e["actor"]) for e in rig.ctx.store.list_events(task_id=TASK)
+            if e["event_type"] == "task_transitioned"]
+
+
+def test_an_ordinary_api_task_is_accepted_by_the_supervisor_and_runs_to_done(rig: Rig, api: Client) -> None:
+    api.post("/v1/tasks", rig.submission())
+    assert _transitions(rig) == []
+    assert _loop(rig).tick() == 1 and rig.ctx.store.get_task(TASK)["state"] == "DONE"
+    assert _transitions(rig)[0] == ("DRAFT", "READY", "supervisor")
+    assert rig.ctx.store.get_artifact(f"ticket-{TASK}")["kind"] == "task_contract"
+
+
+def test_a_high_risk_api_task_stops_at_the_human_gate(rig: Rig, api: Client) -> None:
+    document = rig.submission()
+    document["task"]["risk"] = "high_risk"
+    status, created = api.post("/v1/tasks", document)
+    assert status == 201 and created["state"] == "DRAFT"
+    loop = _loop(rig)
+    assert loop.tick() == 1
+    task = rig.ctx.store.get_task(TASK)
+    assert task["state"] == "BLOCKED" and task["state_reason"] == "high_risk_requires_human" and task["attempts"] == []
+    assert _transitions(rig) == [("DRAFT", "BLOCKED", "supervisor")]
+    assert rig.ctx.store.get_artifact(f"ticket-{TASK}")["payload"] == {"risk": "high_risk"}
+    assert loop.pending() == [] and loop.tick() == 0  # a human decides; the loop never runs it on its own
+    status, page = api.get("/v1/events?since=0")
+    assert status == 200
+    assert_valid(page, "event_page")
+    blocked = [e["payload"] for e in page["events"] if e["type"] == "blocked"]
+    assert blocked == [{"reason": "high_risk_requires_human", "reason_code": "high_risk_requires_human"}]
+
+    revise = {"schema_version": "orchid.execution-api/v1", "kind": "action_request", "idempotency_key": "v-1",
+              "action": "revise", "feedback": "status?"}
+    status, refused = api.post(f"/v1/tasks/{TASK}/actions", revise)
+    assert status == 409 and refused["accepted"] is False and refused["state"] == "BLOCKED"
+    assert refused["reason"] == ("the task is blocked with high_risk_requires_human: "
+                                 "approve it with retry before revising")
+    assert_valid(refused, "action_result")
+    assert rig.ctx.store.list_revisions(TASK) == []
+
+    count = len(rig.ctx.store.list_events(task_id=TASK))
+    status, replay = api.post("/v1/tasks", document)  # an identical resubmit is a replay: it changes nothing
+    assert status == 200 and replay["state"] == "BLOCKED"
+    assert len(rig.ctx.store.list_events(task_id=TASK)) == count
+
+    status, result = api.post(f"/v1/tasks/{TASK}/actions", {
+        "schema_version": "orchid.execution-api/v1", "kind": "action_request", "idempotency_key": "r-1",
+        "action": "retry"})
+    assert status == 200 and result["status"] == "pending"
+    loop.tick()
+    assert rig.ctx.store.get_task(TASK)["state"] == "DONE"  # the owner's retry is the human decision
+
+
+def _action(action: str, key: str, **extra: Any) -> dict[str, Any]:
+    return {"schema_version": "orchid.execution-api/v1", "kind": "action_request", "idempotency_key": key,
+            "action": action, **extra}
+
+
+def test_a_revision_queued_before_the_high_risk_gate_is_not_applied(rig: Rig, api: Client) -> None:
+    document = rig.submission()
+    document["task"]["risk"] = "high_risk"
+    api.post("/v1/tasks", document)
+    loop = _loop(rig)
+    loop.tick()
+    rig.ctx.store._write(lambda conn: conn.execute(  # a pending row written before revise was refused here
+        "INSERT INTO task_revisions(task_id, idempotency_key, feedback, feedback_sha256, requested_from_state,"
+        " requested_by, requested_at) VALUES (?, 'old', 'status?', 'x', 'BLOCKED', 'operator', '2026-01-01T00:00:00Z')",
+        (TASK,)))
+    assert rig.ctx.store.begin_revision(TASK) is None
+    loop.tick()
+    task = rig.ctx.store.get_task(TASK)
+    assert task["state"] == "BLOCKED" and task["state_reason"] == "high_risk_requires_human" and task["attempts"] == []
+
+
+def test_a_failing_repository_check_blocks_an_api_task_and_retry_or_revise_reruns_it(
+        rig: Rig, api: Client, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contracts import ContractValidationError
+    from supervisor import supervisor as supervisor_module
+
+    real = supervisor_module.validate_task_repository
+    failures = [2]
+
+    def flaky(task: Any) -> None:
+        if failures[0]:
+            failures[0] -= 1
+            raise ContractValidationError("task base_sha is not reachable from the default branch")
+        real(task)
+
+    monkeypatch.setattr(supervisor_module, "validate_task_repository", flaky)
+    api.post("/v1/tasks", rig.submission())
+    loop = _loop(rig)
+    assert loop.tick() == 1
+    task = rig.ctx.store.get_task(TASK)
+    reason = "repository_check_failed: task base_sha is not reachable from the default branch"
+    assert task["state"] == "BLOCKED" and task["state_reason"] == reason and task["attempts"] == []
+    assert rig.ctx.store.get_artifact(f"ticket-{TASK}") is None
+    assert loop.pending() == []
+    status, page = api.get(f"/v1/events?task_id={TASK}")
+    assert_valid(page, "event_page")
+    assert [e["payload"] for e in page["events"] if e["type"] == "blocked"] == [
+        {"reason": reason, "reason_code": "repository_check_failed"}]
+
+    status, queued = api.post(f"/v1/tasks/{TASK}/actions", _action("revise", "v-1", feedback="fixed the branch"))
+    assert status == 200 and queued["accepted"] is True
+    loop.tick()  # the revision makes it READY; the checks run again (still failing) before any dispatch
+    task = rig.ctx.store.get_task(TASK)
+    assert task["state"] == "BLOCKED" and task["state_reason"] == reason and task["attempts"] == []
+
+    status, retried = api.post(f"/v1/tasks/{TASK}/actions", _action("retry", "r-1"))
+    assert status == 200 and retried["status"] == "pending"
+    loop.tick()
+    assert rig.ctx.store.get_task(TASK)["state"] == "DONE"
+    assert rig.ctx.store.get_artifact(f"ticket-{TASK}") is not None
+
+
+@pytest.mark.parametrize("risk, final", [("high_risk", "BLOCKED"), ("ordinary", "DONE")])
+def test_a_task_left_ready_by_the_old_intake_goes_through_the_accept_checks(
+        rig: Rig, api: Client, risk: str, final: str) -> None:
+    document = rig.submission()
+    document["task"]["risk"] = risk
+    api.post("/v1/tasks", document)
+    rig.ctx.store.transition_task(  # what intake did before: DRAFT -> READY with no ticket and no checks
+        TASK, TaskState.READY, actor="orchidctl",
+        evidence=[{"kind": "commit", "id": "base", "sha256": None, "git_sha": rig.fixture.base_sha, "path": None}])
+    _loop(rig).tick()
+    task = rig.ctx.store.get_task(TASK)
+    assert task["state"] == final
+    assert rig.ctx.store.get_artifact(f"ticket-{TASK}")["payload"] == {"risk": risk}
+    if final == "BLOCKED":
+        assert task["state_reason"] == "high_risk_requires_human" and task["attempts"] == []
+
+
+def test_a_replay_of_an_api_task_before_the_supervisor_runs_leaves_it_draft(rig: Rig, api: Client) -> None:
+    status, created = api.post("/v1/tasks", rig.submission())
+    assert status == 201
+    count = len(rig.ctx.store.list_events(task_id=TASK))
+    status, replay = api.post("/v1/tasks", rig.submission())
+    assert status == 200 and replay == created and replay["state"] == "DRAFT"
+    assert len(rig.ctx.store.list_events(task_id=TASK)) == count
 
 
 def test_a_restart_resumes_from_durable_state_and_a_driven_task_is_left_alone(rig: Rig, api: Client) -> None:
@@ -170,7 +312,7 @@ def test_a_failing_task_backs_off_and_does_not_stop_the_loop(rig: Rig, api: Clie
     assert loop.tick() == 0  # backed off, not hot-looping
     now[0] += 3
     assert loop.tick() == 2
-    assert rig.ctx.store.get_task(TASK)["state"] == "READY"  # nothing was lost or half-applied
+    assert rig.ctx.store.get_task(TASK)["state"] == "DRAFT"  # nothing was lost or half-applied
 
 
 def test_ticket_for_is_the_wire_task_plus_server_fields(rig: Rig, api: Client) -> None:

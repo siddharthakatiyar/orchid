@@ -249,6 +249,7 @@ def test_the_overall_deadline_escalates_a_task_that_has_waited_too_long(rig, eng
 def retryable(rig: Rig) -> None:
     store = rig.ctx.store
     evidence = [{"kind": "commit", "id": "base", "sha256": None, "git_sha": rig.fixture.base_sha, "path": None}]
+    store.transition_task(TASK, TaskState.READY, evidence=evidence, actor="supervisor")
     store.claim_task(TASK, "w1")
     store.transition_task(TASK, TaskState.RETRYABLE, evidence=evidence, reason="tests failed")
 
@@ -331,6 +332,7 @@ def test_retry_is_refused_outside_blocked_and_retryable(rig, engine, clock, curr
     engine.limited = False
     submit(rig)
     evidence = [{"kind": "commit", "id": "base", "sha256": None, "git_sha": rig.fixture.base_sha, "path": None}]
+    rig.ctx.store.transition_task(TASK, TaskState.READY, evidence=evidence, actor="supervisor")
     if current == "ESCALATED":
         rig.ctx.store.transition_task(TASK, TaskState.ESCALATED, evidence=evidence, reason="needs a human")
     elif current == "PROVIDER_WAIT":

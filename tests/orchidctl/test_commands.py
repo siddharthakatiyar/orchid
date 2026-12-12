@@ -28,7 +28,7 @@ def test_status_json_validates_against_the_task_schema(env, capsys) -> None:
     code, document = env.json(capsys, "status", TASK)
     assert code == 0
     assert_valid(document, "task")
-    assert document["state"] == "READY" and document["candidate"] is None
+    assert document["state"] == "DRAFT" and document["candidate"] is None
 
 
 def test_status_human_text_is_stable(env, capsys) -> None:
@@ -37,12 +37,13 @@ def test_status_human_text_is_stable(env, capsys) -> None:
     assert code == 0
     fields = [line.split(": ", 1)[0] for line in out.splitlines()]
     assert fields == ["task", "state", "correlation", "project", "title", "revision", "attempts", "created", "updated"]
-    assert out.splitlines()[1] == "state: READY"
+    assert out.splitlines()[1] == "state: DRAFT"
     assert out.splitlines()[6] == "attempts: 0/3"
 
 
 def test_status_reflects_attempts_and_block_reason(env, capsys) -> None:
     env.submit(capsys)
+    env.accept(TASK)
     store = env.store
     store.claim_task(TASK, "worker-1")
     store.transition_task(TASK, TaskState.BLOCKED, evidence=_commit_evidence(env.remote.first), reason="needs a human")
@@ -89,7 +90,7 @@ def test_list_human_output_is_tab_separated(env, capsys) -> None:
     code, out, _ = env.run(capsys, "list")
     assert code == 0
     task_id, state, project, title = out.rstrip("\n").split("\t")
-    assert (task_id, state, project) == (TASK, "READY", "example.test-acme-api")
+    assert (task_id, state, project) == (TASK, "DRAFT", "example.test-acme-api")
     assert title.startswith("Rotate refresh tokens")
 
 
@@ -103,6 +104,7 @@ def test_list_of_an_empty_root_is_empty_not_an_error(env, capsys) -> None:
 
 def test_events_page_validates_and_since_resumes(env, capsys) -> None:
     env.submit(capsys)
+    env.accept(TASK)
     code, page = env.json(capsys, "events", TASK)
     assert code == 0
     assert_valid(page, "event_page")
@@ -118,6 +120,7 @@ def test_events_page_validates_and_since_resumes(env, capsys) -> None:
 
 def test_events_human_lines_are_tab_separated(env, capsys) -> None:
     env.submit(capsys)
+    env.accept(TASK)
     _, out, _ = env.run(capsys, "events", TASK)
     rows = [line.split("\t") for line in out.splitlines()]
     assert [row[2] for row in rows] == ["accepted", "state_changed"]
@@ -127,6 +130,7 @@ def test_events_human_lines_are_tab_separated(env, capsys) -> None:
 
 def test_events_map_orchid_transitions_to_contract_event_types(env, capsys) -> None:
     env.submit(capsys)
+    env.accept(TASK)
     store = env.store
     sha = _commit_evidence(env.remote.first)
     store.claim_task(TASK, "w1")
@@ -172,6 +176,7 @@ def test_events_for_unknown_task_and_bad_cursor(env, capsys) -> None:
 
 def test_follow_drains_and_stops_when_the_task_is_terminal(env, capsys) -> None:
     env.submit(capsys)
+    env.accept(TASK)
     env.store.transition_task(TASK, TaskState.CANCELLED, evidence=_commit_evidence(env.remote.first), reason="stop")
     code, out, _ = env.run(capsys, "events", TASK, "--follow", "--json", "--interval", "0.01")
     assert code == 0
@@ -183,6 +188,7 @@ def test_follow_drains_and_stops_when_the_task_is_terminal(env, capsys) -> None:
 
 def test_follow_streams_new_events_as_they_arrive(env, capsys) -> None:
     env.submit(capsys)
+    env.accept(TASK)
     store = env.store
 
     def later() -> None:
@@ -218,13 +224,13 @@ def test_cancel_writes_intake_and_reports_a_pending_receipt(env, capsys) -> None
     assert code == 0
     assert_valid(result, "action_result")
     assert result["accepted"] is True and result["status"] == "pending" and result["action"] == "cancel"
-    assert result["state"] == "READY"  # the CLI wrote intake only; the supervisor owns the transition
+    assert result["state"] == "DRAFT"  # the CLI wrote intake only; the supervisor owns the transition
     _, page = env.json(capsys, "events", TASK)
     assert result["event_sequence"] == page["events"][-1]["sequence"]
     assert page["events"][-1]["actor"] == "operator"
     assert page["events"][-1]["payload"]["reason"] == "cancel requested: no longer needed"
     _, task = env.json(capsys, "status", TASK)
-    assert task["state"] == "READY"
+    assert task["state"] == "DRAFT"
     env.store.reconcile_cancellations(TASK)  # what the supervisor does at its next pass
     _, task = env.json(capsys, "status", TASK)
     assert task["state"] == "CANCELLED"
@@ -237,7 +243,7 @@ def test_cancel_is_idempotent(env, capsys) -> None:
     assert code == 0 and again["accepted"] is True
     assert again["event_sequence"] == first["event_sequence"]
     assert_valid(again, "action_result")
-    assert len(env.store.list_events(task_id=TASK)) == 3  # no second cancel event
+    assert len(env.store.list_events(task_id=TASK)) == 2  # no second cancel event
 
 
 def test_cancel_of_a_finished_task_is_refused_with_exit_4(env, capsys) -> None:
@@ -253,7 +259,7 @@ def test_cancel_of_a_finished_task_is_refused_with_exit_4(env, capsys) -> None:
 
 def test_cancel_human_output_and_unknown_task(env, capsys) -> None:
     env.submit(capsys)
-    assert env.run(capsys, "cancel", TASK)[:2] == (0, f"cancel requested for {TASK} (state READY; the supervisor applies it)\n")
+    assert env.run(capsys, "cancel", TASK)[:2] == (0, f"cancel requested for {TASK} (state DRAFT; the supervisor applies it)\n")
     env.store.reconcile_cancellations(TASK)
     assert env.run(capsys, "cancel", TASK)[:2] == (0, f"cancelled {TASK} (state CANCELLED)\n")
     assert env.json(capsys, "cancel", "nope")[0] == 3

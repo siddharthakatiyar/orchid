@@ -1,6 +1,6 @@
 """The reconcile loop behind ``orchidctl serve --loop`` (docs/SUPERVISOR_LOOP.md).
 
-The API only writes intake (a ``READY`` task, a pending cancellation, a pending revision). This loop is the other half:
+The API only writes intake (a ``DRAFT`` task, a pending cancellation, a pending revision). This loop is the other half:
 level-triggered, it reads durable state on every pass, builds the project's supervisor through
 ``service.build_supervisor`` (so its standing policy, ``context_provider`` included, applies) and drives each task
 that has work. It keeps no queue of its own: a restart rebuilds the same picture from the store, and

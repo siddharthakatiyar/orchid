@@ -3,7 +3,7 @@
 `orchidctl serve --loop` adds the half the Execution API leaves out: something that drives submitted tasks. It is **off by
 default**; without `--loop` the server behaves exactly as before ([EXECUTION_API.md](EXECUTION_API.md)).
 
-**Design axiom, unchanged.** The API only writes intake (`POST /v1/tasks` → a `READY` task; `cancel` / `revise` / `pause` →
+**Design axiom, unchanged.** The API only writes intake (`POST /v1/tasks` → a `DRAFT` task, which the supervisor's accept step takes to `READY`, or to `BLOCKED` for a `high_risk` task or a failed repository check ([EXECUTION_API.md](EXECUTION_API.md#accept)); `cancel` / `revise` / `pause` →
 rows and events). The loop reconciles. State lives in the store, never in the loop: it keeps no queue, so a crash or restart
 rebuilds the same picture from SQLite, and `supervisor.recovery` (level-triggered) runs once at start.
 

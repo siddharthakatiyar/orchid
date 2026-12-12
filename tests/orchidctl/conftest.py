@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from orchidctl import cli, service
-from state import StateStore
+from state import StateStore, TaskState
 from tests.git.remote_fixture import Remote
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -57,6 +57,14 @@ class Env:
         code, document = self.json(capsys, "submit", self.write("sub.json", self.submission(**overrides)))
         assert code == 0, document
         return document
+
+    def accept(self, task_id: str) -> None:
+        """What the supervisor's accept step records for an ``ordinary`` task: DRAFT -> READY."""
+
+        store = self.store
+        base = store.get_task(task_id)["base_sha"]
+        store.transition_task(task_id, TaskState.READY, actor="supervisor",
+                              evidence=[{"kind": "commit", "id": "base", "sha256": None, "git_sha": base, "path": None}])
 
     @property
     def store(self) -> StateStore:

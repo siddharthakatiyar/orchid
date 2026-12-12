@@ -185,12 +185,12 @@ def test_submit_is_idempotent_on_correlation_id_and_revision(api, env) -> None:
     status, created, headers = api.request("POST", "/v1/tasks", document)
     assert status == 201 and headers["Location"] == f"/v1/tasks/{TASK}"
     assert_valid(created, "task")
-    assert created["state"] == "READY"  # written to intake; the supervisor reconciles from here
+    assert created["state"] == "DRAFT"  # written to intake; the supervisor's accept step takes it from here
 
     status, replay = api.post("/v1/tasks", document)
     assert status == 200 and replay == created
     assert len(env.store.list_tasks()) == 1
-    assert len(env.store.list_events(task_id=TASK)) == 2  # one accepted, one READY: nothing appended by the replay
+    assert len(env.store.list_events(task_id=TASK)) == 1  # one accepted: nothing appended by the replay
 
     changed = json.loads(json.dumps(document))
     changed["task"]["objective"] += " (different)"
@@ -223,7 +223,7 @@ def test_concurrent_identical_submits_create_one_task(api, env) -> None:
 def test_submit_does_not_drive_state(api, env) -> None:
     api.post("/v1/tasks", _submission(env))
     task = env.store.get_task(TASK)
-    assert task["state"] == "READY" and task["attempts"] == []  # no claim, no worker: intake only
+    assert task["state"] == "DRAFT" and task["attempts"] == []  # no accept, no claim, no worker: intake only
 
 
 def test_submit_repository_failures_leave_nothing_behind(api, env) -> None:
@@ -310,11 +310,11 @@ def test_cancel_action_and_its_refusal(api, env) -> None:
                "action": "cancel", "reason": "no longer needed"}
     status, result = api.post(f"/v1/tasks/{TASK}/actions", request)
     assert status == 200 and result["accepted"] is True and result["status"] == "pending"
-    assert result["state"] == "READY"  # intake only: the supervisor applies the cancellation
+    assert result["state"] == "DRAFT"  # intake only: the supervisor applies the cancellation
     assert_valid(result, "action_result")
     status, again = api.post(f"/v1/tasks/{TASK}/actions", request)  # a retried POST records once
     assert status == 200 and again == result
-    assert len(env.store.list_events(task_id=TASK)) == 3
+    assert len(env.store.list_events(task_id=TASK)) == 2
 
     env.sql("UPDATE tasks SET state = 'DONE' WHERE id = ?", TASK)
     status, refused = api.post(f"/v1/tasks/{TASK}/actions", {**request, "idempotency_key": "k2"})
@@ -332,22 +332,22 @@ def test_actions_the_engine_cannot_do_are_501_not_implemented(api, env, extra) -
     status, error = api.post(f"/v1/tasks/{TASK}/actions", request)
     assert status == 501 and error["code"] == "not_implemented" and extra["action"] in error["message"]
     assert_valid(error, "error")
-    assert env.store.get_task(TASK)["state"] == "READY"  # nothing changed
+    assert env.store.get_task(TASK)["state"] == "DRAFT"  # nothing changed
 
 
 def test_revise_pause_resume_over_http(api, env) -> None:
     api.post("/v1/tasks", _submission(env))
     base = {"schema_version": "orchid.execution-api/v1", "kind": "action_request"}
     status, paused = api.post(f"/v1/tasks/{TASK}/actions", {**base, "idempotency_key": "p", "action": "pause", "reason": "hold"})
-    assert status == 200 and paused["accepted"] is True and paused["state"] == "READY"
+    assert status == 200 and paused["accepted"] is True and paused["state"] == "DRAFT"
     assert_valid(paused, "action_result")
     assert env.store.is_task_paused(TASK)
     status, resumed = api.post(f"/v1/tasks/{TASK}/actions", {**base, "idempotency_key": "r", "action": "resume"})
     assert status == 200 and resumed["accepted"] is True and not env.store.is_task_paused(TASK)
-    # revise on a READY task: refused with 409 and an action_result that names the allowed states
+    # revise on a DRAFT task: refused with 409 and an action_result that names the allowed states
     revise = {**base, "idempotency_key": "v", "action": "revise", "feedback": "tighten the tests"}
     status, refused = api.post(f"/v1/tasks/{TASK}/actions", revise)
-    assert status == 409 and refused["accepted"] is False and "READY" in refused["reason"] and "DONE" in refused["reason"]
+    assert status == 409 and refused["accepted"] is False and "DRAFT" in refused["reason"] and "DONE" in refused["reason"]
     assert_valid(refused, "action_result")
     env.sql("UPDATE tasks SET state = 'DONE' WHERE id = ?", TASK)
     status, queued = api.post(f"/v1/tasks/{TASK}/actions", revise)
@@ -383,6 +383,8 @@ def test_events_since_cursor_from_the_global_log(api, env) -> None:
     second = _submission(env)
     second["correlation_id"] = "FRIDAY-1422"
     api.post("/v1/tasks", second)
+    env.accept(TASK)
+    env.accept("FRIDAY-1422-r1")
 
     status, page = api.get("/v1/events")
     assert status == 200
@@ -419,6 +421,7 @@ def test_events_unknown_task_filter_is_404(api) -> None:
 
 def test_capacity_reflects_running_tasks_and_the_availability_tracker(api, env) -> None:
     api.post("/v1/tasks", _submission(env))
+    env.accept(TASK)
     env.store.claim_task(TASK, "w1")
     from contracts.limits import LimitKind, LimitSignal
     from datetime import UTC, datetime, timedelta
@@ -449,7 +452,7 @@ def test_http_documents_equal_orchidctl_documents(api, env, capsys) -> None:
     http_result = api.post(f"/v1/tasks/{TASK}/actions", request)[1]
     _, cli_result = env.json(capsys, "cancel", TASK)
     assert http_result["accepted"] and cli_result["accepted"]
-    assert http_result["state"] == cli_result["state"] == "READY"
+    assert http_result["state"] == cli_result["state"] == "DRAFT"
     assert http_result["status"] == cli_result["status"] == "pending"
     assert http_result["action"] == cli_result["action"] == "cancel"
 

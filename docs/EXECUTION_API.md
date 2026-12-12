@@ -4,9 +4,9 @@
 loopback address. It is a transport over the same functions `orchidctl` calls (`src/orchidctl/service.py`), so an HTTP
 response and the matching `orchidctl … --json` output are the same document; the test-suite checks that.
 
-**The API writes into intake and the supervisor reconciles.** `POST /v1/tasks` persists a `READY` task through
-`StateStore`, exactly like `orchidctl submit`; `POST …/actions` records an intake row (cancellation, revision, hold)
-and an event. A request never claims a task, starts a worker or sets a task state itself: `cancel` included, which the
+**The API writes into intake and the supervisor reconciles.** `POST /v1/tasks` persists a `DRAFT` task through
+`StateStore`, exactly like `orchidctl submit` (see [Accept](#accept)); `POST …/actions` records an intake row
+(cancellation, revision, hold) and an event. A request never claims a task, starts a worker or sets a task state itself: `cancel` included, which the
 supervisor applies or refuses.
 
 ## Running it
@@ -88,10 +88,24 @@ revision), the id is derived from a digest of the whole key instead (`<slug-pref
 validated before any repository or database change, so a submit can never leave a task it cannot render. Resubmitting an identical document returns the existing task (`200`, no new events); a
 different document under the same pair is `409 idempotency_conflict`; a new `revision` is a new task. Validation order
 is the CLI's: JSON Schema (all violations in `details`), then server-side checks, then the repository (mirror fetch and
-base verification) before anything is written, so a failed submit leaves no task. Compare-or-insert and the `DRAFT` → `READY` step are **one store transaction**
+base verification) before anything is written, so a failed submit leaves no task. Compare-or-insert is **one store transaction**
 (`StateStore.submit_intake`, `BEGIN IMMEDIATE`), so two processes (HTTP and CLI, or two servers) submitting one key
 create one task, and whichever arrives second goes through the same contract comparison as any replay: an identical
 contract is a replay, a different one is `409 idempotency_conflict`, never an acknowledged replay.
+
+### Accept
+
+The returned task is `DRAFT`. The supervisor's accept step (the loop, or any supervisor driver) checks the repository
+(`base_sha` reachable from the default branch, frozen interface locations readable at `base_sha`), records the ticket
+and applies the `high_risk` gate, then moves the task out of `DRAFT`:
+
+| Outcome | Event | Next step |
+|---|---|---|
+| `READY` | `state_changed` `DRAFT` → `READY` | the supervisor runs it |
+| `BLOCKED`, reason `high_risk_requires_human` (`risk` is not `ordinary`) | `blocked` `{reason: "high_risk_requires_human", reason_code: "high_risk_requires_human"}` | the owner approves with `retry`; `revise` is refused |
+| `BLOCKED`, reason `repository_check_failed: <cause>` | `blocked` `{reason: "repository_check_failed: <cause>", reason_code: "repository_check_failed"}` | fix the repository, then `retry` or `revise` (the checks run again first) |
+
+A task that reached `READY` without the accept step (an older intake) runs the same checks before its first dispatch.
 
 ### Actions
 
@@ -161,6 +175,9 @@ state.**
   refused (`accepted: false`, `409`, reason `cannot revise a task in state X; revise needs one of: BLOCKED, DONE,
   ESCALATED`): a task that is still `READY`/`RUNNING`/`SELF_TEST`/`REVIEW`/`INTEGRATION` has work in flight, and
   `CANCELLED` is final. A second `revise` while one is still pending is refused too (`a revision is already pending`).
+- **Not past the `high_risk` gate.** A task `BLOCKED` with `high_risk_requires_human` refuses `revise` (`409`, reason
+  `the task is blocked with high_risk_requires_human: approve it with retry before revising`): the owner's `retry` is
+  the one explicit approval. After it, the task runs and can be revised like any other.
 - **The request writes intake only.** It inserts a `pending` row in `task_revisions` and one `revision_requested` event;
   the task state does not change (`action_result.state` is the pre-revision state, `accepted: true` means queued).
 - **The supervisor reconciles it** (level-triggered, at the top of every loop pass, `StateStore.begin_revision`): in one
@@ -213,6 +230,7 @@ contract form. Revise and per-task pause/resume are visible as `state_changed` e
 | `artifact` | every artifact recorded after this change, with a content hash and a regular file on disk | `{kind, sha256, bytes}`; `bytes` is the file's real size. Kinds: `test_result` and `flaky_test` → `test_report`, `diff` → `diff`, `execution_result`/`review`/`integration_result` → `other`. Internal artifacts (routing, policy authorisation, snapshots, context) and ones without a hash or file are not announced. No `url`: nothing serves artifacts yet. Artifacts recorded before this change have no event. |
 | `scope_amendment_requested`, `scope_amendment_approved`, `scope_amendment_denied` | a request to widen a task's `owned_files`, and its decision ([SCOPE_AMENDMENTS.md](SCOPE_AMENDMENTS.md)) | new output-only event types, additive in v1. `{amendment_id, paths, source: "explicit" \| "implicit", reason?}`; `approved`/`denied` add `decided_by: {kind: "policy" \| "owner", rule?}` and `decision_reason?`. Only for projects whose standing policy has a `scope_amendment` section; consumers MUST ignore event types and fields they do not know. |
 | `approval_required` | a scope amendment waiting for the owner | `{gate: "scope_amendment:<id>", summary, decisions: ["approve", "reject"], reason_code: "scope_amendment_required"}`; `reason_code` is a new optional field. A denial also appears as `blocked` with `reason_code: "scope_amendment_denied"`. |
+| `blocked` from the accept step | the `high_risk` gate or a failed repository check ([Accept](#accept)) | `reason_code: "high_risk_requires_human"` or `"repository_check_failed"` |
 | `cost` | a provider execution whose **provider reported** a dollar figure | `{usd, provider, model, input_tokens, output_tokens}`; `model` is the configured model **alias**, never the native model id, and `usd` is finite and non-negative. The event commits in the same transaction as the execution result it comes from, and recovery re-announces it from the hashed result (idempotent). Mock providers and subscription CLIs report none, so nothing is emitted: no estimate, no zero. |
 
 The schema also reserves `question` for worker questions (none exist yet).
@@ -269,7 +287,7 @@ with a probe time → `CIRCUIT_OPEN`. The tracker keys rows by provider and acco
 ## Not done yet
 
 SSE and signed webhooks for events; `GET /v1/tasks` (list); per-principal tokens and TLS; a real `REVISING` state;
-revising from the previous candidate instead of the base; and every action marked `501` above. The supervisor driver that picks up `READY` tasks is separate from this
+revising from the previous candidate instead of the base; and every action marked `501` above. The supervisor driver that accepts `DRAFT` tasks and runs them is separate from this
 server by default; `orchidctl serve --loop` adds an opt-in single-host one ([SUPERVISOR_LOOP.md](SUPERVISOR_LOOP.md)).
 
 ## Contract tests

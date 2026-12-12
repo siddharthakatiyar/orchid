@@ -66,16 +66,16 @@ def test_cancel_post_changes_only_intake_until_the_supervisor_reconciles(api, en
     before = env.store.get_task(TASK)
     status, receipt = api.post(f"/v1/tasks/{TASK}/actions", _action("cancel", "c1", reason="not needed"))
     assert status == 200 and receipt["accepted"] is True and receipt["status"] == "pending"
-    assert receipt["state"] == "READY"
+    assert receipt["state"] == "DRAFT"
     assert_valid(receipt, "action_result")
 
     after = env.store.get_task(TASK)
-    assert after["state"] == "READY" and after["version"] == before["version"]  # no state write by the request
+    assert after["state"] == "DRAFT" and after["version"] == before["version"]  # no state write by the request
     events = env.store.list_events(task_id=TASK)
     assert [e["event_type"] for e in events][-1] == "cancel_requested"
     assert not any(e["to_state"] == "CANCELLED" for e in events)
     assert [c["status"] for c in env.store.list_cancellations(TASK)] == ["pending"]
-    assert api.get(f"/v1/tasks/{TASK}")[1]["state"] == "READY"
+    assert api.get(f"/v1/tasks/{TASK}")[1]["state"] == "DRAFT"
 
     resolved = env.store.reconcile_cancellations(TASK)  # the supervisor's tick
     assert [r["status"] for r in resolved] == ["applied"]
@@ -148,14 +148,14 @@ def test_a_losing_submitter_with_a_different_contract_gets_a_conflict_not_a_repl
     assert env.store.get_task(TASK)["contract"]["execution_api"]["task"]["objective"] == winner["task"]["objective"]
 
 
-def test_a_losing_submitter_with_the_same_contract_gets_a_replay_with_one_ready_transition(env) -> None:
+def test_a_losing_submitter_with_the_same_contract_gets_a_replay_and_no_transition(env) -> None:
     first, second = _contexts(env)
     document = env.submission()
     assert service.submit(first, document)[1] is True
     second.store.replay_intake = lambda *a, **k: None  # type: ignore[method-assign]
     task, created = service.submit(second, document)
-    assert created is False and task["state"] == "READY"
-    assert [e["event_type"] for e in env.store.list_events(task_id=TASK)] == ["task_created", "task_transitioned"]
+    assert created is False and task["state"] == "DRAFT"
+    assert [e["event_type"] for e in env.store.list_events(task_id=TASK)] == ["task_created"]
 
 
 def test_two_service_contexts_racing_on_one_database_create_one_task(env) -> None:
@@ -182,15 +182,14 @@ def test_two_service_contexts_racing_on_one_database_create_one_task(env) -> Non
     for index, outcome in enumerate(outcomes):
         same = documents[index]["task"]["objective"] == winner
         assert outcome in ({False, True} if same else {"idempotency_conflict"}), (index, outcome)
-    assert [e["event_type"] for e in env.store.list_events(task_id=TASK)] == ["task_created", "task_transitioned"]
-    assert env.store.get_task(TASK)["state"] == "READY"
+    assert [e["event_type"] for e in env.store.list_events(task_id=TASK)] == ["task_created"]
+    assert env.store.get_task(TASK)["state"] == "DRAFT"
 
 
-def test_a_draft_left_behind_is_made_ready_exactly_once_by_concurrent_replays(env) -> None:
+def test_concurrent_replays_leave_a_draft_task_for_the_supervisor(env) -> None:
     first, second = _contexts(env)
     document = env.submission()
     service.submit(first, document)
-    env.sql("UPDATE tasks SET state = 'DRAFT' WHERE id = ?", TASK)  # a submitter that died after the insert
     barrier = threading.Barrier(2)
     states: list[str] = []
 
@@ -203,10 +202,9 @@ def test_a_draft_left_behind_is_made_ready_exactly_once_by_concurrent_replays(en
         thread.start()
     for thread in threads:
         thread.join(timeout=60)
-    assert states == ["READY", "READY"]
-    assert [e["to_state"] for e in env.store.list_events(task_id=TASK) if e["event_type"] == "task_transitioned"].count("READY") == 2
-    # the seeded READY event plus exactly one more from the single DRAFT -> READY repair
-    assert env.store.get_task(TASK)["state"] == "READY"
+    assert states == ["DRAFT", "DRAFT"]
+    assert [e["event_type"] for e in env.store.list_events(task_id=TASK)] == ["task_created"]
+    assert env.store.get_task(TASK)["state"] == "DRAFT"
 
 
 # --- 3. lock, bounded handlers, deadlines ---------------------------------------------------------

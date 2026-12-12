@@ -63,7 +63,7 @@ def test_a_cancel_is_not_held_up_by_the_loop_back_off(rig: Rig, api: Client, mon
 
 
 def test_a_pass_that_changes_nothing_does_not_spin(rig: Rig, api: Client) -> None:
-    # Global STOP_ALL after the submission: the task stays READY and every drive returns at once without a change.
+    # Global STOP_ALL after the submission: the task stays DRAFT and every drive returns at once without a change.
     api.post("/v1/tasks", rig.submission())
     rig.ctx.store.set_control_mode("STOPPED", reason="test")
     drives: list[float] = []
@@ -75,7 +75,7 @@ def test_a_pass_that_changes_nothing_does_not_spin(rig: Rig, api: Client) -> Non
         time.sleep(1.0)
     finally:
         assert loop.stop(10)
-    assert rig.ctx.store.get_task(TASK)["state"] == "READY"
+    assert rig.ctx.store.get_task(TASK)["state"] == "DRAFT"
     assert 1 <= len(drives) <= 7, f"{len(drives)} drives in 1 s with a 0.2 s interval"
 
 

@@ -39,6 +39,7 @@ from host.root import (
 )
 from state import IdempotencyConflictError, NotFoundError, StateStore, StateStoreError, TaskState
 from state.models import TERMINAL_STATES
+from state.store import HIGH_RISK_BLOCK_REASON, REPOSITORY_CHECK_FAILED
 
 from . import schema
 
@@ -417,8 +418,9 @@ def submit(ctx: Context, document: Any) -> tuple[dict[str, Any], bool]:
         except sqlite3.IntegrityError:  # another submit registered the project first
             pass
     try:
-        # Compare-or-insert and DRAFT -> READY are one store transaction: a concurrent submitter of the same key
-        # (another process, the CLI) either wins and we compare against its contract, or loses the same way.
+        # Compare-or-insert is one store transaction: a concurrent submitter of the same key (another process, the CLI)
+        # either wins and we compare against its contract, or loses the same way. The task stays DRAFT for the
+        # supervisor's accept step.
         _, created = ctx.store.submit_intake(
             task_id,
             project_id,
@@ -613,6 +615,10 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
                 payload["reason_code"] = "budget_cap"
             elif isinstance(reason, str) and reason.startswith("scope_amendment_denied"):
                 payload["reason_code"] = "scope_amendment_denied"
+            elif reason == HIGH_RISK_BLOCK_REASON:
+                payload["reason_code"] = HIGH_RISK_BLOCK_REASON
+            elif isinstance(reason, str) and reason.startswith(f"{REPOSITORY_CHECK_FAILED}:"):
+                payload["reason_code"] = REPOSITORY_CHECK_FAILED
         elif target == "RETRYABLE":
             contract_type, payload = "failed", {"reason": reason or "attempt failed", "retryable": True}
         else:

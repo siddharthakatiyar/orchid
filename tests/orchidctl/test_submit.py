@@ -9,12 +9,12 @@ from orchidctl import service
 from tests.orchidctl.conftest import assert_valid
 
 
-def test_submit_from_file_creates_a_ready_task_and_a_mirror(env, capsys) -> None:
+def test_submit_from_file_creates_a_draft_task_and_a_mirror(env, capsys) -> None:
     code, document = env.json(capsys, "submit", env.write("sub.json", env.submission()))
     assert code == 0
     assert_valid(document, "task")
     assert document["task_id"] == "FRIDAY-1421-r1"
-    assert document["state"] == "READY"
+    assert document["state"] == "DRAFT"
     assert document["correlation_id"] == "FRIDAY-1421"
     assert document["attempts"] == {"limit": 3, "used": 0, "items": []}
     assert (env.root / "mirrors" / "example.test" / "acme" / "api.git" / "HEAD").is_file()
@@ -46,7 +46,7 @@ def test_submit_human_output_is_stable(env, capsys) -> None:
     assert lines[0] == "submitted FRIDAY-1421-r1"
     assert lines[1:5] == [
         "task: FRIDAY-1421-r1",
-        "state: READY",
+        "state: DRAFT",
         "correlation: FRIDAY-1421",
         "project: example.test-acme-api",
     ]
@@ -70,7 +70,7 @@ def test_resubmitting_the_same_document_is_idempotent(env, capsys) -> None:
     second = env.submit(capsys)
     assert first["task_id"] == second["task_id"]
     assert len(env.store.list_tasks()) == 1
-    assert len(env.store.list_events(task_id=first["task_id"])) == 2  # created + READY, not repeated
+    assert len(env.store.list_events(task_id=first["task_id"])) == 1  # created, not repeated
 
 
 def test_same_idempotency_key_with_a_different_document_is_refused(env, capsys) -> None:
@@ -164,7 +164,7 @@ def test_fetch_failure_exits_5_and_a_later_submit_succeeds(env, capsys, tmp_path
     assert (code, error["code"]) == (5, "fetch_failed")
     assert env.store.list_tasks() == []
     moved.rename(env.remote.bare)
-    assert env.submit(capsys)["state"] == "READY"
+    assert env.submit(capsys)["state"] == "DRAFT"
 
 
 def test_new_commits_are_fetched_at_submit_time(env, capsys) -> None:
