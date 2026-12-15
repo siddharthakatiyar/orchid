@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from contracts import submission_branch
 from git.mirror import (
     BaseRefMissingError,
     BaseShaMissingError,
@@ -404,6 +405,9 @@ def submit(ctx: Context, document: Any) -> tuple[dict[str, Any], bool]:
     except MirrorError as error:
         raise CliError("mirror_failed", str(error), EXIT_REPOSITORY) from None
 
+    # One project per remote (its mirror, standing policy and budgets are keyed by it). Its ``default_branch`` is only
+    # the first submission's: every task integrates into, and opens its pull request against, the branch its own
+    # submission names (``contracts.submission_branch``, read from the stored submission by ``loop.ticket_for``).
     project_id = _project_id(normalized.slug)
     try:
         ctx.store.get_project(project_id)
@@ -412,7 +416,7 @@ def submit(ctx: Context, document: Any) -> tuple[dict[str, Any], bool]:
             ctx.store.create_project(
                 project_id,
                 str(base.mirror_path),
-                repo.get("default_branch") or repo["base_ref"],
+                submission_branch(repo),
                 metadata={"repo_url": base.repo_url, "mirror": True},
             )
         except sqlite3.IntegrityError:  # another submit registered the project first

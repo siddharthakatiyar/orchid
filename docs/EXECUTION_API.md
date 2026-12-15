@@ -96,8 +96,10 @@ contract is a replay, a different one is `409 idempotency_conflict`, never an ac
 ### Accept
 
 The returned task is `DRAFT`. The supervisor's accept step (the loop, or any supervisor driver) checks the repository
-(`base_sha` reachable from the default branch, frozen interface locations readable at `base_sha`), records the ticket
-and applies the `high_risk` gate, then moves the task out of `DRAFT`:
+(`base_sha` reachable from the task's branch, frozen interface locations readable at `base_sha`), records the ticket
+and applies the `high_risk` gate, then moves the task out of `DRAFT`. The task's branch, which it integrates into (or
+targets with its pull request), is its own submission's `repo.default_branch`, else `repo.base_ref`, whatever branch
+the project (one per remote) was first registered with:
 
 | Outcome | Event | Next step |
 |---|---|---|
@@ -251,7 +253,9 @@ An explicit standing-policy value takes precedence in the service loop. The defa
 
 The supervisor runs the existing candidate gates and independent review, then reruns required tests at
 the approved commit. It pushes that exact SHA to `origin` on branch `orchid/<task_id>` and opens a GitHub PR
-against the project's `default_branch`. It leaves merging to the repository's review process. A `revise` on
+against the task's own branch: its submission's `repo.default_branch`, else `repo.base_ref` (not the branch the
+project was first registered with, so tasks of one remote can target different branches). It leaves merging to the
+repository's review process. A `revise` on
 the same Orchid task publishes to the same branch and PR. The push lease protects remote edits made since
 the prior publication. Closing or merging the PR ends its life as a revision target.
 

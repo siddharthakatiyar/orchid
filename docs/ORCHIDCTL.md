@@ -87,6 +87,11 @@ the JSON Schema (all violations are listed in `details`), then the checks the sc
 - **Mapping.** `budget.attempts` becomes the attempt limit (`max_retries = attempts - 1`). The whole accepted
   document is stored in the task's `contract` under `execution_api`, with `repo.url` reduced to its
   credential-free canonical form. A project is registered per remote, with the mirror as its `repo_path`.
+- **Branch per task.** A task integrates into, and in pull-request mode opens its PR against, the branch its own
+  submission names: `repo.default_branch`, else `repo.base_ref`. Two checkouts of one remote on different branches
+  (`main` and `org`, say) are one project (one mirror, one standing policy, one budget) whose tasks each keep their
+  branch; the project's own `default_branch` is only the one its first submission named. A revision of a task keeps
+  its branch, and a resubmission of the same `(correlation_id, revision)` with another branch is a conflict (exit 4).
 - **Dispatch is separate.** `submit` leaves the task `DRAFT`. A supervisor driver accepts it and runs it: a task whose
   `risk` is not `ordinary` stops at `BLOCKED` `high_risk_requires_human` until an owner `retry`, and a failed repository
   check stops it at `BLOCKED` `repository_check_failed: <cause>` ([accept](EXECUTION_API.md#accept)) (the

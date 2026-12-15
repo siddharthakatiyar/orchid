@@ -157,6 +157,30 @@ def validate_task_contract(payload: Mapping[str, Any]) -> dict[str, Any]:
     return task
 
 
+def submission_branch(repo: Mapping[str, Any]) -> str:
+    """The branch a submitted task integrates into (and its pull request targets), from the ``repo`` block of an
+    execution-api.v1 ``task_submission`` or a plan.v1 ``plan_submission``: ``default_branch``, else ``base_ref``.
+
+    It belongs to the submission, not to the project: two checkouts of one remote share a project (its mirror, its
+    policy) while each task keeps the branch it was submitted for."""
+
+    branch = repo.get("default_branch") or repo.get("base_ref")
+    if not isinstance(branch, str) or not branch:
+        raise ContractValidationError("submission repo names no base_ref or default_branch")
+    return branch
+
+
+def stored_task_branch(contract: Mapping[str, Any]) -> str | None:
+    """The integration branch a stored task contract names: its submission's (``execution_api``), or a full ticket's
+    own ``default_branch``. ``None`` when it names none."""
+
+    submission = contract.get("execution_api")
+    if isinstance(submission, Mapping) and isinstance(submission.get("repo"), Mapping):
+        return submission_branch(submission["repo"])
+    branch = contract.get("default_branch")
+    return branch if isinstance(branch, str) and branch else None
+
+
 def validate_task_repository(task: Mapping[str, Any]) -> None:
     """Validate the pinned base and frozen locations against repository reality."""
 

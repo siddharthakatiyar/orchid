@@ -13,6 +13,7 @@ import sqlite3
 from collections.abc import Mapping
 from typing import Any
 
+from contracts import submission_branch
 from git.mirror import (
     BaseRefMissingError,
     BaseShaMissingError,
@@ -123,7 +124,7 @@ def create(ctx: Context, document: Any) -> tuple[dict[str, Any], bool]:
     except NotFoundError:
         try:
             ctx.store.create_project(
-                project_id, str(base.mirror_path), repo.get("default_branch") or repo["base_ref"],
+                project_id, str(base.mirror_path), submission_branch(repo),
                 metadata={"repo_url": base.repo_url, "mirror": True},
             )
         except sqlite3.IntegrityError:  # another submit registered the project first
