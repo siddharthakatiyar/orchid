@@ -67,11 +67,12 @@ The plan role is a read-only worker run through the normal provider gateway:
   `head_sha == input_sha`. The draft goes in the new `plan` field. A run that moves HEAD or leaves changes in the
   clone fails the plan. So does any change to the mirror itself: its `HEAD`, `config`, `hooks/`, every tag and every
   branch are fingerprinted before the run (`for-each-ref`, which reads loose and packed refs) and compared after it.
-  Orchid keeps working on the mirror meanwhile, so two kinds of change are its own and not counted: Orchid's
-  per-task branches of existing tasks (`agent/<domain>/<task>`, `task|review|integration/<task>/<execution>`,
-  `orchid/<task>`), and a **fast-forward** of the integration branch to a commit Orchid recorded as integrated, for a
-  task of the project, **during the run**. A roll-back, a jump to an older integrated commit, any other new, moved or
-  deleted branch or tag fails the plan.
+  Orchid keeps working on the mirror meanwhile, so these changes are its own and not counted: Orchid's per-task
+  branches of existing tasks (`agent/<domain>/<task>`, `task|review|integration/<task>/<execution>`,
+  `orchid/<task>`); a **fast-forward** of a task's integration branch (the branch its submission named) to a commit
+  Orchid recorded as integrated for that task of the project **during the run**; and the loop creating a task's
+  integration branch at, or fast-forwarding it to, that task's `base_sha` before driving it. A roll-back, a jump to an
+  older integrated commit, any other new, moved or deleted branch or tag fails the plan.
 - The draft is validated: against the `plan_draft` schema, then the graph checks below, then each node's derived
   `task_submission` against the Execution API schema. An invalid draft is retried **once** with the errors listed. A
   second invalid draft, or a provider failure, makes the plan `FAILED` with a clear `status_reason`.
@@ -137,7 +138,8 @@ changes a task's state itself.
    interfaces exist), and either moves it to `READY` or, for a `high_risk` task, to `BLOCKED`
    (`high_risk_requires_human`) for the owner. That check works on a remote's bare mirror too.
    - A root starts from the plan's `base_sha`.
-   - A dependent starts from the tip of `refs/heads/<default_branch>` in the mirror, which must contain the plan base
+   - A dependent starts from the tip of `refs/heads/<branch>` in the mirror, the plan's own branch (its submission's
+     `repo.default_branch`, else `repo.base_ref`; every task of the plan inherits it), which must contain the plan base
      and every dependency's `integrated_sha`. Under local fast-forward integration it therefore builds on its
      dependencies' work.
    - When the tip does not contain them (pull-request integration: the dependencies' commits are in open PRs), the

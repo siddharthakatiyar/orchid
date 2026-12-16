@@ -228,7 +228,7 @@ def test_submit_does_not_drive_state(api, env) -> None:
 
 def test_submit_repository_failures_leave_nothing_behind(api, env) -> None:
     document = _submission(env)
-    document["repo"]["base_ref"] = "no-such-branch"
+    document["repo"].update(base_ref="no-such-branch", default_branch="no-such-branch")
     document["repo"].pop("base_sha", None)
     status, error = api.post("/v1/tasks", document)
     assert status == 422 and error["code"] == "base_ref_missing"

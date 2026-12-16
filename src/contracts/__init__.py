@@ -15,7 +15,13 @@ from .worker import (
     WorkerOutput,
     validate_worker_output,
 )
-from .task import path_matches, validate_task_contract, validate_task_repository
+from .task import (
+    path_matches,
+    stored_task_branch,
+    submission_branch,
+    validate_task_contract,
+    validate_task_repository,
+)
 
 __all__ = [
     "LimitKind",
@@ -35,6 +41,8 @@ __all__ = [
     "WorkerOutput",
     "validate_worker_output",
     "path_matches",
+    "stored_task_branch",
+    "submission_branch",
     "validate_task_contract",
     "validate_task_repository",
 ]

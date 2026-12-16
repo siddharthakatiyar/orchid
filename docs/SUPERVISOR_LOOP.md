@@ -172,5 +172,7 @@ service, and that choice belongs to the embedding host. A host passes its own `o
   `allowed_models`, `denied_models`; [T3_ENGINE.md](T3_ENGINE.md#implementer-routing)).
 - Tasks run in the project's bare mirror (`<root>/mirrors/…`), where the supervisor creates worktrees and fast-forwards the
   default branch; **nothing is pushed to the origin**. A mirror only has `refs/remotes/origin/*`, so before the first dispatch
-  the loop creates `refs/heads/<default_branch>` at the task's `base_sha`, and later moves it to a newer `base_sha` only as a
+  the loop creates `refs/heads/<branch>` (the task's own: its submission's `repo.default_branch`, else `repo.base_ref`,
+  so two tasks of one remote can integrate into different branches) at the task's `base_sha`, and later moves it to a
+  newer `base_sha` only as a
   fast-forward (compare-and-swap); a diverged branch is left alone. Publishing integrated work upstream is not done.

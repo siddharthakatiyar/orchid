@@ -59,9 +59,11 @@ class ReadOnlyCheckout:
     Orchid itself keeps working on the mirror while a plan is generated (its per-task branches, checkpoints, fetches,
     another task's integration), so the comparison covers ``HEAD``, ``config``, ``hooks/``, every tag and every branch
     (``refs/heads/*``) except the ones ``orchid_branch(ref)`` names as Orchid's own per-task branches. A branch that
-    moved counts as Orchid's own only when ``expected_ref_change(ref, old, new, since)`` says so: for the integration
-    branch, a fast-forward to a commit Orchid recorded as integrated during the run (``since`` is when it started).
-    Checkpoint refs (``refs/orchid/*``) and fetched refs (``refs/remotes/*``) are not compared."""
+    moved counts as Orchid's own only when ``expected_ref_change(ref, old, new, since)`` says so (the executor's
+    ``PlanExecutor._orchid_moved``): only the integration branch of a task of the project (the branch its submission
+    named), and only a fast-forward to a commit Orchid recorded as integrated for that task during the run (``since``
+    is when it started), or creating that branch at, or fast-forwarding it to, the ``base_sha`` of a task that is not
+    finished (the loop preparing the branch before it drives the task). Checkpoint refs (``refs/orchid/*``) and fetched refs (``refs/remotes/*``) are not compared."""
 
     def __init__(self, repository: Path, path: Path, base_sha: str,
                  expected_ref_change: Callable[[str, str | None, str | None, str], bool] | None = None,

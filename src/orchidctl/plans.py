@@ -13,6 +13,7 @@ import sqlite3
 from collections.abc import Mapping
 from typing import Any
 
+from contracts import submission_branch
 from git.mirror import (
     BaseRefMissingError,
     BaseShaMissingError,
@@ -75,6 +76,8 @@ def create(ctx: Context, document: Any) -> tuple[dict[str, Any], bool]:
               else ["$: must be an object"])
     if not errors and service.has_unpaired_surrogate(document):
         errors = ["$: contains an unpaired UTF-16 surrogate (not valid Unicode text)"]
+    if not errors:
+        errors = service._branch_errors(document["repo"])  # the plan's tasks inherit its branch
     if errors:
         raise _invalid("plan submission does not satisfy plan.v1", errors, "invalid_plan_submission")
     try:
@@ -123,7 +126,7 @@ def create(ctx: Context, document: Any) -> tuple[dict[str, Any], bool]:
     except NotFoundError:
         try:
             ctx.store.create_project(
-                project_id, str(base.mirror_path), repo.get("default_branch") or repo["base_ref"],
+                project_id, str(base.mirror_path), submission_branch(repo),
                 metadata={"repo_url": base.repo_url, "mirror": True},
             )
         except sqlite3.IntegrityError:  # another submit registered the project first

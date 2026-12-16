@@ -18,6 +18,7 @@ _GITHUB_CREDENTIALS = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHU
 _HEAD_UPDATE_TIMEOUT = 10.0
 _HEAD_POLL_INTERVAL = 1.0
 _GIT_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_BRANCH = re.compile(r"(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,255}")  # execution-api.v1 branch_name
 
 
 class PullRequestError(RuntimeError):
@@ -126,10 +127,31 @@ def publish(
             raise PullRequestError(f"pull request #{number} is {'merged' if merged else 'closed'}")
         return {"url": expected_url, "number": number, "branch": branch, "head_sha": sha, "draft": draft}
 
+    def previous_base() -> str | None:
+        """The base branch the previously published pull request targets, when it can be read and is a plain branch
+        name (it goes into the task's reason). A task published before each task kept its own branch may have opened
+        it against another branch than the one it targets now."""
+
+        number = previous.get("number") if previous is not None else None
+        if type(number) is not int or number < 1:
+            return None
+        try:
+            detail = api("reading the previous pull request", "GET", f"{endpoint}/{number}")
+            old = detail["base"]["ref"]
+        except (PullRequestError, KeyError, TypeError):
+            return None
+        return old if isinstance(old, str) and _BRANCH.fullmatch(old) else None
+
     if not active():
         return None
     existing = lookup()
     if previous is not None and (existing is None or existing["url"].lower() != str(previous["url"]).lower()):
+        old_base = previous_base() if existing is None else None
+        if old_base is not None and old_base != base:
+            raise PullRequestError(
+                f"pull request #{previous['number']} targets {old_base}, not this task's branch {base} (it was opened "
+                "before each task kept its own branch); cancel the task and submit it again"
+            )
         raise PullRequestError("the previously published pull request is unavailable")
     if not active():
         return None

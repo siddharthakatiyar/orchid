@@ -42,6 +42,7 @@ from contracts import (
     ProviderRequest,
     WorkerInput,
     WorkerOutput,
+    submission_branch,
     validate_task_contract,
     validate_task_repository,
     validate_worker_output,
@@ -559,10 +560,10 @@ class TruthSliceSupervisor:
                 str(self.repo_path),
                 str(task["default_branch"]),
             )
-        if (
-            Path(project["repo_path"]).resolve() != self.repo_path
-            or project["default_branch"] != task["default_branch"]
-        ):
+        # The project is the repository (one per remote, its mirror); the branch belongs to the task. Two tasks of one
+        # project may integrate into different branches, so only the path is the project's authority here: the
+        # ticket's branch is checked against the task's own durable contract below.
+        if Path(project["repo_path"]).resolve() != self.repo_path:
             raise ValueError("registered project does not match ticket repository authority")
         try:
             durable = self.store.get_task(str(task["task_id"]))
@@ -579,13 +580,14 @@ class TruthSliceSupervisor:
         stored = durable["contract"]
         if "execution_api" in stored:
             # Submitted through the Execution API: the stored contract is the wire submission. The ticket must be
-            # exactly its task contract plus server-supplied identity (orchidctl.loop.ticket_for builds it).
+            # exactly its task contract plus server-supplied identity (orchidctl.loop.ticket_for builds it), with the
+            # branch the submission named.
             expected = {
                 **stored["execution_api"]["task"],
                 "task_id": durable["id"],
                 "project_id": durable["project_id"],
                 "repo_path": str(self.repo_path),
-                "default_branch": project["default_branch"],
+                "default_branch": submission_branch(stored["execution_api"]["repo"]),
                 "base_sha": durable["base_sha"],
                 "max_retries": durable["max_retries"],
             }

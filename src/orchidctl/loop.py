@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from contracts import submission_branch
 from contracts.limits import format_utc, parse_utc
 from state import StateStoreError, TaskState
 from state.availability import AvailabilityStore
@@ -443,8 +444,9 @@ def ticket_for(ctx: Context, task: Mapping[str, Any]) -> dict[str, Any]:
     """The supervisor ticket of a stored task.
 
     A task submitted through the API stores the wire submission; its ticket is the submission's ``task`` plus the fields
-    the wire form leaves to the server (id, project, mirror path, branch, base). A task that already stores a full
-    ticket is used as it is."""
+    the wire form leaves to the server (id, project, mirror path, branch, base). The branch is the task's own
+    (``repo.default_branch``, else ``repo.base_ref``, of its submission), not the project's: one remote is one project,
+    and two tasks on it may target different branches. A task that already stores a full ticket is used as it is."""
 
     contract = task["contract"]
     submission = contract.get("execution_api")
@@ -456,19 +458,21 @@ def ticket_for(ctx: Context, task: Mapping[str, Any]) -> dict[str, Any]:
         "task_id": task["id"],
         "project_id": task["project_id"],
         "repo_path": str(Path(project["repo_path"]).resolve()),
-        "default_branch": project["default_branch"],
+        "default_branch": submission_branch(submission["repo"]),
         "base_sha": task["base_sha"],
         "max_retries": task["max_retries"],
     }
 
 
 def prepare_integration_branch(repo_path: str | Path, ticket: Mapping[str, Any]) -> None:
-    """Make sure the mirror has a local default branch for the supervisor to fast-forward.
+    """Make sure the mirror has a local copy of the ticket's branch for the supervisor to fast-forward.
 
     A mirror keeps the remote's branches under ``refs/remotes/origin/*`` only, while the supervisor integrates into
-    ``refs/heads/<default_branch>`` of the repository it works in. The branch is created at the task's ``base_sha`` when
-    missing and moved forward to it only when that is a fast-forward (compare-and-swap), so work already integrated
-    locally is never discarded; if the two have diverged the branch is left alone and integration reports it.
+    ``refs/heads/<default_branch>`` of the repository it works in; ``default_branch`` is the ticket's (the task's own
+    branch), so tasks of one project on different branches each get theirs. The branch is created at the task's
+    ``base_sha`` when missing and moved forward to it only when that is a fast-forward (compare-and-swap), so work
+    already integrated locally is never discarded; if the two have diverged the branch is left alone and integration
+    reports it.
     """
 
     ref, base = f"refs/heads/{ticket['default_branch']}", str(ticket["base_sha"])

@@ -18,6 +18,7 @@ transaction that checks its own precondition, so a step is never applied twice.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import threading
@@ -26,8 +27,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from contracts import CancellationToken
+from contracts import CancellationToken, stored_task_branch, submission_branch
 from state import StateStore, TaskState
+from state.models import TERMINAL_STATES
 
 from .generate import MAX_GENERATION_ATTEMPTS, GatewayPlanner, GenerationOutcome, generate
 from .model import DEPENDENCY_BLOCKED, DEPENDENCY_NOT_INTEGRATED, DraftCheck
@@ -137,24 +139,38 @@ class PlanExecutor:
 
     def _orchid_moved(self, project: Mapping[str, Any], ref: str, old: str | None, new: str | None,
                       since: str) -> bool:
-        """Whether a branch move seen during a plan-role run is Orchid's own: only the integration branch, only a
-        fast-forward, and only to a commit Orchid recorded as integrated (a task of this project) after the run began.
-        Anything else (a roll-back, a jump to an older integrated commit, a new or deleted branch) is not."""
+        """Whether a branch move seen during a plan-role run is Orchid's own. Each task of the project integrates into
+        its own branch (``contracts.stored_task_branch``: the one its submission named; the project's
+        ``default_branch`` for a contract that names none), so only that branch of a task of this project counts, and
+        only for one of two moves: a fast-forward to a commit Orchid recorded as integrated for the task after the run
+        began (the supervisor's integration), or creating the branch at, or fast-forwarding it to, the ``base_sha`` of
+        a task that is not finished (``orchidctl.loop.prepare_integration_branch`` before a drive). Anything else (a
+        roll-back, a jump to an older integrated commit, another new branch, a deleted one) is not."""
 
-        if ref != f"refs/heads/{project['default_branch']}" or not old or not new:
+        if not ref.startswith("refs/heads/") or not new:
             return False
-        if not _is_ancestor(project["repo_path"], old, new):
+        if old and not _is_ancestor(project["repo_path"], old, new):
             return False
+        branch = ref.removeprefix("refs/heads/")
         conn = self.store._connect()
         try:
-            row = conn.execute(
-                "SELECT 1 FROM integration_results AS r JOIN tasks AS t ON t.id = r.task_id"
-                " WHERE t.project_id = ? AND r.integrated_sha = ? AND r.created_at >= ? LIMIT 1",
-                (project["id"], new, since),
-            ).fetchone()
+            # A finished task (DONE, CANCELLED) is not driven again on its own, so its base licenses no move.
+            terminal = sorted(state.value for state in TERMINAL_STATES)
+            stored = [row["contract_json"] for row in conn.execute(
+                "SELECT contract_json FROM tasks WHERE project_id = ? AND base_sha = ?"
+                f" AND state NOT IN ({', '.join('?' * len(terminal))})",
+                (project["id"], new, *terminal),
+            )]
+            if old:
+                stored += [row["contract_json"] for row in conn.execute(
+                    "SELECT t.contract_json FROM integration_results AS r JOIN tasks AS t ON t.id = r.task_id"
+                    " WHERE t.project_id = ? AND r.integrated_sha = ? AND r.created_at >= ?",
+                    (project["id"], new, since),
+                )]
         finally:
             conn.close()
-        return row is not None
+        default = project["default_branch"]
+        return any((stored_task_branch(json.loads(contract)) or default) == branch for contract in stored)
 
     def _orchid_branch(self, ref: str) -> bool:
         """An Orchid per-task branch of an existing task (``agent/<domain>/<task>``, ``task|review|integration/<task>/
@@ -307,7 +323,8 @@ class PlanExecutor:
         if not deps:
             return base, {"base_source": "plan_base"}, None
         project = self.store.get_project(plan["project_id"])
-        repo, branch = project["repo_path"], project["default_branch"]
+        # The plan's own branch (its tasks inherit it), not the project's: the dependencies integrated into it.
+        repo, branch = project["repo_path"], submission_branch(plan["submission"]["repo"])
         head = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}")
         tip = head.stdout.strip() if head.returncode == 0 else ""
         integrated = {}
