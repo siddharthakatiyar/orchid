@@ -152,7 +152,7 @@ def test_unreachable_base_sha_and_missing_base_ref_exit_5(env, capsys) -> None:
     document["repo"]["base_sha"] = side
     code, error = env.json(capsys, "submit", env.write("side.json", document))
     assert (code, error["code"]) == (5, "base_sha_not_reachable")
-    document["repo"].update(base_ref="nope")
+    document["repo"].update(base_ref="nope", default_branch="nope")
     del document["repo"]["base_sha"]
     code, error = env.json(capsys, "submit", env.write("ref.json", document))
     assert (code, error["code"]) == (5, "base_ref_missing")

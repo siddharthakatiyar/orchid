@@ -29,6 +29,7 @@ from typing import Any
 
 from contracts import CancellationToken, stored_task_branch, submission_branch
 from state import StateStore, TaskState
+from state.models import TERMINAL_STATES
 
 from .generate import MAX_GENERATION_ATTEMPTS, GatewayPlanner, GenerationOutcome, generate
 from .model import DEPENDENCY_BLOCKED, DEPENDENCY_NOT_INTEGRATED, DraftCheck
@@ -142,9 +143,9 @@ class PlanExecutor:
         its own branch (``contracts.stored_task_branch``: the one its submission named; the project's
         ``default_branch`` for a contract that names none), so only that branch of a task of this project counts, and
         only for one of two moves: a fast-forward to a commit Orchid recorded as integrated for the task after the run
-        began (the supervisor's integration), or creating the branch at, or fast-forwarding it to, the task's
-        ``base_sha`` (``orchidctl.loop.prepare_integration_branch`` before a drive). Anything else (a roll-back, a jump
-        to an older integrated commit, another new branch, a deleted one) is not."""
+        began (the supervisor's integration), or creating the branch at, or fast-forwarding it to, the ``base_sha`` of
+        a task that is not finished (``orchidctl.loop.prepare_integration_branch`` before a drive). Anything else (a
+        roll-back, a jump to an older integrated commit, another new branch, a deleted one) is not."""
 
         if not ref.startswith("refs/heads/") or not new:
             return False
@@ -153,8 +154,13 @@ class PlanExecutor:
         branch = ref.removeprefix("refs/heads/")
         conn = self.store._connect()
         try:
+            # A finished task (DONE, CANCELLED) is not driven again on its own, so its base licenses no move.
+            terminal = sorted(state.value for state in TERMINAL_STATES)
             stored = [row["contract_json"] for row in conn.execute(
-                "SELECT contract_json FROM tasks WHERE project_id = ? AND base_sha = ?", (project["id"], new))]
+                "SELECT contract_json FROM tasks WHERE project_id = ? AND base_sha = ?"
+                f" AND state NOT IN ({', '.join('?' * len(terminal))})",
+                (project["id"], new, *terminal),
+            )]
             if old:
                 stored += [row["contract_json"] for row in conn.execute(
                     "SELECT t.contract_json FROM integration_results AS r JOIN tasks AS t ON t.id = r.task_id"

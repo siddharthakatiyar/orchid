@@ -298,6 +298,16 @@ code.
   tasks inherit the plan's branch and a dependent is released from that branch's tip, and the plan role's mirror check
   counts Orchid's moves of each task's own branch. A revision keeps its task's branch; resubmitting a key with another
   branch stays an `idempotency_conflict`. No migration: the branch is read from the stored `execution_api` submission.
+  A submission or plan whose `repo.default_branch` differs from its `repo.base_ref` is now refused
+  (`invalid_submission` / `invalid_plan_submission`): a task integrates into the branch it starts from. **Upgrading
+  with tasks in flight:** a task whose branch differs from its project's registered `default_branch` and that was
+  already driven before the upgrade may hold state taken from the project's branch (an `INTEGRATION` checkpoint, or a
+  pull request opened against it; publishing now names the old base and asks for cancel and resubmit). Cancel and
+  resubmit such tasks, and compare each mirror's `refs/heads/<default>` with `refs/remotes/origin/<default>` in case
+  the old behaviour fast-forwarded it with another branch's work.
+- Local fast-forward into a bare mirror whose `HEAD` names the task's branch (a host git with
+  `init.defaultBranch=main`) took the checked-out-branch path and failed on `git status` (exit 128), so the task
+  stayed in `INTEGRATION`; a bare repository now always integrates with the compare-and-swap `update-ref`.
 
 - `orchidctl serve --loop` robustness. (1) A task whose worker context cannot be built (`ContextBuildError`, for example
   from the ContextOS context path) was left `RUNNING` and retried for ever; after 3 consecutive failures (through the

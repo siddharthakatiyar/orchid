@@ -128,6 +128,7 @@ def test_the_branch_is_the_submissions_default_branch_else_its_base_ref() -> Non
     assert stored_task_branch({"execution_api": {"repo": {"url": "u", "base_ref": "org"}}}) == "org"
     assert stored_task_branch({"default_branch": "release"}) == "release"  # a full ticket stored as it is
     assert stored_task_branch({}) is None
+    assert stored_task_branch({"execution_api": {"repo": {"url": "u"}}}) is None  # malformed: no branch, no exception
 
 
 # --- local fast-forward ---------------------------------------------------------------------------------------------
@@ -169,6 +170,22 @@ def test_a_single_branch_project_behaves_as_before(rig: BranchRig) -> None:
                           check=False).returncode != 0  # no other branch appears
 
 
+def test_a_bare_mirror_whose_head_names_the_tasks_branch_integrates_by_update_ref(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The suite sets GIT_CONFIG_NOSYSTEM; a host whose git creates repositories on ``main`` gives the mirror HEAD=main,
+    # and local fast-forward used to take the checked-out-branch path there (``git status`` exits 128 in a bare repo).
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "init.defaultBranch")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "main")
+    rig = BranchRig(tmp_path, monkeypatch)
+    rig.submit("MAIN-1", "main", default_branch=None)
+    assert rig.git(rig.mirror(), "rev-parse", "--is-bare-repository") == "true"
+    assert rig.git(rig.mirror(), "symbolic-ref", "HEAD") == "refs/heads/main"
+    assert rig.task_loop().tick() == 1
+    assert rig.ctx.store.get_task(MAIN_TASK)["state"] == "DONE"
+    assert rig.tip("main") == rig.integrated(MAIN_TASK)
+
+
 def test_a_revision_of_a_task_keeps_its_branch(rig: BranchRig) -> None:
     rig.submit("MAIN-1", "main")
     rig.submit("ORG-1", "org")
@@ -207,7 +224,6 @@ def test_the_supervisor_accepts_a_branch_other_than_the_projects_but_not_one_oth
 
 @pytest.mark.parametrize("change", [
     {"branch": "main"},                                   # another base_ref (and default_branch)
-    {"branch": "org", "default_branch": "main"},          # the same base_ref, another integration branch
     {"branch": "org", "default_branch": None},            # the same branch, another document: still not a replay
 ])
 def test_resubmitting_a_key_with_another_branch_is_a_conflict_not_a_replay(rig: BranchRig, change: dict) -> None:
@@ -228,10 +244,23 @@ def test_resubmitting_a_plan_with_another_branch_is_a_conflict(rig: BranchRig) -
     document["repo"] = {"url": rig.url, "base_ref": "org", "base_sha": rig.org_sha, "default_branch": "org"}
     assert plans.create(rig.ctx, document)[1] is True
     assert plans.create(rig.ctx, document)[1] is False
-    document["repo"] = {"url": rig.url, "base_ref": "org", "base_sha": rig.org_sha, "default_branch": "main"}
+    document["repo"] = {"url": rig.url, "base_ref": "main", "base_sha": rig.fixture.base_sha, "default_branch": "main"}
     with pytest.raises(CliError) as refused:
         plans.create(rig.ctx, document)
     assert refused.value.code == "idempotency_conflict"
+
+
+def test_a_default_branch_other_than_the_base_ref_is_refused(rig: BranchRig) -> None:
+    with pytest.raises(CliError) as refused:
+        service.submit(rig.ctx, rig.task_submission("ORG-1", "org", default_branch="main"))
+    assert refused.value.code == "invalid_submission"
+    assert any("default_branch" in error for error in refused.value.details)
+    document = rig.submission()
+    document["repo"] = {"url": rig.url, "base_ref": "org", "base_sha": rig.org_sha, "default_branch": "main"}
+    with pytest.raises(CliError) as refused:
+        plans.create(rig.ctx, document)
+    assert refused.value.code == "invalid_plan_submission"
+    assert rig.ctx.store.list_tasks() == []
 
 
 # --- plans ----------------------------------------------------------------------------------------------------------
@@ -278,6 +307,9 @@ def test_the_plan_mirror_check_counts_each_tasks_own_branch(rig: BranchRig) -> N
     assert not moved(project, "refs/heads/main", rig.fixture.base_sha, org_tip, since)
     assert not moved(project, "refs/heads/org", rig.org_sha, org_tip, "2999-01-01T00:00:00.000000Z")  # before the run
     assert not moved(project, "refs/heads/org", org_tip, rig.org_sha, since)  # a roll-back
+    # both tasks are DONE now: a finished task's base licenses no move any more
+    assert not moved(project, "refs/heads/org", None, rig.org_sha, since)
+    assert not moved(project, "refs/heads/main", None, rig.fixture.base_sha, since)
 
 
 # --- pull requests --------------------------------------------------------------------------------------------------

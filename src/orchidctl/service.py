@@ -329,10 +329,23 @@ def _canonical_submission(document: Mapping[str, Any]) -> dict[str, Any]:
     return stored
 
 
+def _branch_errors(repo: Mapping[str, Any]) -> list[str]:
+    """``repo.default_branch``, when given, must equal ``repo.base_ref``. A task integrates into, and opens its pull
+    request against, its submission's branch (``contracts.submission_branch``), so a base on one branch with
+    integration into another would have the loop create or move the integration branch at the other branch's commit
+    (docs/EXECUTION_API.md). Omitting ``default_branch`` is the same as naming ``base_ref``."""
+
+    default, base = repo.get("default_branch"), repo.get("base_ref")
+    if default is None or default == base:
+        return []
+    return [f"$.repo.default_branch: {default!r} differs from base_ref {base!r}; a task integrates into the branch "
+            "it starts from: omit default_branch or set it to base_ref"]
+
+
 def _semantic_errors(document: Mapping[str, Any]) -> list[str]:
     """Server-side checks the JSON Schema cannot express (contracts/README.md)."""
 
-    errors: list[str] = []
+    errors: list[str] = _branch_errors(document.get("repo", {}))
     task = document.get("task", {})
     test_ids = [item.get("test_id") for item in task.get("required_tests", [])]
     for test_id in sorted({value for value in test_ids if test_ids.count(value) > 1}):

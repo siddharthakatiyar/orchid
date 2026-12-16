@@ -182,7 +182,13 @@ class DeterministicIntegrator:
                         False,
                         {},
                     )
-                active_branch = self._git(
+                # A bare repository (a remote's mirror, where API and plan tasks integrate) has no checkout to merge
+                # into, although its HEAD may still name the branch (``init.defaultBranch``) and ``git status`` there
+                # exits 128: it always takes the compare-and-swap ``update-ref`` path below.
+                bare = self._git(
+                    self.worktrees.repo_path, "rev-parse", "--is-bare-repository"
+                ).strip() == "true"
+                active_branch = "" if bare else self._git(
                     self.worktrees.repo_path, "branch", "--show-current"
                 ).strip()
                 if active_branch == task["default_branch"]:

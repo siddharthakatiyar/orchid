@@ -76,6 +76,8 @@ def create(ctx: Context, document: Any) -> tuple[dict[str, Any], bool]:
               else ["$: must be an object"])
     if not errors and service.has_unpaired_surrogate(document):
         errors = ["$: contains an unpaired UTF-16 surrogate (not valid Unicode text)"]
+    if not errors:
+        errors = service._branch_errors(document["repo"])  # the plan's tasks inherit its branch
     if errors:
         raise _invalid("plan submission does not satisfy plan.v1", errors, "invalid_plan_submission")
     try:
