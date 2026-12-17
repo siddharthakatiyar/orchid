@@ -97,7 +97,7 @@ from .review_fallback import (
     stamp,
 )
 from .pull_request import PullRequestError, publish, worker_environment
-from .verification import DeterministicVerifier
+from .verification import DeterministicVerifier, GO_SUITE
 
 
 def _org_key(value: Any) -> str:
@@ -721,11 +721,23 @@ class TruthSliceSupervisor:
         role = "implement" if attempt_number == 1 else "revise"
         if self._mirror_refresh is not None:
             self._mirror_refresh()
+        reviews = self.store.list_reviews(task_id) if role == "revise" else []
+        previous = self.store.get_worktree(execution_id)
+        start = previous["base_sha"] if previous else str(task["base_sha"])
+        if not previous and reviews and reviews[-1]["verdict"] == "CHANGES_REQUESTED" and self.offline_candidate is None:
+            # Only an independently reviewed commit that already passed our own gate may seed a revision.
+            candidate = reviews[-1]["candidate_sha"]
+            proof = next((a for a in self.store.list_artifacts(task_id)
+                          if a["kind"] == "test_result" and a["stage"] == "candidate"
+                          and a["git_sha"] == candidate and a["payload"].get("passed") is True), None)
+            if proof is None or self._git(self.repo_path, "merge-base", task["base_sha"], candidate).strip() != task["base_sha"]:
+                raise ContextBuildError("reviewed candidate lacks a verified base")
+            start = candidate
         record = self.worktrees.create_execution_worktree(
             task_id=task_id,
             execution_id=execution_id,
             role=role,
-            base_sha=str(task["base_sha"]),
+            base_sha=start,
         )
         self.store.record_worktree(
             execution_id=execution_id,
@@ -738,10 +750,15 @@ class TruthSliceSupervisor:
         extra: dict[str, Any] = (
             {"mock_plan": self.implementation_plan} if self.configured_execution is None else {}
         )
-        reviews = self.store.list_reviews(task_id) if role == "revise" else []
         if reviews and reviews[-1]["verdict"] == "CHANGES_REQUESTED":
             review = reviews[-1]
             extra["prior_review"] = {"candidate_sha": review["candidate_sha"], "findings": review["findings"]}
+            extra["review_history"] = [
+                {"candidate_sha": r["candidate_sha"], "findings": [
+                    {k: f[k] for k in ("file", "line", "summary", "blocking", "required_change", "acceptance_test")}
+                    for f in r["findings"]]}
+                for r in reviews[:-1] if r["verdict"] == "CHANGES_REQUESTED"
+            ]
         revision = next(
             (r for r in self.store.list_revisions(task_id) if r["attempt_number"] == attempt_number), None
         )
@@ -856,7 +873,7 @@ class TruthSliceSupervisor:
                 attempt=int(attempt["attempt_number"]),
                 branch=self.store.get_worktree(execution_id)["branch"],
                 worktree=worktree,
-                input_sha=str(task["base_sha"]),
+                input_sha=str(self.store.get_worktree(execution_id)["base_sha"]),
                 candidate_sha=None,
                 context_path=context_path,
                 packet=packet,
@@ -897,7 +914,7 @@ class TruthSliceSupervisor:
                 attempt=int(attempt["attempt_number"]),
                 branch=self.store.get_worktree(execution_id)["branch"],
                 worktree=worktree,
-                input_sha=str(task["base_sha"]),
+                input_sha=str(self.store.get_worktree(execution_id)["base_sha"]),
                 candidate_sha=None,
                 context_path=context_path,
                 packet=packet,
@@ -974,6 +991,7 @@ class TruthSliceSupervisor:
         worktree_record = self.store.get_worktree(execution_id)
         if worktree_record is None:
             raise RuntimeError("candidate worktree record is missing")
+        task = self._verification_task(task)
         blocked = self._policy_gate_tests(task, execution_id)
         if blocked is not None:
             return blocked
@@ -992,6 +1010,7 @@ class TruthSliceSupervisor:
                 task,
                 execution_id=execution_id,
                 worktree=Path(worktree_record["path"]),
+                revision_base=worktree_record["base_sha"],
                 worker_output=worker_output,
                 cancellation=token,
                 **(
@@ -1188,6 +1207,22 @@ class TruthSliceSupervisor:
             task, evidence=[self._commit_evidence("candidate", str(worker_output.head_sha))],
             reason=f"scope_amendment_denied: {shown} ({by})",
         )
+
+    def _verification_task(self, task):
+        """Supplement format-only Go tickets when the project explicitly authorizes the full suite."""
+        tests = task["required_tests"]
+        if not any(t["command"][0] == "gofmt" for t in tests):
+            return task
+        policy = self.verifier._project_policy(task)
+        if not policy or GO_SUITE not in policy.policy.test_commands:
+            return task
+        if any(t["required"] and tuple(t["command"]) == GO_SUITE for t in tests):
+            return task
+        name = "orchid-go-suite"
+        while any(t["test_id"] == name for t in tests):
+            name += "-required"
+        return {**task, "required_tests": [*tests, {"test_id": name, "required": True,
+                "command": list(GO_SUITE), "timeout_seconds": min(600, policy.policy.max_runtime_seconds)}]}
 
     def _policy_gate_tests(self, task: Mapping[str, Any], execution_id: str) -> str | None:
         """With a standing policy, every required test command must be one the policy lists.
@@ -1660,6 +1695,7 @@ class TruthSliceSupervisor:
             self.store.release_integration_lock(task_id, execution_id)
 
     def _integrate(self, task: Mapping[str, Any]) -> str | None:
+        task = self._verification_task(task)
         if self._pull_request_mode(task["project_id"]):
             return self._publish_pull_request(task)
         if self.offline_candidate is not None:
@@ -1820,7 +1856,7 @@ class TruthSliceSupervisor:
                 attempt=int(attempt["attempt_number"]),
                 branch=branch,
                 worktree=worktree,
-                input_sha=str(task["base_sha"]),
+                input_sha=str(self.store.get_worktree(execution_id)["base_sha"]),
                 candidate_sha=None,
                 context_path=context_path,
                 packet=packet if slot == 0 else self._checkpoint_packet(task_id, execution_id, slot, packet),
