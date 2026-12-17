@@ -40,6 +40,15 @@ class VerificationResult:
         return data
 
 
+def _check_formatter(row):
+    command = row.get("command") or []
+    if command and Path(command[0]).name == "gofmt" and "-l" in command and row["status"] == "succeeded":
+        output = row.get("stdout_path")
+        if not output or not Path(output).is_file() or Path(output).stat().st_size:
+            return {**row, "status": "failed"}
+    return row
+
+
 class DeterministicVerifier:
     """Verify repository facts independently of a worker's claims."""
 
@@ -228,8 +237,9 @@ class DeterministicVerifier:
         """Run or recover every required test result in contract order."""
 
         if self.contained_tests is not None:
-            return self.contained_tests(task, stage=stage, candidate_sha=candidate_sha,
-                worktree=worktree, cancellation=cancellation)
+            results = self.contained_tests(task, stage=stage, candidate_sha=candidate_sha,
+                                           worktree=worktree, cancellation=cancellation)
+            return [_check_formatter(row) for row in results]
 
         policy_record = self._project_policy(task)
         policy = None if policy_record is None else policy_record.policy
@@ -298,7 +308,7 @@ class DeterministicVerifier:
                             raise RuntimeError(
                                 f"persisted test artifact hash mismatch for {stage}:{test_id}"
                             )
-                    results.append(recovered)
+                    results.append(_check_formatter(recovered))
                     continue
                 if cancellation.cancelled:
                     break
@@ -309,7 +319,7 @@ class DeterministicVerifier:
                     )
                     results.append(self.store.record_test_result(self._result_row(
                         task, stage, candidate_sha, test_id, command, self._attempt_view(process_result))))
-                    if process_result.state is not ProcessState.SUCCEEDED:
+                    if results[-1]["status"] != ProcessState.SUCCEEDED.value:
                         break
                     continue
                 attempts = self._attempts_with_reruns(
@@ -345,7 +355,7 @@ class DeterministicVerifier:
                 else:
                     recorded = self.store.record_test_result(row)
                 results.append(recorded)
-                if final["status"] != ProcessState.SUCCEEDED.value:
+                if recorded["status"] != ProcessState.SUCCEEDED.value:
                     break
         finally:
             if cache_manager is not None and cache_lease is not None:
@@ -388,7 +398,7 @@ class DeterministicVerifier:
         }
 
     def _result_row(self, task, stage, candidate_sha, test_id, command, view: Mapping[str, Any]) -> dict[str, Any]:
-        return {
+        return _check_formatter({
             "id": f"test-{task['task_id']}-{stage}-{candidate_sha}-{test_id}",
             "task_id": task["task_id"],
             "stage": stage,
@@ -402,7 +412,7 @@ class DeterministicVerifier:
             "stdout_sha256": view.get("stdout_sha256") or self.file_sha256(view["stdout_path"]),
             "stderr_path": str(view["stderr_path"]),
             "stderr_sha256": view.get("stderr_sha256") or self.file_sha256(view["stderr_path"]),
-        }
+        })
 
     @staticmethod
     def _key(test_id: str) -> str:

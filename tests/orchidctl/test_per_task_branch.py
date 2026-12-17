@@ -364,8 +364,8 @@ def test_pull_requests_target_each_tasks_own_branch_and_a_revision_keeps_it(
     gh.chmod(0o700)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("GH_TOKEN", "test-token")
-    task = rig.submit("ORG-1", "org")  # the project is registered on org this time
-    rig.submit("MAIN-1", "main")
+    task, _ = service.submit(rig.ctx, dict(rig.task_submission("ORG-1", "org"), publication="pull_request"))
+    service.submit(rig.ctx, dict(rig.task_submission("MAIN-1", "main"), publication="pull_request"))
     service.policy_set(rig.ctx, task["project_id"], {
         "max_runtime_seconds": 60, "test_commands": [f"{sys.executable} -m unittest -v"],
         "integration_mode": "pull_request",

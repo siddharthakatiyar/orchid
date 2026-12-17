@@ -37,6 +37,8 @@ from pathlib import Path
 assert sys.argv[1:5] == ["api", "--hostname", "github.com", "--method"]
 assert sys.argv[6] in {"repos/acme/demo/pulls", "repos/acme/demo/pulls/42"}
 assert os.environ["GH_PROMPT_DISABLED"] == "1"
+if (Path(__file__).resolve().parent.parent / "github-repo").exists():
+    assert os.environ["GH_TOKEN"] == "sandbox-only"
 root = Path(__file__).resolve().parent.parent
 created = root / "created"
 method = sys.argv[5]
@@ -81,6 +83,7 @@ else:
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("GH_TOKEN", SECRET)
     document = rig.submission()
+    document["publication"] = "pull_request"
     document["repo"]["url"] = GITHUB_URL
     task, _ = service.submit(rig.ctx, document)
     service.policy_set(rig.ctx, task["project_id"], {
@@ -224,3 +227,54 @@ def test_unreviewed_commit_is_never_pushed(
     assert not _pr_events(pr_rig)
     assert not (tmp_path / "created").exists()
     assert _git(tmp_path / "remote.git", "branch", "--list", f"orchid/{TASK}") == ""
+
+
+def test_pr_mode_never_implies_consent(pr_rig):
+    document = pr_rig.submission("SAFE-2")
+    document["repo"]["url"] = GITHUB_URL
+    service.submit(pr_rig.ctx, document)
+    loop = _loop(pr_rig)
+    loop.tick()
+    task = pr_rig.ctx.store.get_task("SAFE-2-r1")
+    assert task["state"] == "BLOCKED" and "publication_not_authorized" in task["state_reason"]
+    assert not task["attempts"]
+    assert not pr_rig.ctx.store.get_pull_request("SAFE-2-r1")
+
+
+def test_private_candidate_is_reviewed_but_not_published(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch)
+    document = rig.submission()
+    document["publication"] = "none"
+    task, _ = service.submit(rig.ctx, document)
+    service.policy_set(rig.ctx, task["project_id"], {
+        "max_runtime_seconds": 60, "test_commands": [f"{sys.executable} -m unittest -v"], "integration_mode": "pull_request",
+    })
+    _loop(rig).tick()
+    durable = rig.ctx.store.get_task(TASK)
+    assert durable["state"] == "BLOCKED" and durable["state_reason"] == "review_complete_without_publication"
+    assert rig.ctx.store.list_reviews(TASK)[-1]["verdict"] == "APPROVED"
+    assert not rig.ctx.store.get_pull_request(TASK)
+    assert _git(tmp_path / "remote.git", "branch", "--list", "orchid/*") == ""
+
+
+@pytest.mark.parametrize("command", [["gofmt", "-l", "."], ["node", "--check", "index.js"]])
+def test_syntax_only_pr_stops_before_worker(pr_rig, command):
+    document = pr_rig.submission("SAFE-3")
+    document.update(publication="pull_request")
+    document["repo"]["url"] = GITHUB_URL
+    document["task"]["required_tests"] = [dict(test_id="syntax", command=command, required=True, timeout_seconds=30)]
+    service.submit(pr_rig.ctx, document)
+    _loop(pr_rig).tick()
+    task = pr_rig.ctx.store.get_task("SAFE-3-r1")
+    assert task["state"] == "BLOCKED" and "verification_unavailable" in task["state_reason"]
+    assert not task["attempts"]
+
+def test_repo_credential_for_private_publication(pr_rig, monkeypatch, tmp_path):
+    from supervisor.pull_request import worker_environment
+
+    monkeypatch.setenv("ORCHID_GITHUB_CREDENTIAL_REPO", "acme/demo")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+    (tmp_path / "github-repo").write_text("sandbox-only\n")
+    assert not {"CREDENTIALS_DIRECTORY", "GH_TOKEN", "ORCHID_GITHUB_CREDENTIAL_REPO"} & worker_environment().keys()
+    assert _loop(pr_rig).tick() == 1
+    assert pr_rig.ctx.store.get_task(TASK)["state"] == "DONE"

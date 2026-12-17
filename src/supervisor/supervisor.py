@@ -100,6 +100,35 @@ from .pull_request import PullRequestError, publish, worker_environment
 from .verification import DeterministicVerifier, GO_SUITE
 
 
+def _regressions_covered(scenarios, summary, paths):
+    tests = [path for path in paths if re.search(r"(^|/)(tests?/|test_)|_test\.|\.(spec|test)\.", path)]
+    lines = summary.splitlines()
+    return all(any(re.search(r"(?<![\w-])" + re.escape(str(item["finding_id"])) + r"(?![\w-])", line)
+                   and any(path in line for path in tests) for line in lines) for item in scenarios)
+
+
+def _review_context(review):
+    """Keep all current blockers. Do not silently drop a required change to fit a worker prompt."""
+    findings = review["findings"]
+    if len(json.dumps(findings).encode()) > 16384:
+        findings = [{k: f[k] for k in ("finding_id", "file", "line", "summary", "blocking", "required_change", "acceptance_test")}
+                    for f in findings if f["blocking"]]
+    if len(json.dumps(findings).encode()) > 16384:
+        raise ContextBuildError("active review findings exceed 16 KiB. Split this task before retrying")
+    return {"candidate_sha": review["candidate_sha"], "findings": findings}
+
+
+def _behavioral_command(command: Sequence[str]) -> bool:
+    program, *args = command
+    name = Path(program).name
+    if any(flag in args for flag in ("--collect-only", "--co", "--help", "-h", "--version", "--listTests", "-list", "--no-run")):
+        return False
+    return ((name in {"go", "cargo", "npm", "yarn", "pnpm", "bun"} and args[:1] == ["test"])
+            or (name == "node" and "--test" in args)
+            or name in {"pytest", "vitest", "jest"}
+            or (name.startswith("python") and args[:2] in (["-m", "pytest"], ["-m", "unittest"])))
+
+
 def _org_key(value: Any) -> str:
     """Independence groups compare trimmed and case-folded: "Anthropic" and "anthropic" are one organisation."""
 
@@ -477,6 +506,9 @@ class TruthSliceSupervisor:
                 if (not durable["attempts"] and self.store.get_artifact(f"ticket-{task['task_id']}") is None
                         and self._accept_checks(task) is None):
                     continue
+                if problem := self._handoff_problem(task, durable):
+                    self._block(task, evidence=[self._commit_evidence("base", task["base_sha"])], reason=problem)
+                    continue
                 self._dispatch_implementation(task, durable)
             elif state is TaskState.RUNNING:
                 terminal = self._execute_implementation(task)
@@ -750,15 +782,28 @@ class TruthSliceSupervisor:
         extra: dict[str, Any] = (
             {"mock_plan": self.implementation_plan} if self.configured_execution is None else {}
         )
+        if attempt_number > 1:
+            previous_id = self._implementation_execution_id(task_id, attempt_number - 1)
+            failed = self.store.get_artifact(f"verification-{previous_id}")
+            if failed and failed["payload"].get("passed") is False:
+                extra["failed_verification"] = {
+                    "candidate_sha": failed["git_sha"],
+                    "checks": failed["payload"].get("failed_checks", [])[:12],
+                    "commit_errors": failed["payload"].get("commit_errors", []),
+                    "tests": failed["payload"].get("failed_tests", [])[:12],
+                    "changed_files": failed["payload"].get("changed_files", [])[:12],
+                }
         if reviews and reviews[-1]["verdict"] == "CHANGES_REQUESTED":
             review = reviews[-1]
-            extra["prior_review"] = {"candidate_sha": review["candidate_sha"], "findings": review["findings"]}
+            extra["prior_review"] = _review_context(review)
             extra["review_history"] = [
                 {"candidate_sha": r["candidate_sha"], "findings": [
                     {k: f[k] for k in ("file", "line", "summary", "blocking", "required_change", "acceptance_test")}
-                    for f in r["findings"]]}
-                for r in reviews[:-1] if r["verdict"] == "CHANGES_REQUESTED"
+                    for f in r["findings"][:4]]}
+                for r in reviews[-3:-1] if r["verdict"] == "CHANGES_REQUESTED"
             ]
+            while len(json.dumps(extra["review_history"]).encode()) > 8192:
+                extra["review_history"].pop(0)
         revision = next(
             (r for r in self.store.list_revisions(task_id) if r["attempt_number"] == attempt_number), None
         )
@@ -1030,6 +1075,8 @@ class TruthSliceSupervisor:
             result,
             self._task_artifacts(task_id) / execution_id / "verification.json",
         )
+        commit_errors = sorted({field for check in result.checks if check["name"] == "required_commits"
+                                for commit in check["details"] for field in ("subject_ok", "trailers_ok") if not commit[field]})
         artifact = self.store.record_artifact(
             artifact_id=f"verification-{execution_id}",
             task_id=task_id,
@@ -1038,7 +1085,10 @@ class TruthSliceSupervisor:
             git_sha=result.candidate_sha,
             sha256=verification_hash,
             path=str(verification_path),
-            payload={"passed": result.passed, "changed_files": list(result.changed_files)},
+            payload={"passed": result.passed, "changed_files": list(result.changed_files),
+                     "commit_errors": commit_errors,
+                     "failed_checks": [c["name"] for c in result.checks if not c["passed"]],
+                     "failed_tests": [t["test_id"] for t in result.tests if t["status"] != "succeeded"]},
         )
         # The action planned for this candidate is keyed by the commit the worker *reported*. The verifier judges the
         # commit it observes, which differs when the worktree moved after the report: that candidate fails the report
@@ -1066,11 +1116,19 @@ class TruthSliceSupervisor:
             candidate_sha=result.candidate_sha,
             evidence=[self._artifact_evidence(artifact, "test_result")],
         )
-        outcome = self._retry_or_block(
-            task,
-            evidence=[self._artifact_evidence(artifact, "test_result")],
-            reason="deterministic_verification_failed",
-        )
+        failed = artifact["payload"]["failed_checks"]
+        tests = artifact["payload"]["failed_tests"]
+        evidence = [self._artifact_evidence(artifact, "test_result")]
+        durable = self.store.get_task(task_id)
+        remaining = durable["max_retries"] - durable["retry_count"]
+        note = ": " + ", ".join([*failed, *commit_errors, *tests])[:200] if failed or tests else ""
+        metadata = failed and set(failed) <= {"required_commits", "worker_report"}
+        if metadata and remaining == 1 and durable["max_retries"] > 1:
+            outcome = self._block(task, evidence=evidence, reason="report_repair_limit" + note
+                                  + ". Review retry reserved. Correct the commit or report before resuming.")
+        else:
+            outcome = self._retry_or_block(task, evidence=evidence,
+                                           reason="deterministic_verification_failed", block_note=note)
         self.store.finish_action(action["idempotency_key"], details={"outcome": outcome})
         return outcome
 
@@ -1531,6 +1589,12 @@ class TruthSliceSupervisor:
             # A persisted successful invocation will be replayed verbatim on every tick.
             return self._block(task, evidence=[self._artifact_evidence(result_artifact, "execution_result")],
                                reason="invalid_review_findings")
+        scenarios = packet.get("review_request", {}).get("regression_scenarios", [])
+        if scenarios and not any(f["blocking"] for f in findings) and str(normalized.get("provider", "")).startswith("t3-"):
+            paths = self._git(self.repo_path, "ls-tree", "-r", "--name-only", str(candidate)).splitlines()
+            if not _regressions_covered(scenarios, worker_output.summary, paths):
+                return self._block(task, evidence=[self._artifact_evidence(result_artifact, "execution_result")],
+                                   reason="review_missing_regression_evidence: map each prior finding ID to its covering test file")
         implementation_orgs = {
             _org_key(execution["provider_org"])
             for execution in self.store.list_executions(task_id)
@@ -1602,11 +1666,16 @@ class TruthSliceSupervisor:
                 candidate_sha=str(candidate),
                 evidence=[self._artifact_evidence(review_artifact, "review")],
             )
-            outcome = self._retry_or_block(
-                task,
-                evidence=[self._artifact_evidence(review_artifact, "review")],
-                reason="reviewer_rejected",
-            )
+            history = self.store.list_reviews(task_id)
+            blockers = [f for f in findings if f["blocking"]]
+            evidence = [self._artifact_evidence(review_artifact, "review")]
+            note = " ".join(str(blockers[0]["summary"]).split())[:180]
+            stop = self._scope_question(task, history)
+            if stop:
+                outcome = self._block(task, evidence=evidence, reason=f"{stop}: {note}. Narrow scope or revise requirements?")
+            else:
+                outcome = self._retry_or_block(task, evidence=evidence, reason="reviewer_rejected",
+                                               block_note=f": {note}")
             self.store.finish_action(action["idempotency_key"], details={"outcome": outcome})
             return outcome
         verification = self.store.get_artifact(
@@ -1642,6 +1711,44 @@ class TruthSliceSupervisor:
             return "STOP_ALL"
         self.store.finish_action(action["idempotency_key"], details={"review_id": review["id"]})
         self._after_transition(TaskState.INTEGRATION)
+        return None
+
+    def _scope_question(self, task, history):
+        if len(history) < 2 or history[-2]["verdict"] != "CHANGES_REQUESTED":
+            return None
+
+        def issues(review):
+            return {(str(f["file"]), " ".join(str(f[k]).lower().split()))
+                    for f in review["findings"] if f["blocking"]
+                    for k in ("acceptance_test", "summary") if f.get(k) and
+                    f[k] != "Add a regression test for the reported behavior."}
+
+        if issues(history[-2]) & issues(history[-1]):
+            return "repeated_review_finding"
+
+        def additions(review):
+            stats = self._git(self.repo_path, "diff", "--numstat", task["base_sha"], review["candidate_sha"])
+            return sum(int(n) for line in stats.splitlines() if (n := line.split("\t")[0]).isdigit())
+
+        size = additions(history[-1])
+        if size >= 500 and size >= 2 * max(1, additions(history[0])):
+            return f"scope_growth_{size}_additions"
+        return None
+
+    def _handoff_problem(self, task, durable):
+        submission = durable["contract"].get("execution_api")
+        if submission is None:
+            return None
+        mode = submission.get("publication")
+        pr = self._pull_request_mode(task["project_id"])
+        if (pr and mode not in ("pull_request", "none")) or (mode == "pull_request" and not pr):
+            return "publication_not_authorized: confirm PR permission and project mode or keep local"
+        if pr or mode == "none":
+            tests = self._verification_task(task)["required_tests"]
+            policy = self.verifier._project_policy(task)
+            if not any(t["required"] and _behavioral_command(t["command"])
+                       and (not policy or tuple(t["command"]) in policy.policy.test_commands) for t in tests):
+                return "verification_unavailable: authorize a behavioral suite or keep local"
         return None
 
     def _pull_request_mode(self, project_id: str | None) -> bool:
@@ -1714,6 +1821,13 @@ class TruthSliceSupervisor:
 
     def _integrate(self, task: Mapping[str, Any]) -> str | None:
         task = self._verification_task(task)
+        durable = self.store.get_task(task["task_id"])
+        if durable["contract"].get("execution_api", {}).get("publication") == "none":
+            candidate = self._latest_execution(task["task_id"], roles={"implement", "revise"})["output_sha"]
+            return self._block(task, evidence=[self._commit_evidence("candidate", candidate)],
+                               reason="review_complete_without_publication")
+        if problem := self._handoff_problem(task, durable):
+            return self._block(task, evidence=[self._commit_evidence("base", task["base_sha"])], reason=problem)
         if self._pull_request_mode(task["project_id"]):
             return self._publish_pull_request(task)
         if self.offline_candidate is not None:
