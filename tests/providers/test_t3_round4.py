@@ -81,7 +81,9 @@ def test_a_finished_worker_leaving_unawaited_background_work_completes(tmp_path,
         raw = adapter.invoke_raw(request, CancellationToken())
         thread = server.threads["thread-1"]
         assert raw.adapter_status is AdapterStatus.COMPLETED, raw
-        assert other_commands(thread) and set(other_commands(thread)) == {"thread.stop"}
+        assert set(other_commands(thread)[:-1]) == {"thread.stop"}
+        assert other_commands(thread)[-1] == "thread.settle"
+        assert thread.dispatched_all[-1]["expectedLatestRunId"] == "run-1"
         assert state_file(tmp_path)["final"]["run"]["id"] == "run-1"
         assert not proto.ThreadView(provider_threads=dict(thread.projected["providerThreads"])).background_tasks()
 
@@ -114,7 +116,8 @@ def test_background_work_of_a_worker_without_a_report_is_waited_for(tmp_path):
     with FakeT3Server(script) as server:
         server.settle_items_on_run_end = False
         raw = adapter_for(server, tmp_path).invoke_raw(request, CancellationToken())
-        assert other_commands(server.threads["thread-1"]) == []
+        assert other_commands(server.threads["thread-1"]) == ["thread.settle"]
+        assert server.threads["thread-1"].dispatched_all[-1]["expectedLatestRunId"] == "run-2"
     assert raw.adapter_status is AdapterStatus.COMPLETED and raw.native_turn_id == "run-2"
 
 
@@ -132,7 +135,7 @@ def test_awaited_background_work_is_waited_for_and_its_end_is_read_from_the_whol
 
     with FakeT3Server(script) as server:
         raw = adapter_for(server, tmp_path).invoke_raw(request, CancellationToken())
-        assert other_commands(server.threads["thread-1"]) == []
+        assert other_commands(server.threads["thread-1"]) == ["thread.settle"]
     assert raw.adapter_status is AdapterStatus.COMPLETED
 
 
@@ -365,3 +368,18 @@ def test_a_watched_pull_request_is_pending_work(watch, snapshot, holds):
     reader.read({"kind": "event", "sequence": 4, "event": {"type": "thread.pull-request-link-updated", "payload": {
         **{k: v for k, v in link.items() if k != "watch"}}}})
     assert reader.quiescent()
+
+
+def test_settlement_can_be_disabled(tmp_path):
+    from dataclasses import replace
+    request = request_for(tmp_path / "wt", timeout=4.0)
+
+    async def script(thread, _message):
+        await thread.finish(report(request))
+
+    with FakeT3Server(script) as server:
+        adapter = adapter_for(server, tmp_path)
+        adapter.config = replace(adapter.config, settle_threads=False)
+        raw = adapter.invoke_raw(request, CancellationToken())
+        assert raw.adapter_status is AdapterStatus.COMPLETED
+        assert other_commands(server.threads["thread-1"]) == []

@@ -223,3 +223,45 @@ def test_cancel_is_applied_at_the_next_stage_boundary_even_while_paused(fixture)
     assert outcome.state == "CANCELLED"  # cancel wins over the hold; no further stage ran
     assert [c["status"] for c in ctx.store.list_cancellations(task_id)] == ["applied"]
     assert ctx.store.list_events(task_id=task_id)[-1]["actor"] == "supervisor"
+
+
+def test_revisions_build_on_verified_candidate_and_keep_earlier_feedback(fixture):
+    import copy
+    import subprocess
+    ctx = _ctx(fixture)
+    ticket = fixture.ticket
+    tid = ticket["task_id"]
+    previous = fixture.base_sha
+    for n in (1, 2, 3):
+        worker = copy.deepcopy(fixture.worker_plan)
+        if n > 1:
+            assert service.retry(ctx, tid)["accepted"]
+            worker["writes"] = {"greeting.py": worker["writes"]["greeting.py"] + f"# revision {n}\n"}
+        finding = dict(contract_version="1", finding_id="fix", task_id=tid, review_execution_id="${execution_id}",
+                       candidate_sha="${candidate_sha}", severity="major", blocking=True, category="correctness",
+                       file="greeting.py", line=1, summary=f"finding {n}", evidence="e", required_change="r", acceptance_test="a")
+        review = {"summary": "change", "findings": [finding]} if n < 3 else fixture.review_plan
+        outcome = fixture.legacy_supervisor(worker_plan=worker, review_plan=review).run(ticket)
+        assert outcome.state == {1: "RETRYABLE", 2: "BLOCKED", 3: "DONE"}[n], outcome
+        record = ctx.store.get_worktree(f"exec-{tid}-{n}")
+        assert record["base_sha"] == previous
+        candidate = ctx.store.list_reviews(tid)[-1]["candidate_sha"]
+        assert subprocess.check_output(["git", "-C", str(fixture.repo), "rev-parse", candidate+"^"], text=True).strip() == previous
+        previous = candidate
+    packet = json.loads(Path(ctx.store.get_artifact(f"context-exec-{tid}-3")["path"]).read_text())
+    assert packet["prior_review"]["findings"][0]["summary"] == "finding 2"
+    assert packet["review_history"][0]["findings"][0]["summary"] == "finding 1"
+
+
+def test_go_gate_requires_the_exact_project_opt_in(fixture, monkeypatch):
+    from types import SimpleNamespace
+    from supervisor.verification import GO_SUITE
+    sup = fixture.legacy_supervisor()
+    task = {**fixture.ticket, "required_tests": [dict(test_id="syntax", command=["gofmt", "-l", "."], required=True)]}
+    assert sup._verification_task(task) is task
+    policy = SimpleNamespace(test_commands=(GO_SUITE,), max_runtime_seconds=300)
+    monkeypatch.setattr(sup.verifier, "_project_policy", lambda task: SimpleNamespace(policy=policy))
+    gated = sup._verification_task(task)
+    assert len(task["required_tests"]) == 1
+    assert gated["required_tests"][-1] == dict(test_id="orchid-go-suite", required=True, timeout_seconds=300, command=list(GO_SUITE))
+    assert sup._verification_task(gated) is gated

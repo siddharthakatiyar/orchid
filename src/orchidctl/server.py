@@ -404,6 +404,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._post_tasks if method == "POST" else False
         if path == "/v1/events":
             return self._get_events if method == "GET" else False
+        if path == "/v1/worker-settings" and getattr(self.server, "worker_settings", None):
+            return {"GET": self._get_settings, "POST": self._post_settings}.get(method, False)
         if path == "/v1/capacity":
             return self._get_capacity if method == "GET" else False
         if path == "/v1/plans":
@@ -514,6 +516,25 @@ class _Handler(BaseHTTPRequestHandler):
         if result["accepted"]:
             self.server.intake_written()
         self._send(200 if result["accepted"] else 409, result)
+
+    def _post_settings(self, query):
+        change = self._read_json()
+        if not isinstance(change, dict):
+            raise _HttpError(400, "invalid_settings", "Expected a settings change")
+        self._settings(change)
+
+    def _get_settings(self, query):
+        self._settings(None)
+
+    def _settings(self, change):
+        from .t3_engine import T3EngineError
+        try:
+            result = self.server.worker_settings.document(change)
+        except (ValueError, T3EngineError):
+            raise _HttpError(409, "invalid_settings", "Refresh models and check the selected roles and timeout") from None
+        except Exception:
+            raise _HttpError(503, "settings_unavailable", "Worker settings are unavailable") from None
+        self._send(200, {"schema_version": service.schema.SCHEMA_VERSION, **result})
 
     def _get_capacity(self, query: dict[str, list[str]]) -> None:
         with self.server.lock:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import time
 from dataclasses import asdict, dataclass
@@ -18,6 +19,9 @@ from state import StateStore
 from .contextos_provider import provider_from_policy
 from .dependency_cache import DependencyCacheError, DependencyCacheManager
 from .test_selection import TestSelectionPlan, select_tests
+
+
+GO_SUITE = ("go", "test", "-mod=readonly", "-count=1", "./...")
 
 
 @dataclass(frozen=True)
@@ -67,6 +71,7 @@ class DeterministicVerifier:
         cancellation: CancellationToken,
         execution_ids: tuple[str, ...] = (),
         report_execution_id: str | None = None,
+        revision_base: str | None = None,
     ) -> VerificationResult:
         """``execution_ids``: further execution ids of the same attempt (an implementer reroute continues the attempt as
         ``<execution_id>-r<n>``, whose worker writes its own id into ``${execution_id}`` trailers); a trailer naming any of
@@ -76,6 +81,7 @@ class DeterministicVerifier:
         report is accepted: a report an earlier, interrupted slot left behind is stale."""
 
         base_sha = str(task["base_sha"])
+        start = revision_base or base_sha
         accepted_ids = (execution_id, *(item for item in execution_ids if item != execution_id))
         head_sha = self._git(worktree, "rev-parse", "HEAD").strip()
         checks: list[dict[str, Any]] = []
@@ -85,11 +91,15 @@ class DeterministicVerifier:
 
         exists = self._git_status(worktree, "cat-file", "-e", f"{head_sha}^{{commit}}") == 0
         descends = self._git_status(worktree, "merge-base", "--is-ancestor", base_sha, head_sha) == 0
+        if start != base_sha:
+            descends = (descends and start != head_sha
+                        and self._git_status(worktree, "merge-base", "--is-ancestor", base_sha, start) == 0
+                        and self._git_status(worktree, "merge-base", "--is-ancestor", start, head_sha) == 0)
         check("candidate_commit", exists and descends, {"base_sha": base_sha, "head_sha": head_sha})
 
         commit_shas = tuple(
             line
-            for line in self._git(worktree, "rev-list", "--reverse", f"{base_sha}..{head_sha}").splitlines()
+            for line in self._git(worktree, "rev-list", "--reverse", f"{start}..{head_sha}").splitlines()
             if line
         )
         required_commit = task["required_commit"]
@@ -121,9 +131,13 @@ class DeterministicVerifier:
         check("required_commits", commit_ok, commit_details)
 
         changed_files = self.changed_files(worktree, base_sha, head_sha)
+        # Validate the new worker report against its delta, but enforce scope and frozen paths
+        # against both the delta and the full candidate relative to the original ticket.
+        delta = changed_files if start == base_sha else self.changed_files(worktree, start, head_sha)
+        scoped = sorted(set(changed_files).union(delta))
         scope_violations = [
             path
-            for path in changed_files
+            for path in scoped
             if not path_matches(path, list(task["owned_files"]))
             or path_matches(path, list(task["prohibited_files"]))
         ]
@@ -149,7 +163,7 @@ class DeterministicVerifier:
         frozen_changed: list[str] = []
         for interface in task["frozen_interfaces"]:
             for location in interface["locations"]:
-                if location in changed_files:
+                if location in scoped:
                     frozen_changed.append(location)
         check("frozen_interfaces", not frozen_changed, {"changed": frozen_changed})
 
@@ -158,14 +172,14 @@ class DeterministicVerifier:
             and worker_output.task_id == task["task_id"]
             and worker_output.role in {"implement", "revise"}
             and worker_output.status == "completed"
-            and worker_output.input_sha == base_sha
+            and worker_output.input_sha == start
             and worker_output.head_sha == head_sha
             and tuple(worker_output.commit_shas) == commit_shas
             and (
-                sorted(worker_output.files_changed) == sorted(changed_files)
+                sorted(worker_output.files_changed) == sorted(delta)
                 # a worker that reports the destination only of a rename (``git diff --name-only``'s default) still
                 # matches; the scope checks above always saw both ends
-                or sorted(worker_output.files_changed) == sorted(self.changed_files(worktree, base_sha, head_sha, renames=True))
+                or sorted(worker_output.files_changed) == sorted(self.changed_files(worktree, start, head_sha, renames=True))
             )
         )
         check(
@@ -486,6 +500,10 @@ class DeterministicVerifier:
             inherit = True
         else:
             env = {**self.child_environment, **extra_environment}
+            inherit = False
+        if tuple(command) == GO_SUITE:
+            env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}
+            env.update(GOPROXY="off", GOENV="off", GOWORK="off", GIT_TERMINAL_PROMPT="0")
             inherit = False
         handle = self.runner.start(
             tuple(command),
