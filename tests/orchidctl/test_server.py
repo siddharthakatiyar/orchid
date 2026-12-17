@@ -499,3 +499,50 @@ def test_serve_command_listens_and_answers(env, tmp_path) -> None:
     finally:
         child.terminate()
         child.wait(timeout=10)
+
+
+def test_worker_settings_auth_and_safe_discovery(env, monkeypatch):
+    from orchidctl.worker_settings import WorkerSettings
+    from orchidctl.t3_engine import T3Engine
+    from providers.t3_config import parse_t3_config
+    from providers.t3_client import Secret, T3Client
+    from tests.orchidctl.test_t3_engine import table
+
+    engine = T3Engine(parse_t3_config(table()), Secret(TOKEN))
+
+    async def connect(client):
+        return client
+
+    async def close(*args):
+        pass
+
+    async def get_config(client, method, params):
+        assert method == "server.getConfig"
+        return {"providers": [{"instanceId": d.instance_id, "enabled": True, "status": "ready",
+                                "models": [{"slug": d.models[0]}, {"slug": "unknown"}], "secret": TOKEN}
+                               for d in engine.config.instances], "auth": TOKEN}
+
+    monkeypatch.setattr(T3Client, "__aenter__", connect)
+    monkeypatch.setattr(T3Client, "__aexit__", close)
+    monkeypatch.setattr(T3Client, "call", get_config)
+    httpd = server.make_server(service.open_context(env.root), port=0, token=TOKEN)
+    httpd.worker_settings = WorkerSettings(engine, env.root)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = Client(httpd)
+        path = "/v1/worker-settings"
+        assert client.get(path, token=None)[0] == 401
+        assert client.post(path, {}, token=None)[0] == 401
+        status, doc = client.get(path)
+        assert status == 200 and doc["kind"] == "worker_settings"
+        assert len(doc["choices"]) == 3 and TOKEN not in json.dumps(doc) and "unknown" not in json.dumps(doc)
+        previous = doc["settings"]
+        change = {"previous": previous, "settings": dict(previous, settle=False)}
+        assert client.post(path, change)[0] == 200
+        assert client.post(path, change)[0] == 409
+        assert client.get(path)[1]["settings"]["settle"] is False
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)

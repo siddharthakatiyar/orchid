@@ -630,19 +630,25 @@ def _cmd_serve(ctx: Context, args: argparse.Namespace) -> int:
     if args.t3_config and not args.loop:
         raise CliError("invalid_server_config", "--t3-config selects the loop's engine: it needs --loop", service.EXIT_INVALID)
     loop = None
+    settings = None
     if args.loop:
         options_for = _loop_options(args.loop_plan, args.t3_config)
         engine = getattr(options_for, "__self__", None)  # the T3 engine, when --t3-config chose it
+        if args.t3_config and engine is not None:
+            from .worker_settings import WorkerSettings
+            settings = WorkerSettings(engine, Path(ctx.root))
+            options_for = settings.options_for
         loop = SupervisorLoop(
             ctx, options_for, interval=args.loop_interval,
             remote_run_prober=getattr(engine, "remote_run_prober", None),
-            planner_for=_loop_planner(args.loop_plan, engine),
+            planner_for=settings.planner_for if settings and engine.plan else _loop_planner(args.loop_plan, engine),
         )
     try:
         token = server.read_token(args.token_file)
         server.scrub_token_environment()  # never inherited by git or any other subprocess
         httpd = server.make_server(ctx, host=args.host, port=args.port, token=token, slots_total=args.slots,
                                    on_intake=loop.wake if loop is not None else None)
+        httpd.worker_settings = settings
     except server.ServerConfigError as error:
         raise CliError("invalid_server_config", str(error), service.EXIT_INVALID) from None
     except OSError as error:

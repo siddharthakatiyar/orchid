@@ -612,3 +612,21 @@ End to end (supervisor path, demo ticket `Punctuate greeting`, real `claudeAgent
 worker's file edits and the test run were accepted by the standing policy, a `cd && git ...` commit was declined as
 `command_unreadable`, and the next prompt wording (plain argv, `--trailer`, no `cd`, no attribution trailers) made the worker comply.
 T3 writes its own checkpoint commits under `refs/t3/orchestration-v2/checkpoints/` into the repository.
+
+### Worker settings
+
+With the T3 loop enabled, authenticated GET /v1/worker-settings returns the current settings, host
+defaults and ready T3 models. Only models both reported by server.getConfig and listed on an enabled
+instance in the host configuration appear. To make another model selectable, include its exact slug in
+that instance's models array. Keep provider families and billing modes accurate. A mixed-provider
+gateway should only list models belonging to the family declared for that instance.
+
+POST the previous settings as `previous` and the entire proposed selection as `settings` to the same
+endpoint. The service rechecks availability, preflight, independent review families and stale edits.
+It atomically stores the result in worker-settings.json under the state root for future dispatches.
+A running supervisor keeps its original gateway. Ranked implementation policies remain host-managed.
+If a host configuration change removes a selected model, restore defaults before changing the host.
+
+The timeout is in seconds (60–7200). Automatic settlement defaults to on. After the second terminal
+snapshot, Orchid sends thread.settle with expectedLatestRunId. A later run invalidates the request.
+Settlement preserves history and has no effect on the verdict or the retry budget.

@@ -281,6 +281,7 @@ class T3EngineConfig:
     token_file: Path | None = None
     allow_plaintext_network: bool = False
     provider_timeout_seconds: float = 1800.0
+    settle_threads: bool = True
     roles: tuple[T3RoleBinding, ...] = ()
     # Orchid project id -> T3 project id; projects not listed use ``project_id``.
     project_ids: tuple[tuple[str, str], ...] = ()

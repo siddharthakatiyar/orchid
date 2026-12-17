@@ -436,3 +436,32 @@ def test_retry_exhaustion_keeps_the_t3_failure_code_in_the_blocked_reason(tmp_pa
     assert outcome.state == "BLOCKED", outcome
     assert outcome.reason == "retry_exhausted:provider_provider_failed:t3_run_failed", outcome
     assert store.get_task(task_id)["state_reason"] == outcome.reason
+
+
+def test_worker_settings_are_live_persistent_and_validate_choices(tmp_path, monkeypatch):
+    from orchidctl.worker_settings import WorkerSettings
+    doc = table()
+    doc["t3"]["instances"][0]["models"].append("claude-opus-5")
+    base = T3Engine(parse_t3_config(doc), Secret(TOKEN))
+    settings = WorkerSettings(base, tmp_path)
+
+    async def discover():
+        return [dict(instance=i.instance_id, model=m, family=i.provider_family)
+                for i in base.config.instances for m in i.models]
+
+    monkeypatch.setattr(settings, "discover", discover)
+    previous = settings.document()["settings"]
+    updated = dict(previous, settle=False, timeout=900, implementation=dict(instance="claudeAgent", model="claude-opus-5"))
+    for bad in [dict(updated, timeout=-1), dict(updated, settle="yes"),
+                dict(updated, implementation=dict(instance="claudeAgent", model="undeclared")),
+                dict(updated, reviewers=[dict(instance="claude_second", model="claude-haiku-5-5")])]:
+        with pytest.raises(ValueError):
+            settings.document({"previous": previous, "settings": bad})
+    assert not settings.path.exists()
+    assert settings.document({"previous": previous, "settings": updated})["settings"] == updated
+    assert settings.current.implementation.model == "claude-opus-5"
+    assert settings.current.config.settle_threads is False
+    assert base.implementation.model == IMPL["model"]
+    assert WorkerSettings(base, tmp_path).current.config.provider_timeout_seconds == 900
+    with pytest.raises(ValueError, match="Stale"):
+        settings.document({"previous": previous, "settings": previous})

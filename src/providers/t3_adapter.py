@@ -1216,6 +1216,15 @@ class T3ThreadAdapter:
                     "basis": FINAL_BASIS, "run": run, "attempts": list(view.attempts.values()), "failures": view.failures(),
                 }
                 state.save()
+                if self.config.settle_threads and run.get("id"):
+                    # Only the terminal run confirmed by both snapshots. A later user turn wins.
+                    try:
+                        await asyncio.wait_for(client.call(METHOD_DISPATCH_COMMAND, {
+                            "type": "thread.settle", "threadId": thread_id, "expectedLatestRunId": run["id"],
+                            "commandId": _derived_id(state.command_id, "-settle"),
+                        }), 3)
+                    except (T3Error, TimeoutError, OSError):
+                        pass  # Inbox housekeeping must never invalidate a completed execution.
                 return await self._finish(request, client, state, view, cancelled=False, terminal=state.final)
         finally:
             await stream.aclose()
