@@ -214,6 +214,7 @@ def test_the_implementation_prompt_keeps_its_rules(tmp_path):
     authority = json.loads(text[text.index("{"): text.index("\n\nRules:")])
     assert "trusted_checks" not in authority
     assert "Commit your work on the current branch" in text and "Run each required test exactly as its listed argv" in text
+    assert "immutable_ticket.required_commit.message_subject byte for byte" in text
     assert "Do not run the required tests" not in text
 
 

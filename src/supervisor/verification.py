@@ -162,10 +162,10 @@ class DeterministicVerifier:
             and worker_output.head_sha == head_sha
             and tuple(worker_output.commit_shas) == commit_shas
             and (
-                tuple(worker_output.files_changed) == changed_files
+                sorted(worker_output.files_changed) == sorted(changed_files)
                 # a worker that reports the destination only of a rename (``git diff --name-only``'s default) still
                 # matches; the scope checks above always saw both ends
-                or tuple(worker_output.files_changed) == self.changed_files(worktree, base_sha, head_sha, renames=True)
+                or sorted(worker_output.files_changed) == sorted(self.changed_files(worktree, base_sha, head_sha, renames=True))
             )
         )
         check(

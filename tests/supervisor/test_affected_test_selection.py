@@ -1239,7 +1239,8 @@ def test_medium1_submodule_bump_hidden_by_ignore_all_forces_full_suite(tmp_path,
         input_sha=base_sha,
         head_sha=candidate_sha,
         commit_shas=(candidate_sha,),
-        files_changed=("alpha.py", "vendor/sub"),
+        # Report order is incidental. Scope and test selection still use the exact Git diff.
+        files_changed=("vendor/sub", "alpha.py"),
         summary="bump submodule and update alpha",
     )
     result = sup.verifier.verify_candidate(
