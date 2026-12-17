@@ -295,3 +295,70 @@ def test_worker_receives_the_go_gate_before_implementation(fixture):
                               (["go", "vet", "./..."], False)):
         argv = ("/bin/bash", "-lc", " ".join(command))
         assert gate.decide(ApprovalQuery("r", "command", argv, inner=wrapped_inner(argv))).accept is expected
+
+
+def test_commit_repair_preserves_last_review_retry(fixture):
+    import copy
+    ticket = dict(fixture.ticket, max_retries=2)
+    tid = ticket["task_id"]
+    ctx = _ctx(fixture)
+    for attempt in (1, 2):
+        worker = copy.deepcopy(fixture.worker_plan)
+        worker["commands"][-1]["command"][3] = f"Incorrect subject {attempt}"
+        result = fixture.legacy_supervisor(worker_plan=worker).run(ticket)
+        if attempt == 1:
+            assert result.state == "RETRYABLE"
+            assert service.retry(ctx, tid)["accepted"]
+    task = ctx.store.get_task(tid)
+    assert task["state"] == "BLOCKED" and task["state_reason"].startswith("report_repair_limit")
+    assert task["retry_count"] == 1
+    packet = json.loads(Path(ctx.store.get_artifact(f"context-exec-{tid}-2")["path"]).read_text())
+    assert "required_commits" in packet["failed_verification"]["checks"]
+    assert not ctx.store.list_reviews(tid)
+    assert service.retry(ctx, tid)["accepted"]
+    assert fixture.legacy_supervisor().run(ticket).state == "DONE"
+
+
+def test_scope_question_on_recurrence_or_growth(fixture, monkeypatch):
+    sup = fixture.legacy_supervisor()
+    def review(case, sha):
+        return {"verdict": "CHANGES_REQUESTED", "candidate_sha": sha,
+                "findings": [dict(file="queue.go", blocking=True, acceptance_test=case)]}
+    first = review("Test full buffer", "one")
+    assert sup._scope_question(fixture.ticket, [first, review("test  full buffer", "two")]) == "repeated_review_finding"
+    monkeypatch.setattr(sup, "_git", lambda *args: ("300" if args[-1] == "one" else "610") + "\t0\tqueue.go")
+    assert sup._scope_question(fixture.ticket, [first, review("other", "two")]) == "scope_growth_610_additions"
+
+
+def test_gofmt_listed_file_fails_even_with_exit_zero(tmp_path):
+    from supervisor.verification import _check_formatter
+    out = tmp_path / "out"
+    row = dict(command=["gofmt", "-l", "."], status="succeeded", exit_code=0, stdout_path=str(out))
+    assert _check_formatter(row)["status"] == "failed"
+    out.write_text("queue.go\n")
+    assert _check_formatter(row)["status"] == "failed"
+    out.write_text("")
+    assert _check_formatter(row)["status"] == "succeeded"
+
+
+def test_approval_needs_each_finding_and_a_real_test_path():
+    from supervisor.supervisor import _regressions_covered
+    cases = [{"finding_id": "F-1"}, {"finding_id": "F-2"}]
+    paths = ["main.go", "queue_test.go"]
+    assert not _regressions_covered(cases, "F-11 queue_test.go\nF-2 queue_test.go", paths)
+    assert not _regressions_covered(cases, "F-1 missing_test.go\nF-2 main.go", paths)
+    assert _regressions_covered(cases, "F-1 queue_test.go full buffer\nF-2 queue_test.go retry", paths)
+
+
+def test_review_context_keeps_blockers_and_drops_oversize_evidence():
+    from supervisor.supervisor import _review_context
+    from supervisor.context import ContextBuildError
+    finding = dict(finding_id="F-1", file="a", line=1, summary="issue", blocking=True,
+                   required_change="fix", acceptance_test="case", evidence="x" * 65536)
+    review = dict(candidate_sha="a" * 40, findings=[finding])
+    compact = _review_context(review)
+    assert compact["findings"][0]["required_change"] == "fix"
+    assert "evidence" not in compact["findings"][0]
+    finding["required_change"] = "x" * 65536
+    with pytest.raises(ContextBuildError, match="Split"):
+        _review_context(review)

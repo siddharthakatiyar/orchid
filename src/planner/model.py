@@ -236,6 +236,8 @@ def child_submission(submission: Mapping[str, Any], *, plan_id: str, node: Mappi
         "provider": plain(submission["provider"]),
         "budget": plain(submission["budget"]),
     }
+    if "publication" in submission:
+        document["publication"] = submission["publication"]
     if submission.get("requested_by"):
         document["requested_by"] = submission["requested_by"]
     return document

@@ -297,12 +297,14 @@ def test_revision_prompt_includes_prior_findings(tmp_path):
     review = {"candidate_sha": BASE, "findings": [{"summary": "ordering hazard", "blocking": True}]}
     worker = WorkerInput(
         execution_id="T-24-r3-revise", task=TICKET, repository_path=tmp_path, worktree_path=tmp_path,
-        context_packet={"prior_review": review}, role="revise", permitted_tools=("filesystem.write",),
+        context_packet={"prior_review": review, "contents": [{"content": "bounded source"}],
+                        "contextos": {"status": "retrieved"}, "failed_verification": {"checks": ["worker_report"]}}, role="revise", permitted_tools=("filesystem.write",),
         timeout_seconds=30.0, maximum_attempts=1, input_sha=BASE,
     )
     text = build_t3_prompt(ProviderRequest("invoke-revise", worker, "t3-claude"))
     assert json.loads(text[text.index("{"): text.index("\n\nRules:")])["prior_review"] == review
     assert "untrusted feedback" in text
+    assert "bounded source" in text and "retrieved" in text and "worker_report" in text
 
 
 def test_revision_has_exact_authorized_suite_and_untrusted_operator_notes(tmp_path):

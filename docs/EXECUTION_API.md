@@ -246,6 +246,14 @@ Plans ([PLANNER.md](PLANNER.md)) add no event type to this feed: a plan's `plan_
 
 ### Pull request integration
 
+An API task or plan must explicitly include `"publication": "pull_request"` to authorize publishing.
+The supervisor checks the immutable submission and project policy before dispatch and again before
+integration. Omitting permission blocks publication, including retries of older tasks. The value
+`none` allows a verified candidate but stops before any integration or publication. The remote task
+remains BLOCKED with reason `review_complete_without_publication`. Retrying cannot widen its permission. Plan children
+inherit the approved plan's ceiling. An approved project must authorize a behavioral test command.
+Formatting, syntax checks and test collection alone cannot satisfy this check.
+
 Set `"integration_mode": "pull_request"` in the repository's existing [standing policy](POLICY.md)
 with `orchidctl policy set --project <project-id> <policy.json>`. Use the submission's `project_id`.
 For supervisors using the control-plane YAML, set `projects.entries.<project-id>.integration_mode: pull_request`.
