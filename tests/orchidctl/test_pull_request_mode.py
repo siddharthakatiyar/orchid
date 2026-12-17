@@ -37,6 +37,8 @@ from pathlib import Path
 assert sys.argv[1:5] == ["api", "--hostname", "github.com", "--method"]
 assert sys.argv[6] in {"repos/acme/demo/pulls", "repos/acme/demo/pulls/42"}
 assert os.environ["GH_PROMPT_DISABLED"] == "1"
+if (Path(__file__).resolve().parent.parent / "github-repo").exists():
+    assert os.environ["GH_TOKEN"] == "sandbox-only"
 root = Path(__file__).resolve().parent.parent
 created = root / "created"
 method = sys.argv[5]
@@ -266,3 +268,13 @@ def test_syntax_only_pr_stops_before_worker(pr_rig, command):
     task = pr_rig.ctx.store.get_task("SAFE-3-r1")
     assert task["state"] == "BLOCKED" and "verification_unavailable" in task["state_reason"]
     assert not task["attempts"]
+
+def test_repo_credential_for_private_publication(pr_rig, monkeypatch, tmp_path):
+    from supervisor.pull_request import worker_environment
+
+    monkeypatch.setenv("ORCHID_GITHUB_CREDENTIAL_REPO", "acme/demo")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+    (tmp_path / "github-repo").write_text("sandbox-only\n")
+    assert not {"CREDENTIALS_DIRECTORY", "GH_TOKEN", "ORCHID_GITHUB_CREDENTIAL_REPO"} & worker_environment().keys()
+    assert _loop(pr_rig).tick() == 1
+    assert pr_rig.ctx.store.get_task(TASK)["state"] == "DONE"

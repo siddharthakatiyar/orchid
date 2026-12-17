@@ -12,9 +12,9 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from git.mirror import normalize_repo_url
+from git.mirror import MirrorError, normalize_repo_url, select_github_identity
 
-_GITHUB_CREDENTIALS = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+_GITHUB_CREDENTIALS = {"CREDENTIALS_DIRECTORY", "ORCHID_GITHUB_CREDENTIAL_REPO", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
 _HEAD_UPDATE_TIMEOUT = 10.0
 _HEAD_POLL_INTERVAL = 1.0
 _GIT_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
@@ -44,8 +44,6 @@ def publish(
         key: value for key, value in os.environ.items()
         if not key.startswith(("GIT_TRACE", "ORCHID_")) and key not in {"GH_DEBUG", "GH_FORCE_TTY", "GIT_CURL_VERBOSE"}
     }
-    if not (env.get("GH_TOKEN") or env.get("GITHUB_TOKEN")):
-        raise PullRequestError("set GH_TOKEN or GITHUB_TOKEN for GitHub publication")
     env.update(GH_PROMPT_DISABLED="1", GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="true", SSH_ASKPASS="true")
     git = ("git", "-C", str(repo_path))
 
@@ -80,6 +78,12 @@ def publish(
         raise PullRequestError("origin must be a single GitHub repository URL") from None
     if remote.host != "github.com" or len(remote.path.split("/")) != 2:
         raise PullRequestError("origin must be a github.com repository")
+    try:
+        select_github_identity(remote, env)
+    except MirrorError as error:
+        raise PullRequestError(str(error)) from None
+    if not (env.get("GH_TOKEN") or env.get("GITHUB_TOKEN")):
+        raise PullRequestError("set GH_TOKEN or GITHUB_TOKEN for GitHub publication")
     if not _GIT_OID.fullmatch(candidate):
         raise PullRequestError("approved commit is not a full Git object ID")
 

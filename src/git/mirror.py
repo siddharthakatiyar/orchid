@@ -83,6 +83,23 @@ class NormalizedRepoUrl:
         return Path(self.host) / f"{self.path}.git"
 
 
+def select_github_identity(remote: NormalizedRepoUrl, env: dict[str, str]) -> bool:
+    """Select an optional systemd credential for one exact HTTPS repository."""
+    repo = os.environ.get("ORCHID_GITHUB_CREDENTIAL_REPO", "")
+    if not repo or remote.canonical.casefold() != f"https://github.com/{repo}".casefold():
+        return False
+    directory = os.environ.get("CREDENTIALS_DIRECTORY")
+    try:
+        token = (Path(directory) / "github-repo").read_text().strip() if directory else ""
+    except (OSError, UnicodeError):
+        token = ""
+    if not token:
+        raise MirrorError("configured repository GitHub credential unavailable")
+    env.pop("GITHUB_TOKEN", None)
+    env["GH_TOKEN"] = token
+    return True
+
+
 def normalize_repo_url(url: str) -> NormalizedRepoUrl:
     """Normalise an https, ssh, scp-like, ``file://`` or absolute-path remote.
 
@@ -184,16 +201,21 @@ class MirrorStore:
         path = self.ensure(url)
         with self._lock(path):
             try:
+                env = _git_env()
+                scoped = select_github_identity(normalized, env)
+                options = ("-c", "credential.helper=", "-c", "credential.https://github.com.helper=!gh auth git-credential",
+                           "-c", "http.followRedirects=false") if scoped else ()
                 self._git(
                     path,
+                    *options,
                     "fetch",
                     "--prune",
                     "--force",
                     "--no-tags",
-                    "origin",
+                    normalized.canonical if scoped else "origin",
                     f"+refs/heads/*:{REMOTE_REF_PREFIX}*",
                     "+refs/tags/*:refs/tags/*",
-                    timeout=_FETCH_TIMEOUT_SECONDS,
+                    timeout=_FETCH_TIMEOUT_SECONDS, env=env,
                 )
             except MirrorError as error:
                 raise MirrorFetchError(f"fetch of {normalized.canonical} failed: {error}") from None
@@ -262,11 +284,11 @@ class MirrorStore:
         return result.stdout.strip() or None if result.returncode == 0 else None
 
     @staticmethod
-    def _git(path: Path | None, *args: str, timeout: int = 60) -> str:
+    def _git(path: Path | None, *args: str, timeout: int = 60, env: dict[str, str] | None = None) -> str:
         command = ["git", *(() if path is None else ("-C", str(path))), *args]
         try:
             result = subprocess.run(
-                command, check=False, capture_output=True, text=True, env=_git_env(), timeout=timeout
+                command, check=False, capture_output=True, text=True, env=env or _git_env(), timeout=timeout
             )
         except subprocess.TimeoutExpired:
             raise MirrorError(f"git {args[0]} timed out after {timeout}s") from None

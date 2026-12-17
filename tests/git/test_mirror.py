@@ -206,3 +206,20 @@ def test_bare_mirror_worktrees_can_be_inspected_and_retired(store: MirrorStore, 
     assert info.registered and not info.stale and info.clean
     manager.delete_worktree(task_id="T-4", owner_id="exec-1")
     assert not record.path.exists()
+
+
+def test_repository_identity_is_exact_and_fails_closed(monkeypatch, tmp_path):
+    from git.mirror import MirrorError, normalize_repo_url, select_github_identity
+
+    monkeypatch.setenv("ORCHID_GITHUB_CREDENTIAL_REPO", "acme/demo")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+    env = {"GH_TOKEN": "work"}
+    target = normalize_repo_url("https://github.com/Acme/Demo.git")
+    with pytest.raises(MirrorError, match="credential unavailable"):
+        select_github_identity(target, env)
+    (tmp_path / "github-repo").write_text("personal\n")
+    for url in ("https://github.com/acme/demo2", "https://other.com/acme/demo", "https://github.com:443/acme/demo"):
+        assert not select_github_identity(normalize_repo_url(url), env)
+        assert env["GH_TOKEN"] == "work"
+    assert select_github_identity(target, env)
+    assert env["GH_TOKEN"] == "personal"
