@@ -112,20 +112,61 @@ class ContextBuilder:
             packet.update(dict(extra))
         omissions: list[dict[str, str]] = []
         items: list[dict[str, str]] = []
-        for name, text in selected.items():
-            content = text.encode("utf-8")
-            candidate = {
+        # Account for the *complete* manifest before admitting any content. Start
+        # with every path omitted, then exchange each omission for its file and
+        # item. The hash has constant length, so no trial needs to hash the packet.
+        pending = {name: {"source": f"repo:{name}", "reason": "byte_budget"} for name in selected}
+        manifest = {"manifest_id": manifest_id, "items": items, "omissions": [], "sha256": "0" * 64}
+        base = len(_json_bytes({**packet, "context_manifest": manifest}))
+        omitted_bytes = sum(len(_json_bytes(entry)) for entry in pending.values()) + max(0, len(pending) - 1)
+
+        def fits(size: int) -> bool:
+            # Include the comma, key and colon plus the self-referential byte
+            # count. The largest count that can fit has at most this many digits.
+            return size + len(b',"context_bytes":') + len(str(self.max_bytes)) <= self.max_bytes
+
+        def summary(count: int) -> dict[str, str]:
+            return {"source": "repo", "reason": f"omitted_{count}_files"}
+
+        compact = not fits(base + omitted_bytes)
+        if compact:
+            omitted_bytes = len(_json_bytes(summary(len(pending))))
+        used = base + omitted_bytes
+        # Keep instructions and frozen interfaces ahead of ordinary files. For
+        # broad scopes prefer explicit paths from the objective over unrelated files.
+        objective = str(task.get("objective", ""))
+
+        def priority(name: str) -> int:
+            if purposes[name] == "repository instruction":
+                return 0
+            if purposes[name].startswith("frozen interface"):
+                return 1
+            return 2 if name in objective else 3
+
+        for name in sorted(selected, key=priority):
+            text = selected[name]
+            meta = {
                 "source": f"repo:{name}",
-                "sha256": _sha256(content),
+                "sha256": _sha256(text.encode("utf-8")),
                 "purpose": purposes[name],
-                "content": text,
             }
-            proposed = {**packet, "contents": [*packet["contents"], candidate]}
-            if len(_json_bytes(proposed)) <= self.max_bytes:
-                packet["contents"].append(candidate)
-                items.append({key: candidate[key] for key in ("source", "sha256", "purpose")})
+            candidate = {**meta, "content": text}
+            remaining = len(pending) - 1
+            if compact:
+                new_omitted = len(_json_bytes(summary(remaining))) if remaining else 0
             else:
-                omissions.append({"source": candidate["source"], "reason": "byte_budget"})
+                new_omitted = omitted_bytes - len(_json_bytes(pending[name])) - int(remaining > 0)
+            # Both arrays gain a comma after their first entry.
+            trial = used - omitted_bytes + new_omitted + len(_json_bytes(meta)) + len(_json_bytes(candidate))
+            if items:
+                trial += 2
+            if fits(trial):
+                packet["contents"].append(candidate)
+                items.append(meta)
+                del pending[name]
+                used, omitted_bytes = trial, new_omitted
+        if pending:
+            omissions = [summary(len(pending))] if compact else list(pending.values())
         if self.provider is not None:
             self._add_contextos(task, role, packet, items, omissions, manifest_id)
         manifest_core = {"manifest_id": manifest_id, "items": items, "omissions": omissions}
