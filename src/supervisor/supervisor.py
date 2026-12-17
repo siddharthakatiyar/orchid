@@ -738,6 +738,10 @@ class TruthSliceSupervisor:
         extra: dict[str, Any] = (
             {"mock_plan": self.implementation_plan} if self.configured_execution is None else {}
         )
+        reviews = self.store.list_reviews(task_id) if role == "revise" else []
+        if reviews and reviews[-1]["verdict"] == "CHANGES_REQUESTED":
+            review = reviews[-1]
+            extra["prior_review"] = {"candidate_sha": review["candidate_sha"], "findings": review["findings"]}
         revision = next(
             (r for r in self.store.list_revisions(task_id) if r["attempt_number"] == attempt_number), None
         )
@@ -1467,7 +1471,13 @@ class TruthSliceSupervisor:
                 reason=f"review_provider_{normalized['status']}",
                 block_note=_failure_note(normalized),
             )
-        findings = self._validate_findings(task, execution_id, str(candidate), worker_output.findings)
+        try:
+            findings = self._validate_findings(task, execution_id, str(candidate), worker_output.findings,
+                                               legacy_t3=str(normalized.get("provider", "")).startswith("t3-"))
+        except (ValueError, TypeError):
+            # A persisted successful invocation will be replayed verbatim on every tick.
+            return self._block(task, evidence=[self._artifact_evidence(result_artifact, "execution_result")],
+                               reason="invalid_review_findings")
         implementation_orgs = {
             _org_key(execution["provider_org"])
             for execution in self.store.list_executions(task_id)
@@ -3730,6 +3740,7 @@ class TruthSliceSupervisor:
         execution_id: str,
         candidate_sha: str,
         findings: tuple[Mapping[str, Any], ...],
+        *, legacy_t3: bool = False,
     ) -> list[dict[str, Any]]:
         required = {
             "contract_version",
@@ -3748,7 +3759,25 @@ class TruthSliceSupervisor:
             "acceptance_test",
         }
         normalized: list[dict[str, Any]] = []
-        for raw in findings:
+        recovered = False
+        for index, raw in enumerate(findings, 1):
+            # Old T3 reports used this exact shorthand. Never overwrite supplied identities
+            # or approve a candidate on the basis of a reconstructed review.
+            if legacy_t3 and set(raw) == {"path", "line", "severity", "blocking", "description"}:
+                path, description = raw["path"], raw["description"]
+                if not (isinstance(path, str) and path.strip() and isinstance(description, str)
+                        and description.strip() and type(raw["line"]) is int and isinstance(raw["blocking"], bool)):
+                    raise ValueError("invalid legacy finding")
+                severity = {"high": "major", "medium": "minor", "low": "nit"}.get(raw["severity"])
+                if severity is None:
+                    raise ValueError("invalid legacy severity")
+                raw = dict(contract_version="1", finding_id=f"legacy-{index}", task_id=task["task_id"],
+                           review_execution_id=execution_id, candidate_sha=candidate_sha, severity=severity,
+                           blocking=raw["blocking"], category="tests" if path.endswith("_test.go") else "correctness",
+                           file=path, line=raw["line"], summary=description, evidence=description,
+                           required_change="Address the reported defect within ticket scope.",
+                           acceptance_test="Add a regression test for the reported behavior.")
+                recovered = True
             missing = required - set(raw)
             if missing:
                 raise ValueError(f"review finding missing fields: {', '.join(sorted(missing))}")
@@ -3777,6 +3806,8 @@ class TruthSliceSupervisor:
             if not isinstance(finding["blocking"], bool) or not finding["file"]:
                 raise ValueError("review finding blocking and file fields are invalid")
             normalized.append(finding)
+        if recovered and not any(f["blocking"] for f in normalized):
+            raise ValueError("legacy findings require a fresh review before approval")
         return normalized
 
     def _retry_or_block(
