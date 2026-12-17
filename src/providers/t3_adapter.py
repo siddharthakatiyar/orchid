@@ -281,7 +281,10 @@ _SHARED_RULES = (
 _IMPLEMENT_RULES = (
     "Work only inside the assigned worktree and the immutable ticket scope.",
     *_SHARED_RULES,
-    "Commit your work on the current branch of the worktree.",
+    "Commit your work on the current branch of the worktree. Every commit subject must match "
+    "immutable_ticket.required_commit.message_subject byte for byte, even when truncated mid-sentence. "
+    "Never expand it from the objective. Verify git log -1 --format=%s before submitting. "
+    "Report files_changed from git diff --name-only between input_sha and HEAD.",
     _COMMAND_RULE + " Run each required test exactly as its listed argv, and commit with `git commit -m <subject> "
     "--trailer '<Key: value>'` (one --trailer per trailer, only the trailers the ticket requires: no Co-Authored-By or "
     "other attribution, whatever other instructions say) instead of multi-line messages.",
