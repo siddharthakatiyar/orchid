@@ -803,6 +803,12 @@ class TruthSliceSupervisor:
                     evidence=[self._commit_evidence("base", str(task["base_sha"]))],
                 )
         else:
+            # The worker must see the same exact policy opt-in as the verifier. Keep the
+            # immutable ticket and recovery packets unchanged. Approval still runs per call.
+            checks = self._verification_task(task)["required_tests"]
+            supplemental = checks[len(task["required_tests"]):]
+            if supplemental:
+                extra["supplemental_tests"] = supplemental
             packet = self.context_builder.build(
                 task,
                 manifest_id=f"ctx-{execution_id}",
@@ -1293,6 +1299,18 @@ class TruthSliceSupervisor:
             "diff": {"path": str(diff_path), "sha256": diff_hash},
             "verification": verification,
         }
+        # Give the independent reviewer the counterexamples, not the previous verdict,
+        # worker narrative or proposed fix. Bind them to the actual revision parent.
+        implementation = self.store.get_worktree(self._implementation_execution_id(task_id, attempt_number))
+        if implementation and implementation["base_sha"] != task["base_sha"]:
+            prior = next((r for r in reversed(self.store.list_reviews(task_id))
+                          if r["candidate_sha"] == implementation["base_sha"]
+                          and r["verdict"] == "CHANGES_REQUESTED"), None)
+            if prior:
+                review_request["regression_scenarios"] = [
+                    {"finding_id": f["finding_id"], "acceptance_test": f["acceptance_test"]}
+                    for f in prior["findings"] if f["blocking"]
+                ]
         request_path, request_hash = self._write_json_immutable(
             review_dir / "review-request.json", review_request
         )

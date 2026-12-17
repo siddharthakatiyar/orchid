@@ -239,7 +239,7 @@ def test_revisions_build_on_verified_candidate_and_keep_earlier_feedback(fixture
             worker["writes"] = {"greeting.py": worker["writes"]["greeting.py"] + f"# revision {n}\n"}
         finding = dict(contract_version="1", finding_id="fix", task_id=tid, review_execution_id="${execution_id}",
                        candidate_sha="${candidate_sha}", severity="major", blocking=True, category="correctness",
-                       file="greeting.py", line=1, summary=f"finding {n}", evidence="e", required_change="r", acceptance_test="a")
+                       file="greeting.py", line=1, summary=f"finding {n}", evidence="e", required_change="r", acceptance_test=f"case {n}")
         review = {"summary": "change", "findings": [finding]} if n < 3 else fixture.review_plan
         outcome = fixture.legacy_supervisor(worker_plan=worker, review_plan=review).run(ticket)
         assert outcome.state == {1: "RETRYABLE", 2: "BLOCKED", 3: "DONE"}[n], outcome
@@ -250,6 +250,9 @@ def test_revisions_build_on_verified_candidate_and_keep_earlier_feedback(fixture
         previous = candidate
     packet = json.loads(Path(ctx.store.get_artifact(f"context-exec-{tid}-3")["path"]).read_text())
     assert packet["prior_review"]["findings"][0]["summary"] == "finding 2"
+    review = ctx.store.get_artifact(f"review-request-review-{tid}-3")
+    request = json.loads(Path(review["path"]).read_text())
+    assert request["regression_scenarios"] == [{"finding_id": "fix", "acceptance_test": "case 2"}]
     assert packet["review_history"][0]["findings"][0]["summary"] == "finding 1"
 
 
@@ -265,3 +268,30 @@ def test_go_gate_requires_the_exact_project_opt_in(fixture, monkeypatch):
     assert len(task["required_tests"]) == 1
     assert gated["required_tests"][-1] == dict(test_id="orchid-go-suite", required=True, timeout_seconds=300, command=list(GO_SUITE))
     assert sup._verification_task(gated) is gated
+
+
+def test_worker_receives_the_go_gate_before_implementation(fixture):
+    from policy import PolicyStore
+    from providers.t3_approvals import ApprovalQuery, PolicyApprovalGate, wrapped_inner
+    from supervisor.verification import GO_SUITE
+    from tests.providers.test_t3_thread import demo_policy
+
+    ctx = _ctx(fixture)
+    sup = fixture.legacy_supervisor()
+    ticket = {**fixture.ticket, "required_tests": [
+        dict(test_id="syntax", command=["gofmt", "-l", "."], required=True, timeout_seconds=60)
+    ]}
+    policy = {**demo_policy(fixture), "test_commands": ["gofmt -l .", " ".join(GO_SUITE)]}
+    project = ticket["project_id"]
+    PolicyStore(ctx.store).set(project, policy, actor="owner", reason="test")
+    sup._create_or_load(ticket)
+    _, _, packet = sup._ensure_implementation_dispatch(ticket, {"attempt_number": 1})
+    assert packet["task"]["required_tests"] == ticket["required_tests"]
+    [suite] = packet["supplemental_tests"]
+    assert tuple(suite["command"]) == GO_SUITE
+    gate = PolicyApprovalGate(ctx.store, project, engine_alias="mock_local", provider_alias="mock_b_provider",
+                              worktree=fixture.repo)
+    for command, expected in ((suite["command"], True), (["go", "test", "./..."], False),
+                              (["go", "vet", "./..."], False)):
+        argv = ("/bin/bash", "-lc", " ".join(command))
+        assert gate.decide(ApprovalQuery("r", "command", argv, inner=wrapped_inner(argv))).accept is expected
