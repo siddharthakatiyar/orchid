@@ -269,3 +269,37 @@ def test_a_t3_reviewer_completes_a_task_whose_report_path_is_outside_orchid(tmp_
     assert not list((seen["worktree"] / ".orchid").iterdir())  # nothing was written into the checkout
     assert not (seen["worktree"] / "var").exists()
     assert outcome.state == "DONE"
+
+
+def test_review_finding_schema_and_recovery():
+    from providers.t3_protocol import worker_output_json_schema
+    from supervisor.supervisor import TruthSliceSupervisor
+
+    schema = worker_output_json_schema()["properties"]["findings"]["items"]
+    assert set(schema["required"]) == set(schema["properties"])
+    assert {"review_execution_id", "candidate_sha", "required_change", "acceptance_test"} <= set(schema["required"])
+    validate = TruthSliceSupervisor._validate_findings
+    args = (None, {"task_id": "T-28"}, "review-5", BASE)
+    item = dict(path="src/a.go", line=8, severity="high", blocking=True, description="ordering hazard")
+    minor = dict(item, severity="low", blocking=False)
+    findings = validate(*args, (item, minor), legacy_t3=True)
+    assert [f["blocking"] for f in findings] == [True, False]
+    assert findings[0]["summary"] == item["description"] and findings[0]["candidate_sha"] == BASE
+    assert set(findings[0]) == set(schema["required"])
+    for bad in (minor, dict(item, task_id="other"), dict(item, severity="unknown"), dict(item, blocking="yes")):
+        with pytest.raises(ValueError):
+            validate(*args, (bad,), legacy_t3=True)
+    with pytest.raises(ValueError):
+        validate(*args, (item,))
+
+
+def test_revision_prompt_includes_prior_findings(tmp_path):
+    review = {"candidate_sha": BASE, "findings": [{"summary": "ordering hazard", "blocking": True}]}
+    worker = WorkerInput(
+        execution_id="T-24-r3-revise", task=TICKET, repository_path=tmp_path, worktree_path=tmp_path,
+        context_packet={"prior_review": review}, role="revise", permitted_tools=("filesystem.write",),
+        timeout_seconds=30.0, maximum_attempts=1, input_sha=BASE,
+    )
+    text = build_t3_prompt(ProviderRequest("invoke-revise", worker, "t3-claude"))
+    assert json.loads(text[text.index("{"): text.index("\n\nRules:")])["prior_review"] == review
+    assert "untrusted feedback" in text

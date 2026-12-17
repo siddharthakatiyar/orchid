@@ -304,6 +304,17 @@ def worker_output_json_schema() -> dict[str, Any]:
     strings = {"type": "array", "items": {"type": "string"}}
     objects = {"type": "array", "items": {"type": "object"}}
     sha = {"type": "string", "minLength": 40, "maxLength": 64}
+    text = {"type": "string", "minLength": 1}
+    finding = {
+        "contract_version": {"const": "1"}, "finding_id": text, "task_id": text,
+        "review_execution_id": text, "candidate_sha": sha,
+        "severity": {"enum": ["critical", "major", "minor", "nit"]},
+        "blocking": {"type": "boolean"},
+        "category": {"enum": ["correctness", "security", "tests", "scope", "interface",
+                              "maintainability", "documentation"]},
+        "file": text, "line": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+        "summary": text, "evidence": text, "required_change": text, "acceptance_test": text,
+    }
     return {
         "type": "object",
         "required": [
@@ -325,7 +336,9 @@ def worker_output_json_schema() -> dict[str, Any]:
             "changed_files": strings,
             "requirements_addressed": strings,
             "tests_claimed": objects,
-            "findings": objects,
+            "findings": {"type": "array", "items": {
+                "type": "object", "properties": finding, "required": list(finding), "additionalProperties": False,
+            }},
             "blockers": strings,
             "open_questions": strings,
             # Optional, ``plan`` role only: the plan (contracts/plan.v1.json ``plan_draft``; docs/PLANNER.md). The planner
