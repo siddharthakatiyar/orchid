@@ -84,6 +84,7 @@ else:
     monkeypatch.setenv("GH_TOKEN", SECRET)
     document = rig.submission()
     document["publication"] = "pull_request"
+    document["budget"]["wall_clock_seconds"] = 3600
     document["repo"]["url"] = GITHUB_URL
     task, _ = service.submit(rig.ctx, document)
     service.policy_set(rig.ctx, task["project_id"], {
@@ -134,11 +135,49 @@ def test_open_revision_and_replay_keep_one_pr_despite_a_delayed_head_update(pr_r
     assert amended["payload"]["url"] == PR_URL
     amended_head = amended["payload"]["head_sha"]
     assert amended_head != head
+    doc = service.task_document(rig.ctx, TASK, history=True)
+    assert_valid(doc, "task")
+    assert doc["candidate"]["sha"] == amended_head and doc["last_verified"] == doc["candidate"]
+    assert [a["candidate_sha"] for a in doc["attempts"]["items"]] == [head, amended_head]
+    assert doc["attempts"]["used"] == 1 and doc["allowance"]["feedback_revision"] == 1
+    gates = doc["gates"]
+    assert {g["candidate_sha"] for g in gates} == {amended_head}
+    assert {g["stage"] for g in gates if g["gate"] == "test:unit"} == {"candidate", "integration"}
+    assert next(g for g in gates if g["gate"] == "review")["verdict"] == "APPROVED"
+    assert [g["passed"] for g in gates if g["gate"] == "test:unit"] == [2, 2]
+    assert doc["history"][0]["candidate"]["sha"] == head and doc["history"][1]["gates"] == gates
     bare = tmp_path / "remote.git"
     assert _git(bare, "rev-parse", f"refs/heads/orchid/{TASK}") == amended_head
     project = store.get_project(store.get_task(TASK)["project_id"])
     assert _git(bare, "rev-parse", "main") == rig.fixture.base_sha
     assert _git(project["repo_path"], "rev-parse", "main") == rig.fixture.base_sha
+
+
+def test_revision_allowance_and_a_writer_without_output(pr_rig: Rig) -> None:
+    from orchidctl.evidence import projection
+
+    rig = pr_rig
+    assert _loop(rig).tick() == 1
+    for n in (1, 2):
+        service.revise(rig.ctx, TASK, feedback=f"Please update greeting {n}")
+        assert _loop(rig).tick() == 1
+    doc = service.task_document(rig.ctx, TASK, history=True)
+    assert_valid(doc, "task")
+    assert doc["allowance"]["feedback_revision"] == 2
+    assert doc["allowance"]["lifetime_attempts"] == 3
+    assert doc["allowance"]["revision_attempts"] == doc["attempts"]["used"] == 1
+    assert len(doc["history"]) == 3
+    snapshot = rig.ctx.store.get_task(TASK, with_evidence=True)
+    writer = next(e for e in snapshot["evidence"]["executions"]
+                  if e["task_attempt_id"] == snapshot["attempts"][-1]["id"] and e["role"] in ("implement", "revise"))
+    writer["output_sha"] = None
+    for state, label in (("RUNNING", "building"), ("BLOCKED", "unknown")):
+        snapshot["state"] = state
+        view = projection(snapshot, history=True)
+        assert view["candidate_status"] == label and view["candidate"] is None and view["gates"] == []
+        assert view["last_verified"] == doc["history"][1]["candidate"]
+        assert view["history"][-1]["candidate"] is None and view["history"][-1]["gates"] == []
+        assert view["history"][0] == doc["history"][0]
 
 
 @pytest.mark.parametrize("fail_stage", ["push", "open"])
@@ -278,3 +317,61 @@ def test_repo_credential_for_private_publication(pr_rig, monkeypatch, tmp_path):
     assert not {"CREDENTIALS_DIRECTORY", "GH_TOKEN", "ORCHID_GITHUB_CREDENTIAL_REPO"} & worker_environment().keys()
     assert _loop(pr_rig).tick() == 1
     assert pr_rig.ctx.store.get_task(TASK)["state"] == "DONE"
+
+
+@pytest.mark.parametrize("cause", ["deadline", "cancel"])
+def test_stop_during_required_tests_prevents_publication(pr_rig, monkeypatch, tmp_path, cause):
+    import sqlite3
+    from supervisor.verification import DeterministicVerifier
+
+    store = pr_rig.ctx.store
+    run = DeterministicVerifier.run_required_tests
+    passed = []
+
+    def after_tests(self, task, **kwargs):
+        result = run(self, task, **kwargs)
+        if kwargs["stage"] == "integration":
+            passed.append(result)
+            if cause == "deadline":
+                with sqlite3.connect(store.database_path) as conn:
+                    conn.execute("UPDATE task_attempts SET started_at='2000-01-01T00:00:00Z' WHERE task_id=?", (TASK,))
+            else:
+                receipt = service.cancel(pr_rig.ctx, TASK, idempotency_key="stop-during-tests")
+                assert receipt["status"] == "pending"
+        return result
+
+    monkeypatch.setattr(DeterministicVerifier, "run_required_tests", after_tests)
+    assert _loop(pr_rig).tick() == 1
+    assert len(passed) == 1 and passed[0]
+    assert not _git(tmp_path / "remote.git", "branch", "--list", f"orchid/{TASK}")
+    assert not _pr_events(pr_rig)
+    view = service.task_document(pr_rig.ctx, TASK)
+    if cause == "deadline":
+        assert view["state"] == "BLOCKED" and "wall clock" in view["budget_status"]["stop_reason"]
+    else:
+        assert view["state"] == "CANCELLED"
+        assert service.cancel(pr_rig.ctx, TASK, idempotency_key="stop-during-tests")["status"] == "applied"
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_real_publication_receipt_is_preserved_if_stop_arrives_after_post(pr_rig, monkeypatch, pending):
+    from supervisor import supervisor as driver
+    publish = driver.publish
+
+    def stop_just_after_post(*args, **kwargs):
+        pr = publish(*args, **kwargs)
+        assert pr["url"] == PR_URL
+        service.cancel(pr_rig.ctx, TASK, idempotency_key="after-post")
+        if not pending:
+            pr_rig.ctx.store.reconcile_cancellations(TASK)
+        return pr
+
+    monkeypatch.setattr(driver, "publish", stop_just_after_post)
+    _loop(pr_rig).tick()
+    store = pr_rig.ctx.store
+    assert store.get_task(TASK)["state"] == "CANCELLED"
+    assert store.get_pull_request(TASK)["url"] == PR_URL
+    _loop(pr_rig).tick()
+    events = service.global_event_page(pr_rig.ctx)["events"]
+    assert len([e for e in events if e["type"] == "pr_opened"]) == 1
+    assert not any(e["type"] == "done" for e in events)

@@ -3,47 +3,100 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      qualify:
+        description: Run the Linux host qualification on the trusted default branch
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   check:
-    name: Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
+    name: Portable tests · ${{ matrix.os }} · Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python-version: ["3.11", "3.14"]
+        include:
+          - os: macos-latest
+            python-version: "3.13"
     steps:
-      - name: Check out
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-
+      - uses: astral-sh/setup-uv@v7
+      - name: Install test host dependencies
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            command -v tmux || brew install tmux
+          else
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
       - name: Compile Python sources
         run: python -m compileall -q src tools
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
-
-      - name: Check lockfile is current
+      - name: Check lockfile
         run: uv lock --check
-
-      - name: Run pytest
-        continue-on-error: true
-        run: |
-          uv sync --frozen --group dev --python ${{ matrix.python-version }}
-          uv run --frozen python -m pytest --junitxml=pytest-report.xml
-
-      - name: Upload pytest report
+      - name: Install dependencies
+        run: uv sync --frozen --group dev --python ${{ matrix.python-version }}
+      - name: Run portable pytest suite
+        run: uv run --frozen python -m pytest -m "not linux_only" -ra --junitxml=pytest-report.xml
+      - name: Verify portable evidence
         if: always()
-        continue-on-error: true
+        run: python tools/check_junit.py pytest-report.xml
+      - name: Upload portable evidence
+        if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: pytest-junit-py${{ matrix.python-version }}
+          name: pytest-junit-${{ matrix.os }}-py${{ matrix.python-version }}
           path: pytest-report.xml
-          if-no-files-found: ignore
+          if-no-files-found: error
+
+  qualified:
+    name: Linux host qualification
+    if: github.event_name == 'workflow_dispatch' && inputs.qualify && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, linux, orchid-qualified]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - name: Install qualified host dependencies
+        run: uv sync --frozen --group dev
+      - name: Run Linux qualification
+        run: uv run --frozen python -m pytest -m linux_only -ra --junitxml=qualified.xml
+      - name: Verify host evidence
+        if: always()
+        run: python3 tools/check_junit.py qualified.xml --qualification
+      - name: Upload host evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pytest-qualified
+          path: qualified.xml
+          if-no-files-found: error
+
+  coverage:
+    name: Qualification status
+    needs: [check, qualified]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Identify missing qualification
+        env:
+          HOST_STATUS: ${{ needs.qualified.result }}
+          PORTABLE_STATUS: ${{ needs.check.result }}
+        run: |
+          echo "Portable tests · $PORTABLE_STATUS" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$HOST_STATUS" == success ]]; then
+            echo "Linux host · verified" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Linux host · unverified ($HOST_STATUS)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          [[ "$PORTABLE_STATUS" == success && ("$HOST_STATUS" == success || "$HOST_STATUS" == skipped) ]]

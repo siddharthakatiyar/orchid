@@ -191,6 +191,8 @@ class ExecutionApiServer(ThreadingHTTPServer):
         # Called after intake was written (a submission or an action), e.g. ``SupervisorLoop.wake`` so the loop
         # reconciles it now instead of after its idle interval.
         self.on_intake = on_intake
+        self.loop: Any | None = None
+        self.contracts = service.capabilities_document()["contracts"]
         self._token_digest = _digest(token)
         # Held only while a response document is computed, never across a socket read or write.
         self.lock = threading.Lock()
@@ -383,6 +385,10 @@ class _Handler(BaseHTTPRequestHandler):
             if route is False:
                 self._error(405, "method_not_allowed", f"{method} is not allowed on {path}")
                 return
+            pin = self.headers.get("X-Orchid-Contracts")
+            if pin is not None and pin != self.server.contracts["execution"] + "." + self.server.contracts["plan"]:
+                self.close_connection = True
+                raise _HttpError(409, "incompatible_contract", "The loaded execution and plan contracts changed")
             route(query)
         except _HttpError as error:
             self._error(error.status, error.code, error.message)
@@ -400,12 +406,18 @@ class _Handler(BaseHTTPRequestHandler):
             self._error(500, "internal_error", "internal error")
 
     def _route(self, method: str, path: str) -> Any:
+        if path == "/v1/preflight":
+            return self._preflight if method == "POST" else False
+        if path == "/v1/task-receipts":
+            return self._lookup_task if method == "POST" else False
         if path == "/v1/tasks":
             return self._post_tasks if method == "POST" else False
         if path == "/v1/events":
             return self._get_events if method == "GET" else False
         if path == "/v1/worker-settings" and getattr(self.server, "worker_settings", None):
             return {"GET": self._get_settings, "POST": self._post_settings}.get(method, False)
+        if path == "/v1/capabilities":
+            return self._get_capabilities if method == "GET" else False
         if path == "/v1/capacity":
             return self._get_capacity if method == "GET" else False
         if path == "/v1/plans":
@@ -421,7 +433,7 @@ class _Handler(BaseHTTPRequestHandler):
             return (lambda query: self._post_action(match.group(1))) if method == "POST" else False
         match = _TASK_PATH.match(path)
         if match:
-            return (lambda query: self._get_task(match.group(1))) if method == "GET" else False
+            return (lambda query: self._get_task(match.group(1), history=_one(query, "include") == "history")) if method == "GET" else False
         return None
 
     def do_GET(self) -> None:  # noqa: N802
@@ -447,6 +459,11 @@ class _Handler(BaseHTTPRequestHandler):
 
     # -- endpoints --------------------------------------------------------------------------
 
+    def _lookup_task(self, query: dict[str, list[str]]) -> None:
+        # Reconcile an uncertain write even after a local Stop. Never create, fetch a mirror or wake the loop.
+        task = service.receipt(self.server.ctx, self._read_json())
+        self._send(200, task)
+
     def _post_tasks(self, query: dict[str, list[str]]) -> None:
         document = self._read_json()
         with self.server.submit_lock:  # mirror fetches serialize; the store makes intake itself atomic
@@ -454,9 +471,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.server.intake_written()
         self._send(201 if created else 200, task, {"Location": f"/v1/tasks/{task['task_id']}"})
 
-    def _get_task(self, task_id: str) -> None:
+    def _get_task(self, task_id: str, *, history: bool = False) -> None:
         with self.server.lock:
-            document = service.task_document(self.server.ctx, task_id)
+            document = service.task_document(self.server.ctx, task_id, history=history)
         self._send(200, document)
 
     def _post_action(self, task_id: str) -> None:
@@ -536,9 +553,19 @@ class _Handler(BaseHTTPRequestHandler):
             raise _HttpError(503, "settings_unavailable", "Worker settings are unavailable") from None
         self._send(200, {"schema_version": service.schema.SCHEMA_VERSION, **result})
 
+    def _preflight(self, query: dict[str, list[str]]) -> None:
+        self._send(200, service.preflight(self.server.ctx, self._read_json(), loop=self.server.loop))
+
+    def _get_capabilities(self, query: dict[str, list[str]]) -> None:
+        loop = self.server.loop
+        self._send(200, service.capabilities_document(
+            planner=loop is not None and loop.planner_for is not None,
+            dispatch=loop is not None and loop.running() and self.server.ctx.store.get_control_mode()["mode"] == "RUNNING",
+        ))
+
     def _get_capacity(self, query: dict[str, list[str]]) -> None:
         with self.server.lock:
-            document = service.capacity_document(self.server.ctx, slots_total=self.server.slots_total)
+            document = service.capacity_document(self.server.ctx, slots_total=self.server.slots_total, loop=self.server.loop)
         self._send(200, document)
 
 

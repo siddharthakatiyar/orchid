@@ -210,6 +210,11 @@ class DeterministicIntegrator:
                             False,
                             {},
                         )
+                    if self._cancelled(task_id, cancellation):
+                        return self._record(
+                            task, candidate_sha, expected_default_sha, integrated_sha, "cancelled",
+                            True, False, False, {"test_result_ids": [test["id"] for test in tests]},
+                        )
                     merge = self.runner.start(
                         ("git", "merge", "--ff-only", integrated_sha),
                         cwd=self.worktrees.repo_path,
@@ -318,7 +323,7 @@ class DeterministicIntegrator:
         )
 
     def _cancelled(self, task_id: str, cancellation: CancellationToken) -> bool:
-        if cancellation.cancelled:
+        if cancellation.cancelled or self.store.cancel_pending(task_id) or self.store.is_task_paused(task_id):
             return True
         if self.store.get_control_mode()["mode"] != "RUNNING":
             return True

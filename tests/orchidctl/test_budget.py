@@ -276,7 +276,12 @@ def test_legacy_gateway_records_cost_and_blocks_the_next_paid_step(
             assert loop(rig).tick() == 1 and state(rig.ctx)["state"] == "RUNNING"
         assert rig.ctx.store.reported_spend_usd(task_id=TASK) == 0.0
 
-    assert loop(rig).tick() == 1
+    resumed = loop(rig)
+    if recover:  # The first crash persisted a retry time. Simulate the end of backoff on the restarted loop.
+        assert resumed.pending() == []
+        clock = resumed.clock
+        resumed.clock = lambda: clock() + 300
+    assert resumed.tick() == 1
     assert state(rig.ctx)["state"] == "BLOCKED"
     assert calls == ["implement"]
     assert [e["role"] for e in rig.ctx.store.list_executions(TASK)] == ["implement"]
@@ -288,12 +293,12 @@ def test_a_conservative_estimate_refuses_a_call_the_remaining_budget_cannot_cove
     submit(rig, usd=1.0)
     report_cost(rig.ctx.store, 0.4, "inv-1")
     task = state(rig.ctx)
-    assert BudgetGuard(rig.ctx.store).check(task, "implement") is None  # no estimate: checked after each step
-    assert BudgetGuard(rig.ctx.store, estimate=lambda t, role: 0.5).check(task, "implement") is None  # 0.9 <= 1.0
+    assert BudgetGuard(rig.ctx.store).check(task, "implement").scope == "call"  # billing is unknown
+    assert BudgetGuard(rig.ctx.store, estimate=lambda t, role: 0.5).check(task, "implement", billing_mode="precheck") is None  # advisory only
     verdict = BudgetGuard(rig.ctx.store, estimate=lambda t, role: 0.7).check(task, "implement")
     assert verdict is not None and verdict.scope == "task" and "estimated at $0.7000" in verdict.reason
-    assert BudgetGuard(rig.ctx.store, estimate=lambda t, role: float("nan")).check(task, "implement") is None
-    assert BudgetGuard(rig.ctx.store, estimate=lambda t, role: None).check(task, "implement") is None  # plan-billed
+    assert BudgetGuard(rig.ctx.store, estimate=lambda t, role: float("nan")).check(task, "implement").scope == "call"
+    assert BudgetGuard(rig.ctx.store, estimate=lambda t, role: None).check(task, "implement", billing_mode="subscription") is None
 
 
 # --- the standing policy ------------------------------------------------------------------------------------------------
@@ -331,7 +336,7 @@ def test_a_daily_cap_per_project_blocks_every_task_of_the_day_and_resets_at_midn
     assert state(rig.ctx)["state"] == "BLOCKED" and "daily cap" in state(rig.ctx)["state_reason"]
     tomorrow = datetime.now(UTC) + timedelta(days=1)
     guard.now = lambda: tomorrow  # the next UTC day: yesterday's spend no longer counts
-    assert guard.check(store.get_task(TASK), "implement") is None
+    assert guard.check(store.get_task(TASK), "implement", billing_mode="subscription") is None
 
 
 def test_daily_budget_rejects_a_naive_clock(rig: Rig) -> None:
@@ -346,3 +351,55 @@ def test_daily_budget_rejects_a_naive_clock(rig: Rig) -> None:
 def test_policy_budget_limits_must_be_finite(field: str, value: float) -> None:
     with pytest.raises(PolicyError, match=rf"budget\.{field}.*finite"):
         parse_policy({"max_runtime_seconds": 30, "budget": {field: value}})
+
+
+@pytest.mark.parametrize("cap", [None, 0.0, 1.0])
+def test_metered_or_unknown_route_cannot_spend_based_on_a_guess(rig: Rig, monkeypatch, cap) -> None:
+    submit(rig, usd=cap)
+    guard = BudgetGuard(rig.ctx.store, estimate=lambda *_: 0.0)
+    for mode in ("api", "unknown"):
+        assert guard.reserve(state(rig.ctx), "implement", "no-bound", billing_mode=mode).scope == "call"
+    assert guard.check(state(rig.ctx), "implement", billing_mode="subscription") is None
+    if not cap:
+        assert guard.reserve(state(rig.ctx), "implement", "bounded", billing_mode="api", bound_usd=0.1)
+    monkeypatch.setattr(ProviderGateway, "billing_mode", lambda *_: "api")
+    monkeypatch.setattr(ProviderGateway, "invoke", lambda *_: pytest.fail("unbounded metered call"))
+    assert loop(rig).tick() == 1
+    assert state(rig.ctx)["state"] == "BLOCKED"
+    assert "bound" in state(rig.ctx)["state_reason"]
+
+
+def test_reservations_survive_restart_rollover_unknown_usage_and_duplicate_claims(rig: Rig):
+    submit(rig, usd=1)
+    store = rig.ctx.store
+    guard = BudgetGuard(store, Budget(max_usd_per_day=0.8))
+    assert not guard.reserve(state(rig.ctx), "implement", "first", billing_mode="api", bound_usd=0.6)
+    restart = service.open_context(rig.root)
+    later = BudgetGuard(restart.store, guard.policy, now=lambda: datetime.now(UTC) + timedelta(days=1))
+    assert later.reserve(state(restart), "implement", "first", billing_mode="api", bound_usd=0.6).scope == "call"
+    assert later.reserve(state(restart), "review", "second", billing_mode="api", bound_usd=0.3).scope == "day"
+    report_cost(store, 0.2, "first")
+    assert not later.reserve(state(restart), "review", "second", billing_mode="api", bound_usd=0.7)
+    assert guard.reserve(state(restart), "review", "third", billing_mode="api", bound_usd=0.2).scope == "task"
+
+
+def test_wall_clock_survives_restart_and_stops_review(rig: Rig, monkeypatch):
+    document = rig.submission()
+    document["budget"]["wall_clock_seconds"] = 60
+    service.submit(rig.ctx, document)
+    original = ProviderGateway.invoke
+    calls = []
+    def advance(self, request, cancellation):
+        calls.append(request.worker.role)
+        result = original(self, request, cancellation)
+        import sqlite3
+        with sqlite3.connect(rig.ctx.store.database_path) as conn:
+            conn.execute("UPDATE task_attempts SET started_at='2000-01-01T00:00:00Z' WHERE task_id=?", (TASK,))
+        return result
+    monkeypatch.setattr(ProviderGateway, "invoke", advance)
+    assert loop(rig).tick() == 1
+    again = service.open_context(rig.root)
+    task = service.task_document(again, TASK)
+    assert task["state"] == "BLOCKED" and calls == ["implement"]
+    assert task["budget_status"]["remaining_seconds"] == 0 and "wall clock" in task["budget_status"]["stop_reason"]
+    assert_valid(task, "task")

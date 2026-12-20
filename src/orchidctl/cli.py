@@ -480,7 +480,8 @@ def _cmd_capacity(ctx: Context, args: argparse.Namespace) -> int:
         _out(_dump(document))
     else:
         workers = document["workers"]
-        _out(f"slots: {workers['slots_free']}/{workers['slots_total']} free ({workers['running']} running)")
+        _out(f"configured slots: {workers['slots_total']} ({workers['running']} running). "
+             "Use the server capacity endpoint for live dispatch readiness.")
         for entry in document["providers"]:
             key = entry["key"]
             _out(f"{key['provider']}/{key.get('account', '-')}\t{entry['status']}\t{entry.get('retry_at', '')}".rstrip("\t"))
@@ -649,6 +650,7 @@ def _cmd_serve(ctx: Context, args: argparse.Namespace) -> int:
         httpd = server.make_server(ctx, host=args.host, port=args.port, token=token, slots_total=args.slots,
                                    on_intake=loop.wake if loop is not None else None)
         httpd.worker_settings = settings
+        httpd.loop = loop
     except server.ServerConfigError as error:
         raise CliError("invalid_server_config", str(error), service.EXIT_INVALID) from None
     except OSError as error:

@@ -499,6 +499,21 @@ class StateStore:
         def operation(conn: sqlite3.Connection) -> dict[str, Any]:
             task = self._task_row(conn, task_id)
             source = self._parse_state(task["state"])
+            if (pull_request is not None and unless_stopped and target is TaskState.DONE
+                    and source in (TaskState.INTEGRATION, TaskState.CANCELLED)):
+                # The external call may have succeeded just before a stop became visible.
+                # Serialize pending intake with this result, retaining the real link even
+                # when closing the task as DONE would contradict the owner's decision.
+                if source is TaskState.INTEGRATION and self._cancel_pending(conn, task_id):
+                    self.reconcile_cancellations(task_id)
+                    task = self._task_row(conn, task_id)
+                    source = self._parse_state(task["state"])
+                if (source is TaskState.CANCELLED or
+                        conn.execute("SELECT mode FROM control_state WHERE singleton = 1").fetchone()["mode"] != "RUNNING" or
+                        conn.execute("SELECT 1 FROM task_holds WHERE task_id=?", (task_id,)).fetchone()):
+                    self._assert_pull_request_preconditions(conn, task, pull_request)
+                    self._observe_pr(conn, task_id, actor, validated_evidence, pull_request)
+                    return self._task_from_row(task)
             if unless_stopped and (
                 source in {TaskState.CANCELLED, TaskState.DONE}
                 or conn.execute("SELECT mode FROM control_state WHERE singleton = 1").fetchone()["mode"] == "STOPPED"
@@ -576,12 +591,7 @@ class StateStore:
                 # same transaction, so it can never be answered later and widen the scope of another attempt.
                 self._void_open_scope_amendments(conn, task, source, f"void:task_{target.value.lower()}", now)
             if pull_request is not None:
-                previous = self._latest_pull_request(conn, task_id)
-                self._append_event(
-                    conn, task_id=task_id, event_type="pr_updated" if previous else "pr_opened",
-                    from_state=None, to_state=None, actor=actor, evidence=validated_evidence,
-                    details=dict(pull_request),
-                )
+                self._observe_pr(conn, task_id, actor, validated_evidence, pull_request)
             self._append_event(
                 conn,
                 task_id=task_id,
@@ -596,6 +606,8 @@ class StateStore:
             )
             if target is TaskState.BLOCKED and reason == HIGH_RISK_BLOCK_REASON:
                 self._refuse_pending_revisions(conn, task, target, actor, now)
+            elif target is TaskState.CANCELLED:
+                self._refuse_pending_revisions(conn, task, target, actor, now, "task cancelled")
             return self._task_from_row(self._task_row(conn, task_id))
 
         return self._write(operation)
@@ -826,11 +838,11 @@ class StateStore:
 
         return self._write(operation)
 
-    def get_task(self, task_id: str) -> dict[str, Any]:
-        """Return one task, including its durable dependencies and retry history."""
-
+    def get_task(self, task_id: str, *, with_evidence: bool = False) -> dict[str, Any]:
+        """Read an API projection in a single snapshot, including attempt boundaries and execution results."""
         conn = self._connect()
         try:
+            conn.execute("BEGIN")
             task = self._task_from_row(self._task_row(conn, task_id))
             task["dependencies"] = [
                 row["depends_on_task_id"]
@@ -849,9 +861,28 @@ class StateStore:
                     (task_id,),
                 )
             ]
+            if with_evidence:
+                task["evidence"] = self._evidence_rows(conn, task_id)
             return task
         finally:
             conn.close()
+
+    def _evidence_rows(self, conn: sqlite3.Connection, task_id: str) -> dict[str, Any]:
+        rows = {}
+        for name, table, convert, order in (
+            ("executions", "executions", self._execution_from_row, "execution_number, id"),
+            ("worktrees", "supervisor_worktrees", self._worktree_from_row, "created_at, execution_id"),
+            ("artifacts", "supervisor_artifacts", self._artifact_from_row, "created_at, id"),
+            ("tests", "supervisor_test_results", self._test_result_from_row, "created_at, id"),
+            ("reviews", "reviews", self._review_from_row, "created_at, id"),
+        ):
+            rows[name] = [convert(row) for row in conn.execute(
+                f"SELECT * FROM {table} WHERE task_id=? ORDER BY {order}", (task_id,))]
+        rows["amendments"] = [self._amendment(row) for row in conn.execute(
+            "SELECT * FROM scope_amendments WHERE task_id=? ORDER BY id", (task_id,))]
+        rows["rounds"] = [row[0] for row in conn.execute(
+            "SELECT attempt_number FROM task_revisions WHERE task_id=? AND status='applied' ORDER BY id", (task_id,))]
+        return rows
 
     def list_tasks(
         self, *, project_id: str | None = None, state: TaskState | str | None = None
@@ -877,6 +908,93 @@ class StateStore:
         finally:
             conn.close()
 
+    def drive_candidates(self, states: Iterable[str]) -> list[tuple[dict[str, Any], bool]]:
+        """One snapshot for ordinary work plus pending requests on otherwise idle tasks.
+
+        Keep the state filter inside the union, so even a completely idle machine can use the state
+        and partial request indexes. Cancellation bypasses every hold, including in-memory backoff.
+        """
+        driven = tuple(sorted(states))
+        marks = ",".join("?" for _ in driven)
+        statement = f"""
+            WITH work AS (
+                SELECT id FROM tasks WHERE state IN ({marks})
+                UNION SELECT task_id FROM task_cancellations WHERE status='pending'
+                UNION SELECT task_id FROM task_revisions WHERE status='pending'
+                UNION SELECT task_id FROM task_retries WHERE status='pending'
+            )
+            SELECT t.*, EXISTS (SELECT 1 FROM task_cancellations c WHERE c.task_id=t.id
+                                  AND c.status='pending') AS cancelling
+            FROM work JOIN tasks t ON t.id=work.id
+            WHERE cancelling OR (
+              NOT EXISTS (SELECT 1 FROM task_holds h WHERE h.task_id=t.id)
+              AND (
+                EXISTS (SELECT 1 FROM task_retries r WHERE r.task_id=t.id AND r.status='pending')
+                OR (NOT (t.state='BLOCKED' AND t.state_reason IS ?)
+                    AND EXISTS (SELECT 1 FROM task_revisions v WHERE v.task_id=t.id AND v.status='pending'))
+                OR (t.state IN ({marks})
+                    AND NOT (t.state='SELF_TEST' AND EXISTS (
+                        SELECT 1 FROM scope_amendments a WHERE a.task_id=t.id
+                        AND a.status='pending' AND a.owner_decision IS NULL))
+                    AND NOT (t.state='DRAFT' AND json_type(t.contract_json, '$.plan') IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM plan_tasks p WHERE p.task_id=t.id AND p.released_at IS NOT NULL)))
+              )
+            ) ORDER BY t.created_at, t.id
+        """
+        conn = self._connect()
+        try:
+            return [(self._task_from_row(row), bool(row["cancelling"]))
+                    for row in conn.execute(statement, (*driven, HIGH_RISK_BLOCK_REASON, *driven))]
+        finally:
+            conn.close()
+
+    def drive_incidents(self, subject: str | None = None) -> list[dict[str, Any]]:
+        """Only a fault at the current durable task version can hold back a drive."""
+        conn = self._connect()
+        try:
+            query = """SELECT d.* FROM drive_incidents d LEFT JOIN tasks t ON t.id=d.subject
+                       WHERE (d.version IS NULL OR d.version=t.version)"""
+            rows = conn.execute(query) if subject is None else conn.execute(query + " AND d.subject=?", (subject,))
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    def record_drive_failure(
+        self, subject: str, cause: str, fingerprint: str, now: str, retry_at: str, threshold: int,
+    ) -> dict[str, Any]:
+        """Store a compact diagnostic and enqueue its single escalation in the same transaction."""
+        def record(conn: sqlite3.Connection) -> dict[str, Any]:
+            task = None if subject in (":plans", ":waits") else self._task_row(conn, subject)
+            previous = conn.execute("SELECT * FROM drive_incidents WHERE subject=?", (subject,)).fetchone()
+            version = task["version"] if task else None
+            if previous and previous["version"] != version:
+                previous = None
+            same = previous and previous["fingerprint"] == fingerprint
+            count = previous["count"] + 1 if same else 1
+            first = previous["first_at"] if same else now
+            announced = bool(previous and previous["escalated"])
+            escalate = count >= threshold and not announced
+            conn.execute(
+                """INSERT OR REPLACE INTO drive_incidents
+                   (subject,version,cause,fingerprint,count,first_at,last_at,retry_at,progress_at,escalated)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (subject, version, cause, fingerprint, count, first, now, retry_at,
+                 task["updated_at"] if task else None, int(announced or escalate)),
+            )
+            if escalate and task:
+                state = TaskState(task["state"])
+                self._append_event(
+                    conn, task_id=subject, event_type="drive_stalled", from_state=state, to_state=state,
+                    actor="loop", evidence=self._task_evidence(task),
+                    details={"reason": f"driver stalled: {cause} ({count} failures). Next retry {retry_at}"},
+                )
+            return dict(conn.execute("SELECT * FROM drive_incidents WHERE subject=?", (subject,)).fetchone())
+
+        return self._write(record)
+
+    def clear_drive_failure(self, subject: str) -> None:
+        self._write(lambda conn: conn.execute("DELETE FROM drive_incidents WHERE subject=?", (subject,)))
+
     def list_events(
         self, *, task_id: str | None = None, after_sequence: int = 0, limit: int | None = None
     ) -> list[dict[str, Any]]:
@@ -899,6 +1017,14 @@ class StateStore:
         finally:
             conn.close()
 
+    def _observe_pr(self, conn, task_id, actor, evidence, pull_request):
+        previous = self._latest_pull_request(conn, task_id)
+        if previous != pull_request:
+            self._append_event(
+                conn, task_id=task_id, event_type="pr_updated" if previous else "pr_opened",
+                from_state=None, to_state=None, actor=actor, evidence=evidence, details=dict(pull_request),
+            )
+
     def get_pull_request(self, task_id: str) -> dict[str, Any] | None:
         """The last pull request and head published for this task."""
         conn = self._connect()
@@ -915,6 +1041,56 @@ class StateStore:
             (task_id,),
         ).fetchone()
         return _json_from_db(row["details_json"]) if row is not None else None
+
+    def budget_window(
+        self, task_id: str, *, midnight: str, decide: Callable[[dict[str, Any]], T],
+        reservation: tuple[str, float] | None = None,
+    ) -> T:
+        """Read the task, plan and project together. Only an admitted reservation takes the write path."""
+        def operation(conn: sqlite3.Connection) -> T:
+            project = self._task_row(conn, task_id)["project_id"]
+            plan = conn.execute(
+                "SELECT p.id,json_extract(p.submission_json,'$.max_total_usd') AS cap "
+                "FROM plan_tasks pt JOIN plans p ON p.id=pt.plan_id WHERE pt.task_id=?", (task_id,)
+            ).fetchone()
+            plan_id = plan["id"] if plan else None
+            # A cost event replaces its reservation in the same transaction. Unreported calls
+            # count against every later day until resolved. Never equate missing usage with $0.
+            totals = conn.execute(
+                """WITH charges(task_id,usd,at,held) AS (
+                       SELECT task_id,json_extract(details_json,'$.usd'),created_at,0
+                         FROM events WHERE event_type='cost_recorded'
+                       UNION ALL
+                       SELECT task_id,bound_usd,reserved_at,1 FROM budget_reservations WHERE settled_at IS NULL
+                   )
+                   SELECT COALESCE(SUM(CASE WHEN c.task_id=? THEN c.usd END),0) AS task,
+                          COALESCE(SUM(CASE WHEN c.task_id=? AND c.held THEN c.usd END),0) AS reserved,
+                          COALESCE(SUM(CASE WHEN pt.plan_id=? THEN c.usd END),0) AS plan,
+                          COALESCE(SUM(CASE WHEN c.at>=? OR c.held THEN c.usd END),0) AS day
+                     FROM tasks t JOIN charges c ON c.task_id=t.id LEFT JOIN plan_tasks pt ON pt.task_id=t.id
+                    WHERE t.project_id=? AND (c.task_id=? OR pt.plan_id=? OR c.at>=? OR c.held)""",
+                (task_id, task_id, plan_id, midnight, project, task_id, plan_id, midnight),
+            ).fetchone()
+            duplicate = reservation is not None and conn.execute(
+                "SELECT 1 FROM budget_reservations WHERE task_id=? AND invocation_id=?", (task_id, reservation[0])
+            ).fetchone() is not None
+            result = decide({**dict(totals), "plan_id": plan_id, "plan_cap": plan["cap"] if plan else None,
+                             "duplicate": duplicate})
+            if reservation is not None and result is None:
+                conn.execute(
+                    "INSERT INTO budget_reservations(task_id,invocation_id,bound_usd,reserved_at) VALUES(?,?,?,?)",
+                    (task_id, *reservation, _utc_now()),
+                )
+            return result
+
+        if reservation is not None:
+            return self._write(operation)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            return operation(conn)
+        finally:
+            conn.close()
 
     def reported_spend_usd(
         self, *, task_id: str | None = None, project_id: str | None = None, since: str | None = None
@@ -1413,6 +1589,11 @@ class StateStore:
                 evidence=evidence,
                 details={**details, "dedup_key": dedup_key},
             )
+            if event_type == "cost_recorded" and isinstance(details.get("usd"), (int, float)) and not isinstance(details["usd"], bool) and 0 <= details["usd"] < float("inf"):
+                conn.execute(
+                    "UPDATE budget_reservations SET settled_at=? WHERE task_id=? AND invocation_id=? AND settled_at IS NULL",
+                    (_utc_now(), task_id, dedup_key),
+                )
             return True
 
         return self._write(operation)
@@ -1895,14 +2076,21 @@ class StateStore:
                     (task_id, idempotency_key),
                 ).fetchone()
                 if row is not None and row["status"] == "refused":
-                    return {**replay, "accepted": False, "reason": row["refused_reason"], "replayed": True}
-                return {**replay, "replayed": True}
+                    return {**replay, "accepted": False, "status": "refused", "reason": row["refused_reason"], "replayed": True}
+                if row is not None and row["status"] == "applied":
+                    return {**replay, "status": "applied", "reason": "revision applied", "replayed": True}
+                return {**replay, "status": "pending", "replayed": True}
             state = self._parse_state(task["state"])
 
             def refused(reason: str) -> dict[str, Any]:
                 return {"accepted": False, "state": state.value, "reason": reason,
                         "event_sequence": self._last_sequence(conn, task_id), "replayed": False}
 
+            if conn.execute("SELECT 1 FROM revision_withdrawals WHERE task_id=? AND revision_key=?",
+                            (task_id, idempotency_key)).fetchone():
+                return {**refused("revision withdrawn by owner"), "status": "refused"}
+            if conn.execute("SELECT 1 FROM task_cancellations WHERE task_id=? AND status='pending'", (task_id,)).fetchone():
+                return {**refused("task cancellation pending"), "status": "refused"}
             if state not in self.REVISABLE_STATES:
                 allowed = ", ".join(sorted(s.value for s in self.REVISABLE_STATES))
                 return refused(f"cannot revise a task in state {state.value}; revise needs one of: {allowed}")
@@ -1924,7 +2112,7 @@ class StateStore:
                 actor=actor, evidence=self._task_evidence(task),
                 details={"revision_id": cursor.lastrowid, "feedback_sha256": digest, "feedback_bytes": len(feedback.encode("utf-8"))},
             )
-            result = {"accepted": True, "state": state.value,
+            result = {"accepted": True, "state": state.value, "status": "pending",
                       "reason": "revision queued; the supervisor will start a new attempt",
                       "event_sequence": self._last_sequence(conn, task_id)}
             self._ledger_put(conn, task_id, idempotency_key, "revise", request_sha256, result)
@@ -1937,7 +2125,8 @@ class StateStore:
     )
 
     def _refuse_pending_revisions(
-        self, conn: sqlite3.Connection, task: sqlite3.Row, state: TaskState, actor: str, now: str
+        self, conn: sqlite3.Connection, task: sqlite3.Row, state: TaskState, actor: str, now: str,
+        reason: str = HIGH_RISK_REVISION_REFUSAL,
     ) -> list[int]:
         rows = conn.execute(
             "SELECT id FROM task_revisions WHERE task_id = ? AND status = 'pending' ORDER BY id", (task["id"],)
@@ -1945,12 +2134,12 @@ class StateStore:
         for row in rows:
             conn.execute(
                 "UPDATE task_revisions SET status = 'refused', refused_at = ?, refused_reason = ? WHERE id = ?",
-                (now, self.HIGH_RISK_REVISION_REFUSAL, row["id"]),
+                (now, reason, row["id"]),
             )
             self._append_event(
                 conn, task_id=task["id"], event_type="revision_refused", from_state=state, to_state=state,
                 actor=actor, evidence=self._task_evidence(task),
-                details={"revision_id": row["id"], "reason": self.HIGH_RISK_REVISION_REFUSAL},
+                details={"revision_id": row["id"], "reason": reason},
             )
         return [row["id"] for row in rows]
 
@@ -1971,6 +2160,8 @@ class StateStore:
             if row is None or conn.execute("SELECT 1 FROM task_holds WHERE task_id = ?", (task_id,)).fetchone():
                 return None
             source = self._parse_state(task["state"])
+            if conn.execute("SELECT 1 FROM task_cancellations WHERE task_id=? AND status='pending'", (task_id,)).fetchone():
+                return None
             if source not in self.REVISABLE_STATES or self._continuations(conn, task_id):
                 return None
             if source is TaskState.BLOCKED and task["state_reason"] == HIGH_RISK_BLOCK_REASON:
@@ -2124,14 +2315,14 @@ class StateStore:
 
     def request_cancellation(
         self, task_id: str, *, idempotency_key: str, request_sha256: str, reason: str | None = None,
-        actor: str = "operator",
+        actor: str = "operator", revision_key: str | None = None,
     ) -> dict[str, Any]:
         """Write cancel intake. Never changes the task state; the supervisor applies or refuses it.
 
         Returns ``{accepted, status, state, reason, event_sequence, replayed}`` where ``status`` is ``pending``
         (queued), ``applied`` (the task is CANCELLED, including an already-cancelled task) or ``refused``.
-        A DONE task has no edge to CANCELLED and is refused at intake (not recorded). A replay of the same
-        key reports the intake's current status.
+        An ordinary DONE task has no edge to CANCELLED. A revision key can instead be withdrawn
+        while still pending, even when its POST is in flight. A replay reports the original outcome.
         """
 
         self._require_non_empty("idempotency_key", idempotency_key)
@@ -2148,6 +2339,30 @@ class StateStore:
                     return {**self._cancel_receipt(task["state"], row, replay["event_sequence"]), "replayed": True}
                 return {**replay, "state": task["state"], "replayed": True}
             state = self._parse_state(task["state"])
+            if revision_key is not None:
+                self._require_non_empty("revision_key", revision_key)
+                if revision_key == idempotency_key:
+                    raise IdempotencyConflictError("cancel and revise need distinct operation ids")
+                target = conn.execute("SELECT id,status FROM task_revisions WHERE task_id=? AND idempotency_key=?",
+                                      (task_id, revision_key)).fetchone()
+                if target is None or target["status"] != "applied":
+                    # The withdrawal and revision intake serialize on this database. If the
+                    # revise POST arrives later, it cannot revive the original operation.
+                    now = _utc_now()
+                    conn.execute("INSERT OR IGNORE INTO revision_withdrawals VALUES (?,?,?)", (task_id, revision_key, now))
+                    if target is not None and target["status"] == "pending":
+                        # At most one pending revision per task, enforced at request_revision.
+                        self._refuse_pending_revisions(conn, task, state, actor, now, "revision withdrawn by owner")
+                    result = {"accepted": True, "status": "applied", "state": state.value,
+                              "reason": "revision withdrawn", "event_sequence": self._last_sequence(conn, task_id)}
+                    self._ledger_put(conn, task_id, idempotency_key, "cancel", request_sha256, result)
+                    return {**result, "replayed": False}
+                if conn.execute("SELECT 1 FROM task_revisions WHERE task_id=? AND id>? AND status IN ('pending','applied')",
+                                (task_id, target["id"])).fetchone():
+                    result = {"accepted": False, "status": "refused", "state": state.value,
+                              "reason": "a newer revision exists", "event_sequence": self._last_sequence(conn, task_id)}
+                    self._ledger_put(conn, task_id, idempotency_key, "cancel", request_sha256, result)
+                    return {**result, "replayed": False}
             if state is TaskState.CANCELLED:
                 result = {"accepted": True, "status": "applied", "state": state.value, "reason": "already cancelled",
                           "event_sequence": self._last_sequence(conn, task_id)}
@@ -2349,6 +2564,20 @@ class StateStore:
         try:
             self._task_row(conn, task_id)
             return [dict(r) for r in conn.execute("SELECT * FROM task_retries WHERE task_id = ? ORDER BY id", (task_id,))]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _cancel_pending(conn, task_id):
+        return conn.execute(
+            "SELECT 1 FROM task_cancellations WHERE task_id=? AND status='pending' LIMIT 1", (task_id,)
+        ).fetchone() is not None
+
+    def cancel_pending(self, task_id: str) -> bool:
+        """Quick check for intake during a blocking verification or integration step."""
+        conn = self._connect()
+        try:
+            return self._cancel_pending(conn, task_id)
         finally:
             conn.close()
 

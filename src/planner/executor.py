@@ -92,12 +92,19 @@ class PlanExecutor:
         if self._generation is not None or not start:
             return changed
         for plan in self.plans.list(status="GENERATING"):
-            planner = planner_for(plan["project_id"]) if planner_for is not None else None
+            try:
+                planner = planner_for(plan["project_id"]) if planner_for is not None else None
+            except Exception:
+                planner = None  # Other projects may have a working role.
             if planner is None:
+                changed |= self.plans.planner_wait(plan["plan_id"], plan["revision"],
+                    "planner_unavailable: restore this project's plan role, supply a draft or reject and request a smaller task.")
                 if plan["plan_id"] not in self._no_planner_logged:
                     self._no_planner_logged.add(plan["plan_id"])
                     self.log(f"orchid planner: {plan['plan_id']} waits: no plan role is configured for this loop")
                 continue
+            changed |= self.plans.planner_wait(plan["plan_id"], plan["revision"], None)
+            self._no_planner_logged.discard(plan["plan_id"])
             self._start(plan, planner)
             break
         return changed

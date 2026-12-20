@@ -91,7 +91,8 @@ def test_the_right_token_is_accepted_and_responses_validate(api) -> None:
     status, document = api.get("/v1/capacity")
     assert status == 200
     assert_valid(document, "capacity")
-    assert document["workers"] == {"slots_total": 2, "slots_free": 2, "running": 0}
+    assert document["workers"] == {"slots_total": 2, "slots_free": 0, "running": 0}
+    assert document["dispatch"]["status"] == "offline" and not document["dispatch"]["can_start"]
 
 
 def test_token_is_compared_in_constant_time(api, monkeypatch) -> None:
@@ -357,6 +358,13 @@ def test_revise_pause_resume_over_http(api, env) -> None:
     assert status == 409 and conflict["code"] == "idempotency_conflict"
     assert_valid(conflict, "error")
     assert env.store.get_task(TASK)["state"] == "DONE"  # intake only; no supervisor ran
+    assert queued["status"] == "pending"
+    assert env.store.begin_revision(TASK)["status"] == "applied"
+    status, applied = api.post(f"/v1/tasks/{TASK}/actions", revise)
+    assert status == 200 and applied["status"] == "applied" and applied["state"] == "READY"
+    assert applied["event_sequence"] == queued["event_sequence"]
+    assert len(env.store.list_revisions(TASK)) == 1
+    assert_valid(applied, "action_result")
 
 
 @pytest.mark.parametrize("request_body", [
@@ -432,7 +440,7 @@ def test_capacity_reflects_running_tasks_and_the_availability_tracker(api, env) 
     status, capacity = api.get("/v1/capacity")
     assert status == 200
     assert_valid(capacity, "capacity")
-    assert capacity["workers"] == {"slots_total": 2, "slots_free": 1, "running": 1}
+    assert capacity["workers"] == {"slots_total": 2, "slots_free": 0, "running": 1}
     assert [p["status"] for p in capacity["providers"]] == ["COOLDOWN"]
     assert capacity["providers"][0]["key"]["provider"] == "openai"
 
@@ -546,3 +554,75 @@ def test_worker_settings_auth_and_safe_discovery(env, monkeypatch):
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
+
+
+def test_contract_handshake_is_bound_to_the_loaded_pair_and_post(api, env) -> None:
+    status, manifest = api.get("/v1/capabilities")
+    assert status == 200 and not manifest["dispatch"] and not manifest["planner"]
+    assert_valid(manifest, "capabilities")
+    assert {"publication", "events_by_task", "scope_amendment"} <= set(manifest["features"])
+    doc = _submission(env)
+    status, error = api.post("/v1/tasks", doc, headers={"X-Orchid-Contracts": "wrong-pair"})
+    assert status == 409 and error["code"] == "incompatible_contract"
+    assert not env.store.list_tasks()
+    pins = manifest["contracts"]
+    header = {"X-Orchid-Contracts": pins["execution"] + "." + pins["plan"]}
+    assert api.post("/v1/task-receipts", doc, headers=header)[0] == 404
+    assert not env.store.list_tasks()
+    status, created = api.post("/v1/tasks", doc, headers=header)
+    assert status == 201
+    assert api.post("/v1/tasks", doc, headers=header) == (200, created)
+    assert api.post("/v1/task-receipts", doc, headers=header) == (200, created)
+    doc["task"]["objective"] += " changed"
+    assert api.post("/v1/task-receipts", doc, headers=header)[0] == 409
+
+
+def test_preflight_never_creates_a_project_or_task(api, env):
+    doc = _submission(env)
+    doc["publication"] = "pull_request"
+    status, info = api.post("/v1/preflight", doc)
+    assert status == 200
+    assert_valid(info, "preflight")
+    assert info["blockers"] and info["base_ref"] == doc["repo"]["base_ref"]
+    assert api.get(f"/v1/tasks/{TASK}")[0] == 404
+    assert api.post("/v1/preflight", {"kind": "broken"})[0] == 400
+
+
+@pytest.mark.parametrize("order", ["stop-first", "pending", "applied", "newer"])
+def test_targeted_revision_withdrawal_never_cancels_another_revision(api, env, order) -> None:
+    api.post("/v1/tasks", _submission(env))
+    env.sql("UPDATE tasks SET state='DONE' WHERE id=?", TASK)
+    path = f"/v1/tasks/{TASK}/actions"
+    common = {"schema_version": "orchid.execution-api/v1", "kind": "action_request"}
+    revision = {**common, "action": "revise", "idempotency_key": "v1", "feedback": "add a test"}
+    stop = {**common, "action": "cancel", "idempotency_key": "stop-v1", "revision_key": "v1"}
+    assert api.post(path, {**revision, "revision_key": "another"})[0] == 400
+    if order != "stop-first":
+        assert api.post(path, revision)[1]["status"] == "pending"
+    if order in {"applied", "newer"}:
+        assert env.store.begin_revision(TASK)["status"] == "applied"
+    if order == "newer":
+        env.sql("UPDATE tasks SET state='DONE' WHERE id=?", TASK)
+        assert api.post(path, {**revision, "idempotency_key": "v2"})[0] == 200
+        assert env.store.begin_revision(TASK)["status"] == "applied"
+
+    code, result = api.post(path, stop)
+    assert_valid(result, "action_result")
+    assert api.post(path, stop) == (code, result)
+    assert api.post(path, {**stop, "revision_key": "changed"})[0] == 409
+    if order == "newer":
+        assert code == 409 and result["status"] == "refused"
+        assert env.store.reconcile_cancellations(TASK) == []
+        assert env.store.get_task(TASK)["state"] == "READY"
+    elif order == "applied":
+        assert code == 200 and result["status"] == "pending"
+        assert env.store.reconcile_cancellations(TASK)[0]["status"] == "applied"
+        assert api.post(path, stop)[1]["state"] == "CANCELLED"
+    else:
+        assert code == 200 and result["status"] == "applied" and result["state"] == "DONE"
+        assert api.post(path, revision)[1]["status"] == "refused"
+        assert env.store.begin_revision(TASK) is None
+        assert env.store.get_task(TASK)["state"] == "DONE"
+        assert api.post(path, {**revision, "idempotency_key": "v2"})[0] == 200
+        assert api.post(path, stop)[1]["status"] == "applied"
+        assert env.store.begin_revision(TASK)["idempotency_key"] == "v2"

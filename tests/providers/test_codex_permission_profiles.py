@@ -259,6 +259,20 @@ def test_owned_patterns_resolve_only_existing_regular_files(tmp_path):
     assert authorized_worktree_write_paths(request) == (owned.resolve(),)
 
 
+def test_owned_recursive_tail_includes_nested_files_but_not_siblings(tmp_path):
+    worktree = tmp_path / "worktree"
+    nested = worktree / "src" / "feature" / "model.py"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("value = 1\n", encoding="utf-8")
+    adjacent = worktree / "src" / "view.py"
+    adjacent.write_text("value = 2\n", encoding="utf-8")
+    (worktree / "elsewhere.py").write_text("value = 3\n", encoding="utf-8")
+    request = _request(worktree, task_changes={"owned_files": ["src/**", "src/view.py"]})
+    assert authorized_worktree_write_paths(request) == (nested.resolve(), adjacent.resolve())
+    exact = _request(worktree, task_changes={"owned_files": ["src/*.py"]})
+    assert authorized_worktree_write_paths(exact) == (adjacent.resolve(),)
+
+
 def test_repository_beyond_qualified_glob_depth_is_rejected(tmp_path):
     worktree = tmp_path / "worktree"
     worktree.mkdir()

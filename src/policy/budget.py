@@ -1,12 +1,7 @@
-"""Per-task and per-day dollar budgets (docs/BUDGET.md).
+"""Orchid admission uses the actual billing route, durable time and reserved plus reported spend.
 
-The budget of a task is the submission's ``budget.usd``, capped by the project's standing policy
-(``budget.max_usd_per_task``; ``0`` there means "no cap set", the default). ``budget.max_usd_per_day`` optionally caps
-what a project spends in one UTC day. Spend is the sum of the provider-reported ``cost_recorded`` events, read from the
-durable event log on every check: nothing is cached, so a restart changes nothing, and a provider that reports no dollars
-(a plan or subscription route) never adds to it and is never stopped by a dollar budget.
-
-The guard decides; the supervisor acts on it (``BLOCKED`` with a ``budget_exhausted`` reason, never an auto-raise).
+Only a provider-enforced upper bound may be reserved. Advisory estimates can stop a route early
+but can never authorize a metered launch. Subscription and deterministic offline routes are explicit.
 """
 
 from __future__ import annotations
@@ -22,7 +17,7 @@ REASON_PREFIX = "budget_exhausted"
 CONTRACT_REASON_CODE = "budget_cap"  # contracts/execution-api.v1.json, `budget`: the reason_code clients see
 
 # ``estimate(task, role)``: a conservative dollar estimate of the next paid call, or ``None`` when the provider cannot
-# give one (then the budget is enforced after each step instead).
+# give one. An estimate is advisory only.
 Estimator = Callable[[Mapping[str, Any], str], "float | None"]
 
 
@@ -30,19 +25,25 @@ Estimator = Callable[[Mapping[str, Any], str], "float | None"]
 class BudgetVerdict:
     """A refusal: which cap, what it is, what was spent, and the estimate that did not fit (if any)."""
 
-    scope: str  # "task" or "day"
-    limit_usd: float
-    spent_usd: float
+    scope: str
+    limit_usd: float = 0.0
+    spent_usd: float = 0.0
     estimate_usd: float | None = None
+    message: str = ""
 
     @property
     def reason(self) -> str:
-        why = f"task spent ${self.spent_usd:.4f} of ${self.limit_usd:.4f}" if self.scope == "task" else (
-            f"project spent ${self.spent_usd:.4f} of its ${self.limit_usd:.4f} daily cap"
+        why = self.message or (
+            f"project spent ${self.spent_usd:.4f} of its ${self.limit_usd:.4f} daily cap" if self.scope == "day"
+            else f"{self.scope} spent ${self.spent_usd:.4f} of ${self.limit_usd:.4f} including reservations"
         )
         if self.estimate_usd is not None:
-            why += f"; the next call is estimated at ${self.estimate_usd:.4f}"
+            why += f", the next call is estimated at ${self.estimate_usd:.4f}"
         return f"{REASON_PREFIX}: {why} ({self.scope} budget)"
+
+
+class BudgetStop(Exception):
+    """Refuse a dispatch without spending or consuming another fallback."""
 
 
 def task_limit_usd(task: Mapping[str, Any], policy: Budget | None) -> float | None:
@@ -58,10 +59,21 @@ def task_limit_usd(task: Mapping[str, Any], policy: Budget | None) -> float | No
     return min(limits) if limits else None
 
 
-def _exhausted(limit: float, spent: float, estimate: float | None) -> bool:
-    if estimate is not None:
-        return spent + estimate > limit  # the next call cannot be covered by what remains
-    return spent > 0 and spent >= limit  # no estimate: stop once the reported spend has used the budget up
+def _amount(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def remaining_seconds(task: Mapping[str, Any], now: datetime) -> float | None:
+    """One clock from first attempt, including retries, revisions, waiting and restarts."""
+    budget = ((task.get("contract") or {}).get("execution_api") or {}).get("budget", {})
+    limit = budget.get("wall_clock_seconds")
+    if not limit:
+        return None
+    attempts = task.get("attempts") or []
+    if not attempts:
+        return float(limit)
+    start = datetime.fromisoformat(attempts[0]["started_at"].replace("Z", "+00:00"))
+    return max(0.0, min(float(limit), limit - (now - start).total_seconds()))
 
 
 class BudgetGuard:
@@ -73,24 +85,52 @@ class BudgetGuard:
     ) -> None:
         self.store, self.policy, self.estimate, self.now = store, policy, estimate, now
 
-    def check(self, task: Mapping[str, Any], role: str) -> BudgetVerdict | None:
-        task_id = str(task["id"])
-        estimate = self.estimate(task, role) if self.estimate is not None else None
-        if estimate is not None and (isinstance(estimate, bool) or not math.isfinite(estimate) or estimate < 0):
-            estimate = None  # a malformed estimate is no estimate; the after-step check still applies
-        limit = task_limit_usd(task, self.policy)
-        if limit is not None:
-            spent = self.store.reported_spend_usd(task_id=task_id)
-            if _exhausted(limit, spent, estimate):
-                return BudgetVerdict("task", limit, spent, estimate)
-        if self.policy is not None and self.policy.max_usd_per_day > 0:
-            now = self.now()
-            if now.utcoffset() is None:
-                raise ValueError("budget clock must be timezone-aware")
-            midnight = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-            spent = self.store.reported_spend_usd(
-                project_id=str(task["project_id"]), since=midnight.isoformat(timespec="microseconds").replace("+00:00", "Z")
-            )
-            if _exhausted(float(self.policy.max_usd_per_day), spent, estimate):
-                return BudgetVerdict("day", float(self.policy.max_usd_per_day), spent, estimate)
-        return None
+    def _midnight(self) -> str:
+        now = self.now()
+        if now.utcoffset() is None:
+            raise ValueError("budget clock must be timezone-aware")
+        return now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+    def check(self, task: Mapping[str, Any], role: str, *, billing_mode: str = "unknown") -> BudgetVerdict | None:
+        """A decision for an unmetered call, or a non-authorizing early check before a route is selected."""
+        return self._decide(task, role, billing_mode, None)
+
+    def reserve(self, task: Mapping[str, Any], role: str, invocation: str, *, billing_mode: str,
+                bound_usd: float | None = None) -> BudgetVerdict | None:
+        """Reserve a guaranteed upper bound under a single SQLite write lock. Never reuse an invocation ID."""
+        if billing_mode in ("subscription", "offline"):
+            return self.check(task, role, billing_mode=billing_mode)
+        if billing_mode != "api" or not invocation or not _amount(bound_usd) or not bound_usd:
+            return BudgetVerdict("call", message="no verified unmetered route or provider-enforced paid-call bound")
+        return self._decide(task, role, billing_mode, (invocation, bound_usd))
+
+    def _decide(self, task: Mapping[str, Any], role: str, billing: str,
+                reservation: tuple[str, float] | None) -> BudgetVerdict | None:
+        task_cap = task_limit_usd(task, self.policy)
+        daily = (self.policy.max_usd_per_day or None) if self.policy else None
+        estimate = self.estimate(task, role) if self.estimate else None
+        estimate = estimate if _amount(estimate) else None
+        if remaining_seconds(task, self.now()) == 0:
+            return BudgetVerdict("time", message="wall clock expired since first attempt")
+        if task_cap is None and daily is None and not task["contract"].get("plan") and billing in {"precheck", "subscription", "offline"}:
+            return None
+
+        def decide(window: dict[str, Any]) -> BudgetVerdict | None:
+            if window["duplicate"]:
+                return BudgetVerdict("call", message="this invocation already has a reservation")
+            for scope, limit in (("task", task_cap), ("day", daily), ("plan", window["plan_cap"])):
+                if limit is None:
+                    continue
+                spent = window[scope]
+                if spent > 0 and spent >= limit or estimate is not None and spent + estimate > limit:
+                    return BudgetVerdict(scope, limit, spent, estimate)
+                if reservation and spent + reservation[1] > limit:
+                    return BudgetVerdict(scope, limit, spent, message=f"the paid-call bound exceeds the remaining {scope} allowance")
+            if reservation:
+                if task_cap is None or (window["plan_id"] and window["plan_cap"] is None):
+                    return BudgetVerdict("call", message="paid work needs a task allowance and a shared ceiling for plan children")
+            elif billing not in {"precheck", "subscription", "offline"}:
+                return BudgetVerdict("call", message="unknown or paid billing needs a bounded reservation")
+            return None
+
+        return self.store.budget_window(str(task["id"]), midnight=self._midnight(), decide=decide, reservation=reservation)

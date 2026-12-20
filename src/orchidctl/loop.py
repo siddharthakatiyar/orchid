@@ -10,6 +10,7 @@ single-writer lease is one ``flock`` per database file.
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import sys
 import threading
@@ -23,7 +24,6 @@ from contracts import submission_branch
 from contracts.limits import format_utc, parse_utc
 from state import StateStoreError, TaskState
 from state.availability import AvailabilityStore
-from state.store import HIGH_RISK_BLOCK_REASON
 from supervisor.context import ContextBuildError
 from supervisor.provider_wait import ProviderWaitReconciler, RetryAtElapsedProber
 from supervisor.supervisor import SupervisorAlreadyRunning
@@ -67,6 +67,8 @@ ACTOR = "loop"
 class _Failure:
     count: int = 0
     retry_at: float = 0.0
+    fingerprint: str = ""
+    version: int | None = None
     context_errors: int = 0  # consecutive ContextBuildError drives
 
 
@@ -97,37 +99,31 @@ class SupervisorLoop:
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
     _wake: threading.Event = field(default_factory=threading.Event, init=False)
     _progress: bool = field(default=False, init=False)
+    # Replace a single immutable sample so an HTTP reader cannot combine two different drives.
+    activity: tuple[str, str | None, datetime | None] = field(default=("starting", None, None), init=False)
     _last_outcome: dict[str, str] = field(default_factory=dict, init=False)
     _thread: threading.Thread | None = field(default=None, init=False)
     _failures: dict[str, _Failure] = field(default_factory=dict, init=False)
 
-    # --- one level-triggered pass ---------------------------------------------------------------------------
+    def __post_init__(self) -> None:
+        # Persist absolute times, measure this process's wait monotonically. Clamp after a wall-clock correction.
+        for item in self.ctx.store.drive_incidents():
+            delay = (parse_utc(item["retry_at"]) - self.now()).total_seconds()
+            self._failures[item["subject"]] = _Failure(
+                count=item["count"], retry_at=self.clock() + min(BACKOFF_MAX_SECONDS, max(delay, 0)),
+                fingerprint=item["fingerprint"], version=item["version"],
+            )
 
     def pending(self) -> list[dict[str, Any]]:
-        """Tasks with work, oldest first, from durable state only."""
-
-        store, now = self.ctx.store, self.clock()
-        work: list[dict[str, Any]] = []
-        for task in store.list_tasks():
-            task_id = task["id"]
-            has_cancel = any(r["status"] == "pending" for r in store.list_cancellations(task_id))
-            failure = self._failures.get(task_id)
-            if failure is not None and failure.retry_at > now and not has_cancel:
-                continue  # backed off; a pending cancel is never held up by it
-            paused = store.is_task_paused(task_id)
-            gated = task["state"] == TaskState.BLOCKED.value and task["state_reason"] == HIGH_RISK_BLOCK_REASON
-            has_revision = not paused and not gated and any(
-                r["status"] == "pending" for r in store.list_revisions(task_id)
-            )
-            has_retry = not paused and any(r["status"] == "pending" for r in store.list_retries(task_id))
-            # A scope amendment waiting for the owner is not work: nothing to run until an answer is queued.
-            waiting = task["state"] == TaskState.SELF_TEST.value and store.awaiting_owner_amendment(task_id)
-            # A plan's task in DRAFT is held until the plan executor releases it (its dependencies are DONE); the
-            # supervisor then accepts it like any DRAFT task. Decided from the row itself: the task carries ``plan`` in
-            # its contract from the transaction that created it, so a task approved mid-pass is never driven early.
-            waiting = waiting or (task["state"] == TaskState.DRAFT.value and self._held(task))
-            driven = task["state"] in DRIVEN_STATES and not paused and not waiting
-            if driven or has_cancel or has_revision or has_retry:
+        """Tasks with work, oldest first. A pending cancel is never held up by backoff."""
+        now = self.clock()
+        work = []
+        for task, cancelling in self.ctx.store.drive_candidates(DRIVEN_STATES):
+            failure = self._failures.get(task["id"])
+            if failure and failure.version is not None and failure.version != task["version"]:
+                self._recovered(task["id"])
+                failure = None
+            if cancelling or not failure or failure.retry_at <= now:
                 work.append(task)
         return work
 
@@ -138,13 +134,21 @@ class SupervisorLoop:
 
         driven = 0
         self._progress = False
-        self.reconcile_waits()
-        self.reconcile_plans()
-        for task in self.pending():
-            if self._stop.is_set():
-                break
-            self._drive(task)
-            driven += 1
+        self.activity = ("provider checks", None, self.now())
+        try:
+            self.reconcile_waits()
+            self.activity = ("plan checks", None, self.now())
+            self.reconcile_plans()
+            for task in self.pending():
+                if self._stop.is_set():
+                    break
+                self.activity = ("driving", task["id"], self.now())
+                self._drive(task)
+                driven += 1
+        except BaseException:
+            self.activity = ("fault", None, self.now())
+            raise
+        self.activity = ("idle", None, self.now())
         return driven
 
     def wake(self) -> None:
@@ -166,10 +170,13 @@ class SupervisorLoop:
         ``RETRYABLE``: moved to ``READY`` after its backoff; the retry budget (``max_retries``) is the bound.
         """
 
+        if self._waiting(":waits"):
+            return
         try:
             waiting = self.ctx.store.list_tasks(state=TaskState.PROVIDER_WAIT)
             retryable = self.ctx.store.list_tasks(state=TaskState.RETRYABLE)
             if not waiting and not retryable:
+                self._recovered(":waits")
                 return
             mode = self.ctx.store.get_control_mode()["mode"]
             if mode != "RUNNING":
@@ -181,8 +188,9 @@ class SupervisorLoop:
                     self.log(f"orchid loop: provider wait: {error}")
             for task in retryable:
                 self._auto_retry(task)
-        except Exception as error:  # reading or writing the store failed; the next pass tries again
-            self.log(f"orchid loop: wait reconcile failed: {type(error).__name__}: {error}")
+            self._recovered(":waits")
+        except Exception as error:
+            self._fault(":waits", error)
 
     # --- plans: generation, release, dependency blocks, roll-up (docs/PLANNER.md) ----------------------------
 
@@ -212,6 +220,8 @@ class SupervisorLoop:
         Under STOPPED nothing moves; under PAUSED the bookkeeping continues and a finished run is collected, but no new
         plan-role run (a model call) starts."""
 
+        if self._waiting(":plans"):
+            return
         try:
             mode = self.ctx.store.get_control_mode()["mode"]
             if mode == "STOPPED":
@@ -224,8 +234,9 @@ class SupervisorLoop:
                 start=mode == "RUNNING" and not self._stop.is_set(),
             )
             self._progress = self._progress or changed
-        except Exception as error:  # the next pass tries again
-            self.log(f"orchid loop: plan reconcile failed: {type(error).__name__}: {error}")
+            self._recovered(":plans")
+        except Exception as error:
+            self._fault(":plans", error)
 
     def _provider_reconciler(self) -> ProviderWaitReconciler:
         if self._reconciler is None:
@@ -309,20 +320,56 @@ class SupervisorLoop:
         except ContextBuildError as error:
             self._context_build_failed(task_id, error)
         except Exception as error:  # a failing task must not stop the loop or the API
-            self.log(f"orchid loop: {task_id} failed: {type(error).__name__}: {error}")
-            self._back_off(task_id)
+            self._fault(task_id, error)
         else:
-            self._failures.pop(task_id, None)
+            failure = self._failures.get(task_id)
+            if failure and (not failure.fingerprint or self._version(task_id) != failure.version):
+                self._recovered(task_id)
             line = f"{outcome.state} ({outcome.reason or 'ok'})"
             key = f"{line}@{self._version(task_id)}"
             if self._last_outcome.get(task_id) != key:  # a drive that changed nothing is not logged again
                 self._last_outcome[task_id] = key
                 self.log(f"orchid loop: {task_id} -> {line}")
 
+    def _waiting(self, subject: str) -> bool:
+        failure = self._failures.get(subject)
+        return bool(failure and failure.retry_at > self.clock())
+
+    def _recovered(self, subject: str) -> None:
+        failure = self._failures.get(subject)
+        if failure and failure.fingerprint:
+            self.ctx.store.clear_drive_failure(subject)
+        self._failures.pop(subject, None)
+
+    def _fault(self, subject: str, error: Exception) -> None:
+        # Never persist exception text (subprocess arguments, provider payloads, paths). Keep the
+        # exception class, failing method and a stable equality digest for recurrence detection.
+        frame = error.__traceback__
+        while frame and frame.tb_next:
+            frame = frame.tb_next
+        method = frame.tb_frame.f_code.co_name if frame else "drive"
+        cause = f"{type(error).__name__} in {method}"[:160]
+        fingerprint = hashlib.sha256(f"{cause} {error}".encode(errors="replace")).hexdigest()
+        previous = self._failures.get(subject)
+        if previous and previous.fingerprint != fingerprint:
+            previous.count = 0
+        failure = self._back_off(subject)
+        failure.fingerprint = fingerprint
+        now = self.now()
+        retry = now + timedelta(seconds=max(0, failure.retry_at - self.clock()))
+        try:
+            item = self.ctx.store.record_drive_failure(
+                subject, cause, fingerprint, format_utc(now), format_utc(retry), threshold=3,
+            )
+            failure.count, failure.version = item["count"], item["version"]
+        except Exception as storage_error:
+            self.log(f"orchid loop: failed to persist incident on {subject} ({type(storage_error).__name__})")
+        self.log(f"orchid loop: {subject} failed: {cause} (attempt {failure.count}, retry {format_utc(retry)})")
+
     def _back_off(self, task_id: str) -> _Failure:
         failure = self._failures.setdefault(task_id, _Failure())
         failure.count += 1
-        failure.retry_at = self.clock() + min(BACKOFF_MAX_SECONDS, BACKOFF_BASE_SECONDS * 2 ** (failure.count - 1))
+        failure.retry_at = self.clock() + min(BACKOFF_MAX_SECONDS, BACKOFF_BASE_SECONDS * 2 ** min(failure.count - 1, 10))
         return failure
 
     def _context_build_failed(self, task_id: str, error: ContextBuildError) -> None:
@@ -352,6 +399,9 @@ class SupervisorLoop:
             self.log(f"orchid loop: {task_id} -> BLOCKED ({reason})")
 
     # --- lifecycle ------------------------------------------------------------------------------------------
+
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
 
     def start(self) -> None:
         """Recover once (level-triggered, idempotent), then reconcile on a background thread."""

@@ -113,8 +113,13 @@ def test_revise_is_idempotent_per_action_id(fixture) -> None:
     other = service.apply_action(ctx, task_id, _request("revise", "other-key", feedback="more"))
     assert other["accepted"] is False and "already pending" in other["reason"]
     fixture.supervisor().run(fixture.ticket)
-    # After the replay window nothing re-applies: the stored result is returned and no attempt is added.
-    assert service.apply_action(ctx, task_id, request) == one
+    # The receipt follows the existing revision to its current state. Replay
+    # must leave all persisted work and event counts unchanged.
+    events = len(ctx.store.list_events(task_id=task_id))
+    assert one["status"] == "pending"
+    assert service.apply_action(ctx, task_id, request) == dict(one, status="applied", reason="revision applied")
+    assert len(ctx.store.list_events(task_id=task_id)) == events
+    assert len(ctx.store.list_revisions(task_id)) == 1
     assert len(ctx.store.get_task(task_id)["attempts"]) == 2
 
 

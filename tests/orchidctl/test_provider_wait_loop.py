@@ -123,7 +123,8 @@ def test_a_window_limit_parks_the_task_and_records_retry_at_durably(rig, engine,
 
     (blocked,) = [e for e in contract_events(rig) if e["type"] == "blocked"]
     assert blocked["payload"]["reason_code"] == "provider_wait"
-    assert blocked["payload"]["retry_at"] == format_utc(t0 + RESET)  # clients see when the task will be resumed
+    assert blocked["payload"]["retry_at"] == format_utc(t0 + RESET)
+    assert blocked["payload"]["next_probe_at"] == format_utc(record.next_probe_at)
 
 
 def test_without_a_reset_hint_the_wait_is_bounded_by_a_backoff(rig, engine, clock) -> None:
@@ -445,3 +446,12 @@ def test_a_refused_retry_does_not_reset_the_wait_streak() -> None:
     assert wait_streak(events)[0] == 1
     events.append(event("task_transitioned", "READY", from_state="BLOCKED", reason="operator retry"))
     assert wait_streak(events) == (0, None)
+
+
+def test_dispatch_guidance_shows_provider_wait_until_probe(rig, engine, clock, monkeypatch):
+    submit(rig)
+    runner = park(rig, engine, clock)
+    monkeypatch.setattr(runner, "running", lambda: True)
+    dispatch = service.capacity_document(rig.ctx, loop=runner)["dispatch"]
+    assert dispatch["provider_wait"] == 1 and dispatch["status"] == "provider_wait" and not dispatch["can_start"]
+    assert dispatch["next_probe_at"] == format_utc(tracker(rig, clock).get(PROVIDER).next_probe_at)

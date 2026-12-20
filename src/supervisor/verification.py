@@ -217,7 +217,8 @@ class DeterministicVerifier:
         )
         return VerificationResult(
             candidate_sha=head_sha,
-            passed=structural_passed and bool(tests) and all(test["status"] == "succeeded" for test in tests),
+            passed=(structural_passed and bool(tests) and all(test["status"] == "succeeded" for test in tests)
+                    and {t["test_id"] for t in task["required_tests"] if t["required"]} == {t["test_id"] for t in tests}),
             checks=tuple(checks),
             tests=tuple(tests),
             changed_files=changed_files,

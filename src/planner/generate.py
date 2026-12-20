@@ -206,6 +206,9 @@ class GatewayPlanner:
             f"invoke-{execution_id}", worker, self.provider_name, model_class=self.model_class,
             output_path=checkout / OUTPUT_RELATIVE,
         )
+        # Plan generation has no paid-call grant or bounded provider path.
+        if self.gateway.billing_mode(self.provider_name) not in {"subscription", "offline"}:
+            return PlannerRun(None, failure="Planner billing is unconfirmed or metered. Supply a draft or use a subscription planner.")
         result = self.gateway.invoke(provider_request, cancellation, child_environment=self.child_environment)
         audit = result.audit
         run = PlannerRun(None, provider=audit.provider, model=audit.model,

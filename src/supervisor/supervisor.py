@@ -58,6 +58,8 @@ from contracts.review_report import (
 from execution.process import LocalProcessRunner
 from git.worktree import WorktreeManager
 from policy import gate as policy_gate
+from policy.budget import BudgetStop, remaining_seconds
+from . import suites
 from policy.scope_amendment import ScopeAmendmentPolicy, decide as decide_scope_amendment, widen_owned_files
 from providers import DeterministicMockProvider, ProviderGateway, ProviderRegistry
 from state import ClaimUnavailableError, InvalidTransitionError, NotFoundError, StateStore, TaskState
@@ -119,14 +121,7 @@ def _review_context(review):
 
 
 def _behavioral_command(command: Sequence[str]) -> bool:
-    program, *args = command
-    name = Path(program).name
-    if any(flag in args for flag in ("--collect-only", "--co", "--help", "-h", "--version", "--listTests", "-list", "--no-run")):
-        return False
-    return ((name in {"go", "cargo", "npm", "yarn", "pnpm", "bun"} and args[:1] == ["test"])
-            or (name == "node" and "--test" in args)
-            or name in {"pytest", "vitest", "jest"}
-            or (name.startswith("python") and args[:2] in (["-m", "pytest"], ["-m", "unittest"])))
+    return suites.runner(command) is not None
 
 
 def _org_key(value: Any) -> str:
@@ -179,6 +174,16 @@ def _failure_note(normalized: Mapping[str, Any]) -> str:
         if isinstance(key, str) and isinstance(value, str) and _NOTE_TEXT.fullmatch(key) and _NOTE_TEXT.fullmatch(value)
     ]
     return ":" + " ".join([code, *facts])
+
+
+@dataclass(frozen=True, kw_only=True)
+class _StageToken(CancellationToken):
+    """Cooperative control for a test process running between supervisor checkpoints."""
+    check: Callable[[], bool]
+
+    @property
+    def cancelled(self):
+        return super().cancelled or self.check()
 
 
 class SupervisorCrash(RuntimeError):
@@ -414,6 +419,9 @@ class TruthSliceSupervisor:
             try:
                 self._owned_thread = threading.get_ident()
                 return self._run_owned(ticket)
+            except BudgetStop as stop:
+                reason = self._block(ticket, evidence=[self._commit_evidence("base", ticket["base_sha"])], reason=str(stop))
+                return self._outcome(str(ticket["task_id"]), reason=reason)
             except ClaimUnavailableError:
                 if self.store.get_control_mode()['mode'] != 'STOPPED':
                     raise
@@ -491,6 +499,9 @@ class TruthSliceSupervisor:
             if state in {TaskState.READY, TaskState.RUNNING, TaskState.SELF_TEST, TaskState.RETRYABLE}:
                 from supervisor.review_continuation import enforce_review_only
                 enforce_review_only(self, task, role='implement')
+            if self.budget_guard is not None and state in {TaskState.SELF_TEST, TaskState.INTEGRATION}:
+                if remaining_seconds(durable, self.budget_guard.now()) == 0:
+                    raise BudgetStop("budget_exhausted: wall clock expired since first attempt")
             if self.budget_guard is not None and state in {TaskState.READY, TaskState.RUNNING, TaskState.REVIEW}:
                 if state is TaskState.REVIEW:
                     role = "review"
@@ -629,6 +640,59 @@ class TruthSliceSupervisor:
         if not same or durable["base_sha"] != task["base_sha"]:
             raise ValueError("existing task contract differs from the supplied ticket")
 
+    def _stage_token(self, task_id: str) -> CancellationToken:
+        durable = self.store.get_task(task_id)
+        if not durable["contract"].get("execution_api"):
+            return CancellationToken()
+        next_read = 0.0
+        stopped = False
+        guard = self.budget_guard
+
+        def check():
+            nonlocal next_read, stopped
+            if guard is not None and remaining_seconds(durable, guard.now()) == 0:
+                return True
+            now = time.monotonic()
+            if now >= next_read:
+                stopped = self.store.cancel_pending(task_id)
+                next_read = now + 0.25
+            return stopped
+
+        return _StageToken(check=check)
+
+    def _stage_current(self, task_id: str) -> bool:
+        """Check again at every publication boundary, including after a long test."""
+        if self.store.cancel_pending(task_id):
+            self.store.reconcile_cancellations(task_id)
+        durable = self.store.get_task(task_id)
+        if durable["state"] == TaskState.CANCELLED.value:
+            return False
+        if self.budget_guard is not None and remaining_seconds(durable, self.budget_guard.now()) == 0:
+            raise BudgetStop("budget_exhausted: wall clock expired since first attempt")
+        return True
+
+    def _admit_provider(self, task_id, role, invocation, billing, token):
+        """The final dispatch check uses the selected adapter, including every fallback.
+
+        Current production adapters do not enforce a paid-call bound. Refuse those routes
+        until an adapter can guarantee its own ceiling. Never turn a price estimate into a grant.
+        """
+        if self.budget_guard is None:
+            return None
+        durable = self.store.get_task(task_id)
+        denied = self.budget_guard.reserve(durable, role, invocation, billing_mode=billing)
+        if denied:
+            raise BudgetStop(denied.reason)
+        remaining = remaining_seconds(durable, self.budget_guard.now())
+        if remaining is None:
+            return None
+        if remaining <= 0:
+            raise BudgetStop("budget_exhausted: wall clock expired since first attempt")
+        timer = threading.Timer(remaining, token.cancel)
+        timer.daemon = True
+        timer.start()
+        return timer
+
     def _block_for_budget(
         self, task: Mapping[str, Any], role: str, durable: Mapping[str, Any] | None = None
     ) -> str | None:
@@ -636,7 +700,7 @@ class TruthSliceSupervisor:
             return None
         if durable is None:
             durable = self.store.get_task(str(task["task_id"]))
-        verdict = self.budget_guard.check(durable, role)
+        verdict = self.budget_guard.check(durable, role, billing_mode="precheck")
         if verdict is None:
             return None
         return self._block(
@@ -1054,7 +1118,7 @@ class TruthSliceSupervisor:
         if stopped is not None:
             return stopped
         task = self._effective_task(task)  # an approved amendment widens owned_files for this very verification
-        token = CancellationToken()
+        token = self._stage_token(task_id)
         self._register_token(execution_id, token)
         try:
             result = self.verifier.verify_candidate(
@@ -1071,6 +1135,13 @@ class TruthSliceSupervisor:
             )
         finally:
             self._unregister_token(execution_id)
+        if not self._stage_current(task_id):
+            return "STOP_ALL"
+        submission = (self.store.get_task(task_id)["contract"].get("execution_api") or {})
+        summary = None
+        if submission.get("publication") in {"pull_request", "none"} and result.tests:
+            summary = suites.gate(task["required_tests"], result.tests)
+            result = _replace(result, passed=result.passed and summary["passed"], checks=(*result.checks, summary))
         verification_path, verification_hash = self.verifier.write_result(
             result,
             self._task_artifacts(task_id) / execution_id / "verification.json",
@@ -1086,6 +1157,7 @@ class TruthSliceSupervisor:
             sha256=verification_hash,
             path=str(verification_path),
             payload={"passed": result.passed, "changed_files": list(result.changed_files),
+                     **({"suite_summary": summary["details"]} if summary else {}),
                      "commit_errors": commit_errors,
                      "failed_checks": [c["name"] for c in result.checks if not c["passed"]],
                      "failed_tests": [t["test_id"] for t in result.tests if t["status"] != "succeeded"]},
@@ -1746,9 +1818,7 @@ class TruthSliceSupervisor:
         if pr or mode == "none":
             tests = self._verification_task(task)["required_tests"]
             policy = self.verifier._project_policy(task)
-            if not any(t["required"] and _behavioral_command(t["command"])
-                       and (not policy or tuple(t["command"]) in policy.policy.test_commands) for t in tests):
-                return "verification_unavailable: authorize a behavioral suite or keep local"
+            return suites.eligibility(tests, policy.policy if policy else None, require_policy=pr)
         return None
 
     def _pull_request_mode(self, project_id: str | None) -> bool:
@@ -1766,17 +1836,22 @@ class TruthSliceSupervisor:
         if self.offline_candidate is not None:
             return self._block(task, evidence=evidence, reason="pull_request_requires_online_execution")
         reviews = self.store.list_reviews(task_id)
-        if not reviews or reviews[-1]["candidate_sha"] != candidate:
+        implementation = self._latest_execution(task_id, roles={"implement", "revise"})
+        executed = {e["id"] for e in self.store.list_executions(task_id)
+                    if e["task_attempt_id"] == implementation["task_attempt_id"] and e["role"] == "review" and e["status"] == "succeeded"}
+        if (not reviews or reviews[-1]["candidate_sha"] != candidate or reviews[-1]["execution_id"] not in executed
+                or reviews[-1]["verdict"] != "APPROVED"):
             return self._block(task, evidence=evidence, reason="pull_request_candidate_not_reviewed")
 
         execution_id = f"integrate-{task_id}-{candidate[:12]}"
-        token = CancellationToken()
+        token = self._stage_token(task_id)
         self.store.acquire_integration_lock(task_id, execution_id)
         self._register_token(execution_id, token)
 
         def active() -> bool:
             return (
-                not token.cancelled
+                self._stage_current(task_id)
+                and not token.cancelled
                 and self.store.get_control_mode()["mode"] == "RUNNING"
                 and self.store.get_task(task_id)["state"] == "INTEGRATION"
                 and not self.store.is_task_paused(task_id)
@@ -1796,6 +1871,15 @@ class TruthSliceSupervisor:
                 return interrupted()
             if not tests or any(test["status"] != "succeeded" for test in tests):
                 return self._retry_or_block(task, evidence=evidence, reason="integration_failed")
+            summary = suites.gate(task["required_tests"], tests)
+            # A publication retry reuses the same test results. Keep a separate proof for this writer,
+            # even when another attempt produced the same candidate SHA.
+            key = f"integration-suite-{implementation['task_attempt_id']}"
+            path, digest = self._write_json_immutable(self._task_artifacts(task_id) / key / "summary.json", summary)
+            self.store.record_artifact(artifact_id=key, task_id=task_id, kind="test_result", stage="integration",
+                                       git_sha=candidate, path=str(path), sha256=digest, payload=summary)
+            if not summary["passed"]:
+                return self._block(task, evidence=evidence, reason="verification_unavailable: no exercised integration suite")
             try:
                 pr = publish(
                     self.repo_path, task, candidate=candidate, previous=self.store.get_pull_request(task_id),
@@ -1805,8 +1889,10 @@ class TruthSliceSupervisor:
                 if not active():
                     return interrupted()
                 return self._block(task, evidence=evidence, reason=f"{PULL_REQUEST_FAILURE_PREFIX}{error}")
-            if pr is None or not active():
+            if pr is None:
                 return interrupted()
+            # A returned PR is already externally visible. Commit its verified evidence
+            # even if a concurrent stop suppresses the final DONE transition.
             result = self.store.transition_task(
                 task_id, TaskState.DONE, evidence=evidence, unless_stopped=True, pull_request=pr,
                 reason="pull request published",
@@ -1851,7 +1937,7 @@ class TruthSliceSupervisor:
             details={"previous_default_sha": current_default, "execution_id": execution_id},
         )
         expected_default = str(action["details"].get("previous_default_sha", current_default))
-        token = CancellationToken()
+        token = self._stage_token(task_id)
         self._register_token(execution_id, token)
         try:
             result = self.integrator.integrate(
@@ -1863,7 +1949,7 @@ class TruthSliceSupervisor:
             )
         finally:
             self._unregister_token(execution_id)
-        if self.store.get_task(task_id)["state"] == TaskState.CANCELLED.value:
+        if not self._stage_current(task_id):
             return "STOP_ALL"
         integration_artifact = self.store.record_artifact(
             artifact_id=f"integration-result-{task_id}-{candidate[:12]}",
@@ -3032,7 +3118,10 @@ class TruthSliceSupervisor:
             )
             token = CancellationToken()
             self._register_token(execution_id, token)
+            timer = None
             try:
+                timer = self._admit_provider(task_id, role, prepared.invocation_id,
+                                             prepared.selected_target.billing_mode.value, token)
                 if token.cancelled:
                     raise ClaimUnavailableError('provider dispatch stopped')
                 if self.offline_candidate is not None and role in {'implement', 'revise'}:
@@ -3048,6 +3137,8 @@ class TruthSliceSupervisor:
                     cancellation=token,
                 )
             finally:
+                if timer:
+                    timer.cancel()
                 self._unregister_token(execution_id)
             raw = invoked.provider_result
             normalized, result_artifact = self._persist_configured_result(
@@ -3752,11 +3843,17 @@ class TruthSliceSupervisor:
             else:
                 token = CancellationToken()
                 self._register_token(request.worker.execution_id, token)
+                timer = None
                 try:
+                    if self.budget_guard is not None:
+                        timer = self._admit_provider(task_id, request.worker.role, request.invocation_id,
+                                                     self.gateway.billing_mode(request.provider_name), token)
                     if token.cancelled:
                         raise ClaimUnavailableError('provider dispatch stopped')
                     raw = self.gateway.invoke(request, token)
                 finally:
+                    if timer:
+                        timer.cancel()
                     self._unregister_token(request.worker.execution_id)
             output = raw.worker_output
             normalized = self._normalized_payload(task, request, raw, output)

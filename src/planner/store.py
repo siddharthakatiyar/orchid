@@ -300,6 +300,18 @@ class PlanStore:
 
     # --- generation (the plan role, driven by the loop) -----------------------------------------------------------
 
+    def planner_wait(self, plan_id: str, revision: int, reason: str | None) -> bool:
+        """One visible wait per missing role, without consuming a generation attempt."""
+        def operation(conn: sqlite3.Connection) -> bool:
+            row = self._row(conn, plan_id)
+            if row["status"] != "GENERATING" or row["revision"] != revision or row["status_reason"] == reason:
+                return False
+            if reason is None and not str(row["status_reason"]).startswith("planner_unavailable"):
+                return False
+            self._set_status(conn, plan_id, "GENERATING", reason=reason, actor=ACTOR)
+            return True
+        return self.store._write(operation)
+
     def begin_generation(self, plan_id: str, revision: int, *, max_attempts: int) -> int | None:
         """Count one plan-role run of a GENERATING revision, durably, before it starts. Returns the attempt number, or
         ``None`` when there is nothing to run (no longer GENERATING, another revision, or its attempts are spent)."""
@@ -466,6 +478,11 @@ class PlanStore:
             "SELECT draft_json FROM plan_revisions WHERE plan_id = ? AND revision = ?", (plan_id, revision)
         ).fetchone()["draft_json"])
         submission = json.loads(row["submission_json"])
+        # A model may omit an instruction. Bind the approved round's owner notes to every child verbatim.
+        notes = [entry["owner_notes"] for entry in self._revisions(conn, plan_id)
+                 if entry["revision"] <= revision and entry.get("owner_notes")]
+        if notes:
+            submission["owner_notes"] = "\n\n".join(notes)
         attempts = int(submission["budget"]["attempts"])
         nodes = node_order(draft)
         for node in nodes:

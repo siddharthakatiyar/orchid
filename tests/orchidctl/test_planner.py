@@ -305,6 +305,10 @@ def test_the_plan_role_drafts_a_plan_and_a_bad_draft_is_retried_once_with_its_er
     loop = rig.loop()
     loop.tick()  # no planner configured: the plan waits, nothing fails
     assert rig.plan()["status"] == "GENERATING"
+    assert "planner_unavailable" in rig.plan()["status_reason"]
+    seen_at = rig.plan()["updated_at"]
+    loop.tick()
+    assert rig.plan()["updated_at"] == seen_at
     cyclic = draft(node("a", "b"), node("b", "a"))
     seen: list[dict[str, Any]] = []
     planner_for = mock_planner([cyclic, DIAMOND])
@@ -554,10 +558,15 @@ def test_dependents_never_start_without_their_dependencies_work(rig: Rig, api: C
 def test_a_pull_request_project_refuses_a_plan_with_dependency_edges(rig: Rig, api: Client) -> None:
     from policy import PolicyStore
 
-    assert api.post("/v1/plans", rig.submission())[0] == 201
+    import shlex
+    assert api.post("/v1/plans", rig.submission(publication="pull_request"))[0] == 201
+    assert rig.plan()["approval_blockers"]
     project_id = rig.plan()["project_id"]
-    PolicyStore(rig.ctx.store).set(project_id, {"integration_mode": "pull_request", "max_runtime_seconds": 3600},
+    commands = [shlex.join(t["command"]) for t in rig.fixture.ticket["required_tests"]]
+    PolicyStore(rig.ctx.store).set(project_id, {"integration_mode": "pull_request", "max_runtime_seconds": 3600,
+                                               "test_commands": commands},
                                       actor="owner", reason="test")
+    assert "a → b" in rig.plan()["approval_blockers"][0]
     status, refused = api.post(f"/v1/plans/{PLAN_ID}/actions", action("approve", 1))
     assert status == 409 and "integrates through pull requests" in refused["reason"]
     assert rig.ctx.store.list_tasks() == []
@@ -863,3 +872,20 @@ def test_the_accept_step_validates_a_bare_mirror(rig: Rig, api: Client) -> None:
     validate_task_repository(ticket)
     with pytest.raises(ContractValidationError, match="the repository itself"):
         validate_task_repository({**ticket, "repo_path": str(Path(ticket["repo_path"]) / "refs")})
+
+
+def test_children_cannot_each_reserve_the_entire_shared_budget(rig: Rig, api: Client):
+    from concurrent.futures import ThreadPoolExecutor
+    from policy import BudgetGuard
+    import threading
+    _approve(rig, api, rig.submission(with_draft=draft(node("a"), node("b")),
+                                     max_total_usd=1.0, budget={"attempts": 2, "usd": 1.0}))
+    barrier = threading.Barrier(2)
+    def claim(name):
+        task = rig.ctx.store.get_task(f"{PLAN_ID}-{name}")
+        barrier.wait(timeout=10)
+        return BudgetGuard(rig.ctx.store).reserve(task, "implement", name, billing_mode="api", bound_usd=0.75)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(claim, ("a", "b")))
+    assert sum(item is None for item in results) == 1
+    assert [item.scope for item in results if item] == ["plan"]

@@ -105,6 +105,7 @@ class TaskResult:
     amendments_requested: int = 0
     amendments_approved: int = 0
     amendments_denied: int = 0
+    timed_out: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

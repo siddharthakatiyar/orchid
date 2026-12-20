@@ -213,6 +213,12 @@ def child_submission(submission: Mapping[str, Any], *, plan_id: str, node: Mappi
     task_id = child_task_id(plan_id, str(node["id"]))
     repo = {key: submission["repo"][key] for key in ("url", "base_ref", "default_branch") if key in submission["repo"]}
     objective = f"{node['title']}\n\n{node['description']}\n\nPart of {plan_id}: {submission['objective']}"
+    requirements = list(node.get("requirements") or [node["description"]])
+    if len(objective) > 20000:
+        requirements.append(f"Plan objective for {plan_id}: {submission['objective']}")
+        objective = f"{node['title']}\n\n{node['description']}"
+    if submission.get("owner_notes"):
+        requirements.append(f"Owner constraints for this plan:\n{submission['owner_notes']}")
     document: dict[str, Any] = {
         "schema_version": "orchid.execution-api/v1",
         "kind": "task_submission",
@@ -222,8 +228,8 @@ def child_submission(submission: Mapping[str, Any], *, plan_id: str, node: Mappi
         "task": {
             "contract_version": "1",
             "risk": defaults.get("risk", "ordinary"),
-            "objective": objective[:20000],
-            "requirements": list(node.get("requirements") or [node["description"]]),
+            "objective": objective,
+            "requirements": requirements,
             "owned_files": list(node["scope"]),
             "prohibited_files": list(defaults["prohibited_files"]),
             "frozen_interfaces": plain(defaults["frozen_interfaces"]),
