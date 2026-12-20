@@ -11,7 +11,8 @@ from tmux.sessions import TmuxManager
 
 class TmuxManagerTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary_directory = tempfile.TemporaryDirectory()
+        # Unix socket limits count the resolved absolute path, even when TMPDIR is nested.
+        self.temporary_directory = tempfile.TemporaryDirectory(dir="/tmp", prefix="orchid-tmux-")
         self.socket = Path(self.temporary_directory.name) / "tmux" / "test.sock"
         self.manager = TmuxManager(self.socket, namespace="isolated")
 

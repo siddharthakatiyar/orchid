@@ -58,6 +58,8 @@ from contracts.review_report import (
 from execution.process import LocalProcessRunner
 from git.worktree import WorktreeManager
 from policy import gate as policy_gate
+from policy.budget import BudgetStop, remaining_seconds
+from . import suites
 from policy.scope_amendment import ScopeAmendmentPolicy, decide as decide_scope_amendment, widen_owned_files
 from providers import DeterministicMockProvider, ProviderGateway, ProviderRegistry
 from state import ClaimUnavailableError, InvalidTransitionError, NotFoundError, StateStore, TaskState
@@ -98,6 +100,28 @@ from .review_fallback import (
 )
 from .pull_request import PullRequestError, publish, worker_environment
 from .verification import DeterministicVerifier, GO_SUITE
+
+
+def _regressions_covered(scenarios, summary, paths):
+    tests = [path for path in paths if re.search(r"(^|/)(tests?/|test_)|_test\.|\.(spec|test)\.", path)]
+    lines = summary.splitlines()
+    return all(any(re.search(r"(?<![\w-])" + re.escape(str(item["finding_id"])) + r"(?![\w-])", line)
+                   and any(path in line for path in tests) for line in lines) for item in scenarios)
+
+
+def _review_context(review):
+    """Keep all current blockers. Do not silently drop a required change to fit a worker prompt."""
+    findings = review["findings"]
+    if len(json.dumps(findings).encode()) > 16384:
+        findings = [{k: f[k] for k in ("finding_id", "file", "line", "summary", "blocking", "required_change", "acceptance_test")}
+                    for f in findings if f["blocking"]]
+    if len(json.dumps(findings).encode()) > 16384:
+        raise ContextBuildError("active review findings exceed 16 KiB. Split this task before retrying")
+    return {"candidate_sha": review["candidate_sha"], "findings": findings}
+
+
+def _behavioral_command(command: Sequence[str]) -> bool:
+    return suites.runner(command) is not None
 
 
 def _org_key(value: Any) -> str:
@@ -150,6 +174,16 @@ def _failure_note(normalized: Mapping[str, Any]) -> str:
         if isinstance(key, str) and isinstance(value, str) and _NOTE_TEXT.fullmatch(key) and _NOTE_TEXT.fullmatch(value)
     ]
     return ":" + " ".join([code, *facts])
+
+
+@dataclass(frozen=True, kw_only=True)
+class _StageToken(CancellationToken):
+    """Cooperative control for a test process running between supervisor checkpoints."""
+    check: Callable[[], bool]
+
+    @property
+    def cancelled(self):
+        return super().cancelled or self.check()
 
 
 class SupervisorCrash(RuntimeError):
@@ -385,6 +419,9 @@ class TruthSliceSupervisor:
             try:
                 self._owned_thread = threading.get_ident()
                 return self._run_owned(ticket)
+            except BudgetStop as stop:
+                reason = self._block(ticket, evidence=[self._commit_evidence("base", ticket["base_sha"])], reason=str(stop))
+                return self._outcome(str(ticket["task_id"]), reason=reason)
             except ClaimUnavailableError:
                 if self.store.get_control_mode()['mode'] != 'STOPPED':
                     raise
@@ -462,6 +499,9 @@ class TruthSliceSupervisor:
             if state in {TaskState.READY, TaskState.RUNNING, TaskState.SELF_TEST, TaskState.RETRYABLE}:
                 from supervisor.review_continuation import enforce_review_only
                 enforce_review_only(self, task, role='implement')
+            if self.budget_guard is not None and state in {TaskState.SELF_TEST, TaskState.INTEGRATION}:
+                if remaining_seconds(durable, self.budget_guard.now()) == 0:
+                    raise BudgetStop("budget_exhausted: wall clock expired since first attempt")
             if self.budget_guard is not None and state in {TaskState.READY, TaskState.RUNNING, TaskState.REVIEW}:
                 if state is TaskState.REVIEW:
                     role = "review"
@@ -476,6 +516,9 @@ class TruthSliceSupervisor:
             elif state is TaskState.READY:
                 if (not durable["attempts"] and self.store.get_artifact(f"ticket-{task['task_id']}") is None
                         and self._accept_checks(task) is None):
+                    continue
+                if problem := self._handoff_problem(task, durable):
+                    self._block(task, evidence=[self._commit_evidence("base", task["base_sha"])], reason=problem)
                     continue
                 self._dispatch_implementation(task, durable)
             elif state is TaskState.RUNNING:
@@ -597,6 +640,59 @@ class TruthSliceSupervisor:
         if not same or durable["base_sha"] != task["base_sha"]:
             raise ValueError("existing task contract differs from the supplied ticket")
 
+    def _stage_token(self, task_id: str) -> CancellationToken:
+        durable = self.store.get_task(task_id)
+        if not durable["contract"].get("execution_api"):
+            return CancellationToken()
+        next_read = 0.0
+        stopped = False
+        guard = self.budget_guard
+
+        def check():
+            nonlocal next_read, stopped
+            if guard is not None and remaining_seconds(durable, guard.now()) == 0:
+                return True
+            now = time.monotonic()
+            if now >= next_read:
+                stopped = self.store.cancel_pending(task_id)
+                next_read = now + 0.25
+            return stopped
+
+        return _StageToken(check=check)
+
+    def _stage_current(self, task_id: str) -> bool:
+        """Check again at every publication boundary, including after a long test."""
+        if self.store.cancel_pending(task_id):
+            self.store.reconcile_cancellations(task_id)
+        durable = self.store.get_task(task_id)
+        if durable["state"] == TaskState.CANCELLED.value:
+            return False
+        if self.budget_guard is not None and remaining_seconds(durable, self.budget_guard.now()) == 0:
+            raise BudgetStop("budget_exhausted: wall clock expired since first attempt")
+        return True
+
+    def _admit_provider(self, task_id, role, invocation, billing, token):
+        """The final dispatch check uses the selected adapter, including every fallback.
+
+        Current production adapters do not enforce a paid-call bound. Refuse those routes
+        until an adapter can guarantee its own ceiling. Never turn a price estimate into a grant.
+        """
+        if self.budget_guard is None:
+            return None
+        durable = self.store.get_task(task_id)
+        denied = self.budget_guard.reserve(durable, role, invocation, billing_mode=billing)
+        if denied:
+            raise BudgetStop(denied.reason)
+        remaining = remaining_seconds(durable, self.budget_guard.now())
+        if remaining is None:
+            return None
+        if remaining <= 0:
+            raise BudgetStop("budget_exhausted: wall clock expired since first attempt")
+        timer = threading.Timer(remaining, token.cancel)
+        timer.daemon = True
+        timer.start()
+        return timer
+
     def _block_for_budget(
         self, task: Mapping[str, Any], role: str, durable: Mapping[str, Any] | None = None
     ) -> str | None:
@@ -604,7 +700,7 @@ class TruthSliceSupervisor:
             return None
         if durable is None:
             durable = self.store.get_task(str(task["task_id"]))
-        verdict = self.budget_guard.check(durable, role)
+        verdict = self.budget_guard.check(durable, role, billing_mode="precheck")
         if verdict is None:
             return None
         return self._block(
@@ -750,15 +846,28 @@ class TruthSliceSupervisor:
         extra: dict[str, Any] = (
             {"mock_plan": self.implementation_plan} if self.configured_execution is None else {}
         )
+        if attempt_number > 1:
+            previous_id = self._implementation_execution_id(task_id, attempt_number - 1)
+            failed = self.store.get_artifact(f"verification-{previous_id}")
+            if failed and failed["payload"].get("passed") is False:
+                extra["failed_verification"] = {
+                    "candidate_sha": failed["git_sha"],
+                    "checks": failed["payload"].get("failed_checks", [])[:12],
+                    "commit_errors": failed["payload"].get("commit_errors", []),
+                    "tests": failed["payload"].get("failed_tests", [])[:12],
+                    "changed_files": failed["payload"].get("changed_files", [])[:12],
+                }
         if reviews and reviews[-1]["verdict"] == "CHANGES_REQUESTED":
             review = reviews[-1]
-            extra["prior_review"] = {"candidate_sha": review["candidate_sha"], "findings": review["findings"]}
+            extra["prior_review"] = _review_context(review)
             extra["review_history"] = [
                 {"candidate_sha": r["candidate_sha"], "findings": [
                     {k: f[k] for k in ("file", "line", "summary", "blocking", "required_change", "acceptance_test")}
-                    for f in r["findings"]]}
-                for r in reviews[:-1] if r["verdict"] == "CHANGES_REQUESTED"
+                    for f in r["findings"][:4]]}
+                for r in reviews[-3:-1] if r["verdict"] == "CHANGES_REQUESTED"
             ]
+            while len(json.dumps(extra["review_history"]).encode()) > 8192:
+                extra["review_history"].pop(0)
         revision = next(
             (r for r in self.store.list_revisions(task_id) if r["attempt_number"] == attempt_number), None
         )
@@ -1009,7 +1118,7 @@ class TruthSliceSupervisor:
         if stopped is not None:
             return stopped
         task = self._effective_task(task)  # an approved amendment widens owned_files for this very verification
-        token = CancellationToken()
+        token = self._stage_token(task_id)
         self._register_token(execution_id, token)
         try:
             result = self.verifier.verify_candidate(
@@ -1026,10 +1135,19 @@ class TruthSliceSupervisor:
             )
         finally:
             self._unregister_token(execution_id)
+        if not self._stage_current(task_id):
+            return "STOP_ALL"
+        submission = (self.store.get_task(task_id)["contract"].get("execution_api") or {})
+        summary = None
+        if submission.get("publication") in {"pull_request", "none"} and result.tests:
+            summary = suites.gate(task["required_tests"], result.tests)
+            result = _replace(result, passed=result.passed and summary["passed"], checks=(*result.checks, summary))
         verification_path, verification_hash = self.verifier.write_result(
             result,
             self._task_artifacts(task_id) / execution_id / "verification.json",
         )
+        commit_errors = sorted({field for check in result.checks if check["name"] == "required_commits"
+                                for commit in check["details"] for field in ("subject_ok", "trailers_ok") if not commit[field]})
         artifact = self.store.record_artifact(
             artifact_id=f"verification-{execution_id}",
             task_id=task_id,
@@ -1038,7 +1156,11 @@ class TruthSliceSupervisor:
             git_sha=result.candidate_sha,
             sha256=verification_hash,
             path=str(verification_path),
-            payload={"passed": result.passed, "changed_files": list(result.changed_files)},
+            payload={"passed": result.passed, "changed_files": list(result.changed_files),
+                     **({"suite_summary": summary["details"]} if summary else {}),
+                     "commit_errors": commit_errors,
+                     "failed_checks": [c["name"] for c in result.checks if not c["passed"]],
+                     "failed_tests": [t["test_id"] for t in result.tests if t["status"] != "succeeded"]},
         )
         # The action planned for this candidate is keyed by the commit the worker *reported*. The verifier judges the
         # commit it observes, which differs when the worktree moved after the report: that candidate fails the report
@@ -1066,11 +1188,19 @@ class TruthSliceSupervisor:
             candidate_sha=result.candidate_sha,
             evidence=[self._artifact_evidence(artifact, "test_result")],
         )
-        outcome = self._retry_or_block(
-            task,
-            evidence=[self._artifact_evidence(artifact, "test_result")],
-            reason="deterministic_verification_failed",
-        )
+        failed = artifact["payload"]["failed_checks"]
+        tests = artifact["payload"]["failed_tests"]
+        evidence = [self._artifact_evidence(artifact, "test_result")]
+        durable = self.store.get_task(task_id)
+        remaining = durable["max_retries"] - durable["retry_count"]
+        note = ": " + ", ".join([*failed, *commit_errors, *tests])[:200] if failed or tests else ""
+        metadata = failed and set(failed) <= {"required_commits", "worker_report"}
+        if metadata and remaining == 1 and durable["max_retries"] > 1:
+            outcome = self._block(task, evidence=evidence, reason="report_repair_limit" + note
+                                  + ". Review retry reserved. Correct the commit or report before resuming.")
+        else:
+            outcome = self._retry_or_block(task, evidence=evidence,
+                                           reason="deterministic_verification_failed", block_note=note)
         self.store.finish_action(action["idempotency_key"], details={"outcome": outcome})
         return outcome
 
@@ -1531,6 +1661,12 @@ class TruthSliceSupervisor:
             # A persisted successful invocation will be replayed verbatim on every tick.
             return self._block(task, evidence=[self._artifact_evidence(result_artifact, "execution_result")],
                                reason="invalid_review_findings")
+        scenarios = packet.get("review_request", {}).get("regression_scenarios", [])
+        if scenarios and not any(f["blocking"] for f in findings) and str(normalized.get("provider", "")).startswith("t3-"):
+            paths = self._git(self.repo_path, "ls-tree", "-r", "--name-only", str(candidate)).splitlines()
+            if not _regressions_covered(scenarios, worker_output.summary, paths):
+                return self._block(task, evidence=[self._artifact_evidence(result_artifact, "execution_result")],
+                                   reason="review_missing_regression_evidence: map each prior finding ID to its covering test file")
         implementation_orgs = {
             _org_key(execution["provider_org"])
             for execution in self.store.list_executions(task_id)
@@ -1602,11 +1738,16 @@ class TruthSliceSupervisor:
                 candidate_sha=str(candidate),
                 evidence=[self._artifact_evidence(review_artifact, "review")],
             )
-            outcome = self._retry_or_block(
-                task,
-                evidence=[self._artifact_evidence(review_artifact, "review")],
-                reason="reviewer_rejected",
-            )
+            history = self.store.list_reviews(task_id)
+            blockers = [f for f in findings if f["blocking"]]
+            evidence = [self._artifact_evidence(review_artifact, "review")]
+            note = " ".join(str(blockers[0]["summary"]).split())[:180]
+            stop = self._scope_question(task, history)
+            if stop:
+                outcome = self._block(task, evidence=evidence, reason=f"{stop}: {note}. Narrow scope or revise requirements?")
+            else:
+                outcome = self._retry_or_block(task, evidence=evidence, reason="reviewer_rejected",
+                                               block_note=f": {note}")
             self.store.finish_action(action["idempotency_key"], details={"outcome": outcome})
             return outcome
         verification = self.store.get_artifact(
@@ -1644,6 +1785,42 @@ class TruthSliceSupervisor:
         self._after_transition(TaskState.INTEGRATION)
         return None
 
+    def _scope_question(self, task, history):
+        if len(history) < 2 or history[-2]["verdict"] != "CHANGES_REQUESTED":
+            return None
+
+        def issues(review):
+            return {(str(f["file"]), " ".join(str(f[k]).lower().split()))
+                    for f in review["findings"] if f["blocking"]
+                    for k in ("acceptance_test", "summary") if f.get(k) and
+                    f[k] != "Add a regression test for the reported behavior."}
+
+        if issues(history[-2]) & issues(history[-1]):
+            return "repeated_review_finding"
+
+        def additions(review):
+            stats = self._git(self.repo_path, "diff", "--numstat", task["base_sha"], review["candidate_sha"])
+            return sum(int(n) for line in stats.splitlines() if (n := line.split("\t")[0]).isdigit())
+
+        size = additions(history[-1])
+        if size >= 500 and size >= 2 * max(1, additions(history[0])):
+            return f"scope_growth_{size}_additions"
+        return None
+
+    def _handoff_problem(self, task, durable):
+        submission = durable["contract"].get("execution_api")
+        if submission is None:
+            return None
+        mode = submission.get("publication")
+        pr = self._pull_request_mode(task["project_id"])
+        if (pr and mode not in ("pull_request", "none")) or (mode == "pull_request" and not pr):
+            return "publication_not_authorized: confirm PR permission and project mode or keep local"
+        if pr or mode == "none":
+            tests = self._verification_task(task)["required_tests"]
+            policy = self.verifier._project_policy(task)
+            return suites.eligibility(tests, policy.policy if policy else None, require_policy=pr)
+        return None
+
     def _pull_request_mode(self, project_id: str | None) -> bool:
         if self.integration_mode is not None:
             return self.integration_mode is IntegrationMode.PULL_REQUEST
@@ -1659,17 +1836,22 @@ class TruthSliceSupervisor:
         if self.offline_candidate is not None:
             return self._block(task, evidence=evidence, reason="pull_request_requires_online_execution")
         reviews = self.store.list_reviews(task_id)
-        if not reviews or reviews[-1]["candidate_sha"] != candidate:
+        implementation = self._latest_execution(task_id, roles={"implement", "revise"})
+        executed = {e["id"] for e in self.store.list_executions(task_id)
+                    if e["task_attempt_id"] == implementation["task_attempt_id"] and e["role"] == "review" and e["status"] == "succeeded"}
+        if (not reviews or reviews[-1]["candidate_sha"] != candidate or reviews[-1]["execution_id"] not in executed
+                or reviews[-1]["verdict"] != "APPROVED"):
             return self._block(task, evidence=evidence, reason="pull_request_candidate_not_reviewed")
 
         execution_id = f"integrate-{task_id}-{candidate[:12]}"
-        token = CancellationToken()
+        token = self._stage_token(task_id)
         self.store.acquire_integration_lock(task_id, execution_id)
         self._register_token(execution_id, token)
 
         def active() -> bool:
             return (
-                not token.cancelled
+                self._stage_current(task_id)
+                and not token.cancelled
                 and self.store.get_control_mode()["mode"] == "RUNNING"
                 and self.store.get_task(task_id)["state"] == "INTEGRATION"
                 and not self.store.is_task_paused(task_id)
@@ -1689,6 +1871,15 @@ class TruthSliceSupervisor:
                 return interrupted()
             if not tests or any(test["status"] != "succeeded" for test in tests):
                 return self._retry_or_block(task, evidence=evidence, reason="integration_failed")
+            summary = suites.gate(task["required_tests"], tests)
+            # A publication retry reuses the same test results. Keep a separate proof for this writer,
+            # even when another attempt produced the same candidate SHA.
+            key = f"integration-suite-{implementation['task_attempt_id']}"
+            path, digest = self._write_json_immutable(self._task_artifacts(task_id) / key / "summary.json", summary)
+            self.store.record_artifact(artifact_id=key, task_id=task_id, kind="test_result", stage="integration",
+                                       git_sha=candidate, path=str(path), sha256=digest, payload=summary)
+            if not summary["passed"]:
+                return self._block(task, evidence=evidence, reason="verification_unavailable: no exercised integration suite")
             try:
                 pr = publish(
                     self.repo_path, task, candidate=candidate, previous=self.store.get_pull_request(task_id),
@@ -1698,8 +1889,10 @@ class TruthSliceSupervisor:
                 if not active():
                     return interrupted()
                 return self._block(task, evidence=evidence, reason=f"{PULL_REQUEST_FAILURE_PREFIX}{error}")
-            if pr is None or not active():
+            if pr is None:
                 return interrupted()
+            # A returned PR is already externally visible. Commit its verified evidence
+            # even if a concurrent stop suppresses the final DONE transition.
             result = self.store.transition_task(
                 task_id, TaskState.DONE, evidence=evidence, unless_stopped=True, pull_request=pr,
                 reason="pull request published",
@@ -1714,6 +1907,13 @@ class TruthSliceSupervisor:
 
     def _integrate(self, task: Mapping[str, Any]) -> str | None:
         task = self._verification_task(task)
+        durable = self.store.get_task(task["task_id"])
+        if durable["contract"].get("execution_api", {}).get("publication") == "none":
+            candidate = self._latest_execution(task["task_id"], roles={"implement", "revise"})["output_sha"]
+            return self._block(task, evidence=[self._commit_evidence("candidate", candidate)],
+                               reason="review_complete_without_publication")
+        if problem := self._handoff_problem(task, durable):
+            return self._block(task, evidence=[self._commit_evidence("base", task["base_sha"])], reason=problem)
         if self._pull_request_mode(task["project_id"]):
             return self._publish_pull_request(task)
         if self.offline_candidate is not None:
@@ -1737,7 +1937,7 @@ class TruthSliceSupervisor:
             details={"previous_default_sha": current_default, "execution_id": execution_id},
         )
         expected_default = str(action["details"].get("previous_default_sha", current_default))
-        token = CancellationToken()
+        token = self._stage_token(task_id)
         self._register_token(execution_id, token)
         try:
             result = self.integrator.integrate(
@@ -1749,7 +1949,7 @@ class TruthSliceSupervisor:
             )
         finally:
             self._unregister_token(execution_id)
-        if self.store.get_task(task_id)["state"] == TaskState.CANCELLED.value:
+        if not self._stage_current(task_id):
             return "STOP_ALL"
         integration_artifact = self.store.record_artifact(
             artifact_id=f"integration-result-{task_id}-{candidate[:12]}",
@@ -2918,7 +3118,10 @@ class TruthSliceSupervisor:
             )
             token = CancellationToken()
             self._register_token(execution_id, token)
+            timer = None
             try:
+                timer = self._admit_provider(task_id, role, prepared.invocation_id,
+                                             prepared.selected_target.billing_mode.value, token)
                 if token.cancelled:
                     raise ClaimUnavailableError('provider dispatch stopped')
                 if self.offline_candidate is not None and role in {'implement', 'revise'}:
@@ -2934,6 +3137,8 @@ class TruthSliceSupervisor:
                     cancellation=token,
                 )
             finally:
+                if timer:
+                    timer.cancel()
                 self._unregister_token(execution_id)
             raw = invoked.provider_result
             normalized, result_artifact = self._persist_configured_result(
@@ -3638,11 +3843,17 @@ class TruthSliceSupervisor:
             else:
                 token = CancellationToken()
                 self._register_token(request.worker.execution_id, token)
+                timer = None
                 try:
+                    if self.budget_guard is not None:
+                        timer = self._admit_provider(task_id, request.worker.role, request.invocation_id,
+                                                     self.gateway.billing_mode(request.provider_name), token)
                     if token.cancelled:
                         raise ClaimUnavailableError('provider dispatch stopped')
                     raw = self.gateway.invoke(request, token)
                 finally:
+                    if timer:
+                        timer.cancel()
                     self._unregister_token(request.worker.execution_id)
             output = raw.worker_output
             normalized = self._normalized_payload(task, request, raw, output)

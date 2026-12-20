@@ -47,6 +47,7 @@ TOKEN_ENV = "ORCHID_API_TOKEN"
 TOKEN_FILE_ENV = "ORCHID_API_TOKEN_FILE"
 MIN_TOKEN_LENGTH = 16
 MAX_BODY_BYTES = 1024 * 1024
+_MAX_JSON_DEPTH = 128
 DEFAULT_PORT = 8765
 MAX_TOKEN_FILE_BYTES = 4096
 MAX_HANDLERS = 32  # concurrent request threads; further connections get 503 overloaded
@@ -191,6 +192,8 @@ class ExecutionApiServer(ThreadingHTTPServer):
         # Called after intake was written (a submission or an action), e.g. ``SupervisorLoop.wake`` so the loop
         # reconciles it now instead of after its idle interval.
         self.on_intake = on_intake
+        self.loop: Any | None = None
+        self.contracts = service.capabilities_document()["contracts"]
         self._token_digest = _digest(token)
         # Held only while a response document is computed, never across a socket read or write.
         self.lock = threading.Lock()
@@ -263,6 +266,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._read_deadline = self._write_deadline = time.monotonic() + READ_DEADLINE + WRITE_DEADLINE
 
     def handle_one_request(self) -> None:
+        self._body_read = False
         now = time.monotonic()
         self._read_deadline = now + READ_DEADLINE
         self._write_deadline = now + READ_DEADLINE + WRITE_DEADLINE
@@ -296,6 +300,13 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        # An early refusal can leave the POST body in the input buffer. The next
+        # request must start on a new connection, and the client needs to know.
+        if not self.close_connection and not self._body_read:
+            lengths = self.headers.get_all("Content-Length", ())
+            self.close_connection = "Transfer-Encoding" in self.headers or any(s.strip() != "0" for s in lengths)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         for name, value in (headers or {}).items():
             self.send_header(name, value)
         self.end_headers()
@@ -319,6 +330,7 @@ class _Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").strip()
         name = host.rsplit(":", 1)[0] if not host.startswith("[") else host[1:].split("]", 1)[0]
         if name not in {"localhost", "127.0.0.1", "::1"} and not _is_loopback_ip(name):
+            self.close_connection = True
             self._error(403, "forbidden_host", "the Host header must be a loopback name")
             return False
         header = self.headers.get("Authorization") or ""
@@ -326,6 +338,7 @@ class _Handler(BaseHTTPRequestHandler):
         # Always run the comparison, so a missing or malformed header costs the same as a wrong token.
         valid = self.server.token_ok(presented.strip() if scheme.lower() == "bearer" else "")
         if not valid or scheme.lower() != "bearer" or not presented.strip():
+            self.close_connection = True
             self._error(401, "unauthorized", "a valid bearer token is required",
                         headers={"WWW-Authenticate": 'Bearer realm="orchid"'})
             return False
@@ -349,6 +362,8 @@ class _Handler(BaseHTTPRequestHandler):
         if len(data) != length:
             self.close_connection = True
             raise _HttpError(400, "invalid_request", "request body is shorter than Content-Length")
+        self._body_read = True
+        _check_json_depth(data)
         try:
             document = json.loads(data.decode("utf-8"), parse_constant=_reject_constant, parse_float=_parse_float)
         except UnicodeDecodeError:
@@ -368,7 +383,6 @@ class _Handler(BaseHTTPRequestHandler):
     def _handle(self, method: str) -> None:
         try:
             if not self._authorized():
-                self.close_connection = True
                 return
             try:
                 parts = urlsplit(self.path)
@@ -383,6 +397,10 @@ class _Handler(BaseHTTPRequestHandler):
             if route is False:
                 self._error(405, "method_not_allowed", f"{method} is not allowed on {path}")
                 return
+            pin = self.headers.get("X-Orchid-Contracts")
+            if pin is not None and pin != self.server.contracts["execution"] + "." + self.server.contracts["plan"]:
+                self.close_connection = True
+                raise _HttpError(409, "incompatible_contract", "The loaded execution and plan contracts changed")
             route(query)
         except _HttpError as error:
             self._error(error.status, error.code, error.message)
@@ -400,12 +418,18 @@ class _Handler(BaseHTTPRequestHandler):
             self._error(500, "internal_error", "internal error")
 
     def _route(self, method: str, path: str) -> Any:
+        if path == "/v1/preflight":
+            return self._preflight if method == "POST" else False
+        if path == "/v1/task-receipts":
+            return self._lookup_task if method == "POST" else False
         if path == "/v1/tasks":
             return self._post_tasks if method == "POST" else False
         if path == "/v1/events":
             return self._get_events if method == "GET" else False
         if path == "/v1/worker-settings" and getattr(self.server, "worker_settings", None):
             return {"GET": self._get_settings, "POST": self._post_settings}.get(method, False)
+        if path == "/v1/capabilities":
+            return self._get_capabilities if method == "GET" else False
         if path == "/v1/capacity":
             return self._get_capacity if method == "GET" else False
         if path == "/v1/plans":
@@ -421,7 +445,7 @@ class _Handler(BaseHTTPRequestHandler):
             return (lambda query: self._post_action(match.group(1))) if method == "POST" else False
         match = _TASK_PATH.match(path)
         if match:
-            return (lambda query: self._get_task(match.group(1))) if method == "GET" else False
+            return (lambda query: self._get_task(match.group(1), history=_one(query, "include") == "history")) if method == "GET" else False
         return None
 
     def do_GET(self) -> None:  # noqa: N802
@@ -447,6 +471,11 @@ class _Handler(BaseHTTPRequestHandler):
 
     # -- endpoints --------------------------------------------------------------------------
 
+    def _lookup_task(self, query: dict[str, list[str]]) -> None:
+        # Reconcile an uncertain write even after a local Stop. Never create, fetch a mirror or wake the loop.
+        task = service.receipt(self.server.ctx, self._read_json())
+        self._send(200, task)
+
     def _post_tasks(self, query: dict[str, list[str]]) -> None:
         document = self._read_json()
         with self.server.submit_lock:  # mirror fetches serialize; the store makes intake itself atomic
@@ -454,9 +483,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.server.intake_written()
         self._send(201 if created else 200, task, {"Location": f"/v1/tasks/{task['task_id']}"})
 
-    def _get_task(self, task_id: str) -> None:
+    def _get_task(self, task_id: str, *, history: bool = False) -> None:
         with self.server.lock:
-            document = service.task_document(self.server.ctx, task_id)
+            document = service.task_document(self.server.ctx, task_id, history=history)
         self._send(200, document)
 
     def _post_action(self, task_id: str) -> None:
@@ -536,9 +565,19 @@ class _Handler(BaseHTTPRequestHandler):
             raise _HttpError(503, "settings_unavailable", "Worker settings are unavailable") from None
         self._send(200, {"schema_version": service.schema.SCHEMA_VERSION, **result})
 
+    def _preflight(self, query: dict[str, list[str]]) -> None:
+        self._send(200, service.preflight(self.server.ctx, self._read_json(), loop=self.server.loop))
+
+    def _get_capabilities(self, query: dict[str, list[str]]) -> None:
+        loop = self.server.loop
+        self._send(200, service.capabilities_document(
+            planner=loop is not None and loop.planner_for is not None,
+            dispatch=loop is not None and loop.running() and self.server.ctx.store.get_control_mode()["mode"] == "RUNNING",
+        ))
+
     def _get_capacity(self, query: dict[str, list[str]]) -> None:
         with self.server.lock:
-            document = service.capacity_document(self.server.ctx, slots_total=self.server.slots_total)
+            document = service.capacity_document(self.server.ctx, slots_total=self.server.slots_total, loop=self.server.loop)
         self._send(200, document)
 
 
@@ -577,6 +616,28 @@ class _DeadlineWriter(io.RawIOBase):
         handler.connection.settimeout(min(handler.timeout, remaining))
         handler.connection.sendall(data)
         return len(data)
+
+
+def _check_json_depth(data: bytes) -> None:
+    """Bound container nesting before decoding, independent of Python's recursion limit."""
+    if data.count(b"[") + data.count(b"{") <= _MAX_JSON_DEPTH:
+        return
+    depth = 0
+    quoted = escaped = False
+    for byte in data:
+        if escaped:
+            escaped = False
+        elif quoted and byte == ord("\\"):
+            escaped = True
+        elif byte == ord('"'):
+            quoted = not quoted
+        elif not quoted:
+            if byte in b"[{":
+                depth += 1
+                if depth > _MAX_JSON_DEPTH:
+                    raise _HttpError(400, "invalid_json", "request body is not valid JSON: nested too deeply")
+            elif byte in b"]}":
+                depth -= 1
 
 
 def _reject_constant(name: str) -> Any:

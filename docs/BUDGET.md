@@ -1,44 +1,30 @@
-# Per-task and per-day dollar budgets
+# Task, plan and daily budgets
 
-Roadmap Phase 2 ("per-task budget"), `PLATFORM_ROADMAP.md` 3.2, 7.4 and decision 12 (no auto-spend). The execution API
-contract is **unchanged**: `budget.usd` already existed in the submission, and `reason_code` is an open string.
+Budget policy is applied on each supervisor pass. The final decision uses the selected provider for the invocation, including a fallback. The code lives in [BudgetGuard](../src/policy/budget.py), [the reservation transaction](../src/state/store.py) and [the supervisor](../src/supervisor/supervisor.py).
 
-## The limit
+## Limits and meaning of zero
 
-* **Per task:** the submission's `budget.usd`, capped by the project's standing policy `budget.max_usd_per_task`
-  (`0` there means no cap, the default). The lower one applies. A submission with neither has no dollar limit (today's
-  behaviour). An explicit `budget.usd: 0` is a real limit: no paid spend.
-* **Per day (optional):** policy `budget.max_usd_per_day` caps what *all tasks of the project* spend in one UTC day;
-  it resets at midnight UTC. `0` = off.
+| Setting | Meaning |
+|---|---|
+| Submission `budget.usd` | Explicit zero disallows paid calls. Omitting it leaves this part of the task ceiling unset. |
+| Project `budget.max_usd_per_task` | A positive value caps each task. The stricter applicable task ceiling wins. Zero disables this policy cap. |
+| Project `budget.max_usd_per_day` | Project-wide UTC day ceiling. Zero disables this policy cap. |
+| Plan submission `max_total_usd` | One ceiling across children. Explicit zero disallows paid calls. Each child still has its individual limits. |
+| Submission `budget.wall_clock_seconds` | One clock beginning with the first durable attempt. Retries, time waiting, restarts and later feedback revisions consume this allowance. |
+| Submission `budget.attempts` | Attempts allowed for the current revision. The API exposes lifetime attempts separately. |
 
-The policy is read when each supervisor is built (level-triggered), so `orchidctl policy set` applies from the next pass.
+## Before a provider invocation
 
-## The ledger
+1. A precheck can stop work at an exhausted cap. An estimate may rule out a call. It cannot authorize spending.
+2. A selected subscription or offline route can run without a paid reservation, subject to the other applicable checks. An unknown billing mode blocks dispatch.
+3. A paid API route needs a positive provider-enforced upper bound and a task ceiling. A plan child also needs the plan ceiling. **No current production adapter supplies that bound.** Setting the dollar limit higher will not enable such a route.
+4. The reservation path checks reported costs and outstanding reservations for the task, project day and plan inside one SQLite write transaction. Duplicate invocation IDs and bounds exceeding any applicable allowance are refused. An unreported reservation stays held across restart and UTC rollover.
+5. A matching cost report settles the reservation. Recorded costs remain in the event log. Unreported amounts must be treated as unknown, including when assessing benchmark costs. An unreported reservation needs reconciliation before its allowance can be reused.
 
-There is no separate counter. Spend is the sum of the `cost_recorded` events in the durable, append-only event log
-(`StateStore.reported_spend_usd`): one per invocation, deduplicated, written in the same transaction as the hashed result
-and re-announced by recovery if a crash lost it. Nothing is cached, so a restart changes nothing. **Only a dollar figure a
-provider reported is counted.** A plan- or subscription-billed provider reports none, adds nothing and is never stopped by a
-dollar budget.
+An exhausted limit blocks the task. The owner can inspect `budget_status` on the task document and the reason on the event. A retry repeats admission with the current policy. A new submission is required to change a fixed contract. No automatic increase is made.
 
-## Enforcement
+## Wall time and cancellation
 
-`policy.BudgetGuard.check` runs at the top of each supervisor step that can make a paid call (`READY`, `RUNNING`,
-`REVIEW`), so it runs before every dispatch and after every step that reported a cost:
+The clock is checked before dispatch and around verification and publication. The supervisor requests cancellation of cooperative work at expiry and checks again before the next effect. A deadline cannot recall a request already accepted externally. Reconcile any observed PR or provider result before retrying. The task's `budget_status.usd` is the submitted ceiling. It does not express a remaining balance across all policies. No aggregate token cap or billing statement is provided here.
 
-* **With an estimate** (an optional `estimate(task, role)` that a provider can supply; none does yet): refuse when
-  `spent + estimate > limit`.
-* **Without one:** refuse once `spent > 0 and spent >= limit`, i.e. check after each step.
-
-A refusal moves the task to `BLOCKED` with the reason `budget_exhausted: ... (task budget | day budget)` through the normal
-transition table (`BLOCK_TASK` action, evidence, event). `/v1/events` reports it as `blocked` with
-`reason_code: "budget_cap"` (the code the contract's `budget` definition names). A budget is never raised automatically:
-an owner `retry` re-checks and blocks again until the limit is raised (a new submission revision) or, for the daily cap, the
-day rolls over. The API only writes intake; the guard runs in the reconciler's supervisor.
-
-## Not done
-
-* The cost event does not record the billing mode, so a *subscription* provider that reports notional dollars counts
-  against the budget; today none of the shipped routes does.
-* No provider supplies a pre-call estimate yet, so enforcement is after each step (one call can overshoot).
-* `GET /v1/capacity` still omits `budget`; token and wall-clock budgets are not enforced.
+The [reservation migration](../migrations/0012_budget_reservations.sql) is additive. Use a consistent database backup before upgrading. Keep pending rows with their event log during recovery. See [the budget regressions](../tests/orchidctl/test_budget.py) and [migration rehearsal](../tests/state/test_workday_migration.py).

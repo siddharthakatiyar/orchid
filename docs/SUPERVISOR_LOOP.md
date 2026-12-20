@@ -17,7 +17,11 @@ without changing any (a global `STOP_ALL`, a revision waiting on a remote worker
 and an identical outcome is not logged again. An accepted API submission or action (`cancel`, `retry`, `revise`, ...)
 wakes the loop at once; intake written by another process (`orchidctl cancel`) is seen at the next pass.
 
-1. Reads `list_tasks()` and picks a task when it has work:
+Task and reconciler faults are saved with their retry time. Three repeats of a task fault produce one `drive_stalled` incident.
+The loop restores backoff on restart. A pending cancellation bypasses that delay. A different task remains eligible.
+See [drive health](../migrations/0011_drive_health.sql) and the [capacity projection](EXECUTION_API.md#capacity).
+
+1. Reads the indexed `drive_candidates` result. A task is eligible when it has work.
    - it is in `DRAFT`, `READY`, `RUNNING`, `SELF_TEST`, `REVIEW` or `INTEGRATION` and is **not paused**, or
    - it has a **pending cancellation** (also when paused, as the supervisor honours cancel while paused), or
    - it is not paused and has a **pending revision** (`DONE` / `BLOCKED` / `ESCALATED` → `READY`), or
@@ -157,7 +161,7 @@ service, and that choice belongs to the embedding host. A host passes its own `o
 
 - **One task at a time.** The supervisor takes a single-writer `flock` per database file for the duration of `run`, so
   concurrency is 1 by construction; a second `SupervisorLoop` or `orchid-truth-slice-demo` on the same database gets
-  `SupervisorAlreadyRunning` and the loop backs off. `--slots` still only reports capacity. Per-task parallelism needs a
+  `SupervisorAlreadyRunning` and the loop backs off. `--slots` describes configuration. The dispatch snapshot reports at most one free slot. Per-task parallelism needs a
   per-task lease instead of a per-database one, plus process isolation: a design decision deferred, not hacked in.
 - **One host, one process.** No multi-host lease, no leader election.
 - **A long task delays others, including their cancels**, until it reaches a stage boundary or a stop state.

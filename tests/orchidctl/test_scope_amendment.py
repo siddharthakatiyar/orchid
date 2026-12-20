@@ -251,11 +251,19 @@ def test_an_owner_approval_widens_the_scope_and_the_task_continues(rig: Rig) -> 
     assert LIB in ask["payload"]["summary"] and "the helper moved" in ask["payload"]["summary"]
     assert runner.pending() == [] and runner.tick() == 0  # nothing to drive until the owner answers
 
+    current = service.task_document(rig.ctx, TASK)
+    assert_valid(current, "task")
+    change = current["scope_amendment"]
+    assert change["gate"] == gate and change["paths"] == [LIB] and change["reason"] == "the helper moved"
+    assert change["original"] == rig.submission()["task"]["owned_files"] and change["decision"] is None
     receipt = decision(rig.ctx, gate, "approve", reason="fine by me")
+    queued = service.task_document(rig.ctx, TASK)["scope_amendment"]
+    assert queued["status"] == "pending" and queued["decision"] == "approve"
     assert receipt["accepted"] and receipt["status"] == "pending" and receipt["state"] == "SELF_TEST"
     assert rig.ctx.store.approved_amendment_paths(TASK) == []  # intake only: the API did not widen anything
     assert runner.tick() == 1
     assert state(rig.ctx)["state"] == "DONE" and LIB in integrated(rig)
+    assert service.task_document(rig.ctx, TASK)["scope_amendment"]["status"] == "approved"
     approved = events(rig.ctx, "scope_amendment_approved")[0]["payload"]
     assert approved["decided_by"] == {"kind": "owner", "rule": "owner"} and approved["decision_reason"] == "fine by me"
     assert rig.ctx.store.approved_amendment_paths(TASK) == [LIB]
@@ -321,6 +329,15 @@ def test_a_restart_while_the_owner_has_not_answered_keeps_one_pending_amendment(
     assert [e["payload"]["amendment_id"] for e in events(restarted_again, "scope_amendment_approved")] == [1]
 
 
+def _resume_after_crash(runner: SupervisorLoop) -> SupervisorLoop:
+    # The owner gate has resolved. The persisted drive failure must still defer work after a restart.
+    assert runner.pending() == []
+    clock = runner.clock
+    runner.clock = lambda: clock() + 300
+    assert [task["id"] for task in runner.pending()] == [TASK]
+    return runner
+
+
 def test_a_crash_between_the_decision_and_the_gate_resumes_without_a_second_amendment(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -340,7 +357,7 @@ def test_a_crash_between_the_decision_and_the_gate_resumes_without_a_second_amen
     monkeypatch.undo()
 
     survivor = service.open_context(rig.root)
-    assert loop(rig, survivor).tick() == 1 and state(survivor)["state"] == "DONE"
+    assert _resume_after_crash(loop(rig, survivor)).tick() == 1 and state(survivor)["state"] == "DONE"
     assert len(survivor.store.list_scope_amendments(TASK)) == 1
     assert [e["type"] for e in events(survivor) if e["type"].startswith("scope_amendment")] == [
         "scope_amendment_requested", "scope_amendment_approved"]
@@ -361,7 +378,7 @@ def test_a_crash_after_a_denial_is_recorded_still_blocks_once(rig: Rig, monkeypa
     loop(rig).tick()
     monkeypatch.undo()
     survivor = service.open_context(rig.root)
-    assert loop(rig, survivor).tick() == 1 and state(survivor)["state"] == "BLOCKED"
+    assert _resume_after_crash(loop(rig, survivor)).tick() == 1 and state(survivor)["state"] == "BLOCKED"
     assert len(events(survivor, "scope_amendment_denied")) == 1
     blocks = [a for a in survivor.store.list_actions(TASK) if a["kind"] == "BLOCK_TASK"]
     assert len(blocks) == 1 and blocks[0]["status"] == "applied"
@@ -1097,7 +1114,7 @@ def test_a_later_attempt_is_not_mistaken_for_one_waiting_on_an_earlier_gate(rig:
     rig.options = base
     fresh = service.open_context(rig.root)
     runner = loop(rig, fresh)
-    assert [task["id"] for task in runner.pending()] == [TASK]  # work, not "waiting for the owner"
+    _resume_after_crash(runner)
     assert runner.tick() == 1 and state(fresh)["state"] == "DONE"
 
 

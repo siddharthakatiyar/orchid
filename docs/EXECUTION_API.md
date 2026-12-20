@@ -40,6 +40,8 @@ curl -H "Authorization: Bearer $(cat ~/.orchid-api-token)" http://127.0.0.1:8765
 - **No TLS, no scopes, one token.** Loopback plus one token is the Phase 1–2 model; per-principal scopes and TLS
   belong to the hosted phases.
 - Request bodies are limited to 1 MiB and need a single ASCII-decimal `Content-Length` (chunked is refused with 411).
+  If a request is rejected before its body is read, the response includes `Connection: close`. Reconnect before the next request.
+  JSON objects and arrays may nest up to 128 levels. Deeper bodies return `400 invalid_json` on every supported Python version.
   Errors never include tracebacks, and repository credentials are redacted from messages. An unexpected failure is a
   generic `500 internal_error` ("internal error"): the exception text is never sent to the client.
 - **Bounded resources.** At most 32 requests run concurrently; further connections get `503 overloaded`
@@ -52,8 +54,11 @@ curl -H "Authorization: Bearer $(cat ~/.orchid-api-token)" http://127.0.0.1:8765
 
 | Request | Success | Document |
 | --- | --- | --- |
+| `GET /v1/capabilities` | `200` | `capabilities` with both loaded contract digests, features, dispatch and planner flags |
+| `POST /v1/preflight` | `200` for a valid check | `preflight` with project, base, integration mode, billing and blockers |
+| `POST /v1/task-receipts` | `200` exact canonical submission, `404` absent, `409` different contract | `task` on a match |
 | `POST /v1/tasks` | `201` created, `200` replay of an identical submission | `task` (+ `Location`) |
-| `GET /v1/tasks/{id}` | `200` | `task` |
+| `GET /v1/tasks/{id}[?include=history]` | `200` | `task` with optional attempt history |
 | `POST /v1/tasks/{id}/actions` | `200` accepted; `409` refused by the transition table | `action_result` |
 | `GET /v1/events?since=<cursor>[&task_id=<id>][&limit=<n>]` | `200` | `event_page` |
 | `GET /v1/events?since=<cursor>&plan_id=<id>` or `&include=plans` | `200` | `plan_event_page` ([PLANNER.md](PLANNER.md)) |
@@ -79,6 +84,18 @@ string (all `400`). **One explicit exception:** an action the engine *refuses* (
 | 501 | `not_implemented`, `method_not_implemented` |
 | 502 | `fetch_failed`, `mirror_failed` |
 | 500 | `internal_error`, `state_unusable` and other root failures |
+
+### Pairing and preflight
+
+Clients can supply `X-Orchid-Contracts` as the value of `contracts.execution`, a dot and `contracts.plan` from a compatible manifest. A mismatched header fails with `409 incompatible_contract` before route execution. The HTTP check is optional for legacy callers. Friday pins the pair on task and plan writes and keeps cancellation available independently.
+
+A `project_check` can preview the repository, base, test commands and publication policy before sharing a task description. Check the complete submission again after confirmation. Treat a nonempty `blockers` list as a refusal to proceed. A planner flag indicates process configuration. The specific project must also have a planner for generated plans. A manually supplied draft has its own validation path. A preflight does not reserve a worker or a dollar allowance.
+
+After a lost submit response look up the exact original `task_submission` via `POST /v1/task-receipts`. This only compares the canonical document. It cannot create work. Replay task-filtered history after binding the returned ID. A page with no public events can still advance the cursor.
+
+### Attempt evidence
+
+The current `candidate`, `candidate_status` and `gates` describe the current output. A missing candidate cannot inherit an older green result. Display `last_verified` separately. With `include=history`, join gates to their own attempt and head. `allowance` separates revision attempts, lifetime attempts, feedback revision and remaining retries. A revision resets the attempt allowance, while the task [wall clock and dollar limits](BUDGET.md) continue. A pending `scope_amendment` includes the paths and candidate for the specific approval. A `drive_incident` describes a persistent supervisor fault.
 
 ### Submit and idempotency
 
@@ -125,9 +142,8 @@ The request is an `action_request` (`idempotency_key`, `action`, plus `gate`/`de
 
 A `501` changes nothing. `cancel`, `revise`, `retry`, `pause`, `resume` and `approve` use an **action idempotency ledger**
 (`api_action_ledger`, migration 0005), keyed by `(task, idempotency_key)` and the digest of the request: a replay of the
-same body returns the stored `action_result` and writes nothing (no new event, no second revision); the same key with a
-different body is `409 idempotency_conflict`. Only accepted outcomes are recorded, so a refused `revise` can be retried
-under the same key once the task reaches a revisable state.
+same body writes no second event or revision. The receipt can advance from `pending` to `applied` or `refused`.
+Changing the body under a recorded key gives `409 idempotency_conflict`. A withdrawal can permanently refuse a delayed revision under its original key.
 
 ### Approve (scope amendments)
 
@@ -158,11 +174,15 @@ state.**
   is paused): in one transaction it takes the task to `CANCELLED` through the transition table (a `task_transitioned`
   event by `supervisor`) and marks the row `applied`, or, if the table has no edge from the task's state by then
   (it reached `DONE` first), marks it `refused` with the reason and appends a `cancel_refused` event.
-  A cancel is therefore applied at the next stage boundary, not in the middle of a provider call or test run.
+  Cooperative test cancellation can interrupt a long check. The supervisor also checks cancellation and elapsed time
+  before push or PR creation. A completed external effect can remain visible even if the task is subsequently cancelled.
 - Replaying the same key returns the recorded `event_sequence` and the intake's current `status`
   (`pending`, `applied` or `refused`) with the current task `state`; poll the task or the events for the outcome.
   The same key with a different `reason` is `409 idempotency_conflict`.
-- A task that is already `CANCELLED` is `accepted: true`, `status: "applied"`, `already cancelled`. A `DONE` task has no
+- For a pending or in-flight feedback request use `cancel` with `revision_key` set to that revision's idempotency key.
+  Withdrawal can arrive before the revision. A matching late revision is then refused, leaving the prior result intact.
+  Check the current receipt before treating the revision as stopped. This does not revoke an unrelated newer revision.
+- For a plain cancellation, a task that is already `CANCELLED` is `accepted: true`, `status: "applied"`, `already cancelled`. A `DONE` task has no
   edge to `CANCELLED` and is refused at intake (`accepted: false`, `status: "refused"`, `409`, not recorded).
 - Events: `state_changed` with reason `cancel requested` / `cancel refused: …`, and the cancellation itself as
   `state_changed` `X` → `CANCELLED`.
@@ -246,6 +266,18 @@ Plans ([PLANNER.md](PLANNER.md)) add no event type to this feed: a plan's `plan_
 
 ### Pull request integration
 
+An API task or plan must explicitly include `"publication": "pull_request"` to authorize publishing.
+The supervisor checks the immutable submission and project policy before dispatch and again before
+integration. Omitting permission blocks publication, including retries of older tasks. The value
+`none` allows a verified candidate but stops before any integration or publication. The remote task
+remains BLOCKED with reason `review_complete_without_publication`. Retrying cannot widen its permission. Plan children
+inherit the approved plan's ceiling. An approved project must authorize a behavioral test command.
+Each required suite needs evidence of a passing test in both candidate and integration results. Formatting,
+syntax checks, collection, skips and expected failures alone cannot satisfy this check. For Go tests the
+verifier requests verbose output through `GOFLAGS` while preserving the authorized command. A package
+can report `ok` even when every test skipped. The verifier counts individual leaf results from verbose
+or JSON output. A policy that suppresses per-test output cannot produce this evidence.
+
 Set `"integration_mode": "pull_request"` in the repository's existing [standing policy](POLICY.md)
 with `orchidctl policy set --project <project-id> <policy.json>`. Use the submission's `project_id`.
 For supervisors using the control-plane YAML, set `projects.entries.<project-id>.integration_mode: pull_request`.
@@ -287,7 +319,10 @@ plain test runner reruns; the sandboxed `contained_tests` path does not yet.
 
 ### Capacity
 
-`workers` reports `--slots` and the number of `RUNNING` tasks. `providers` is the live availability tracker
+`workers.slots_total` reports the configured `--slots`. The loop drives one task at a time. `slots_free` is at most one
+and requires an idle dispatcher and no running work. Inspect `dispatch` for stage, heartbeat, queue age, provider waits
+and the earliest known probe. A server without a running loop cannot claim immediate capacity. `reconcilers` can include
+incidents in plan or wait processing. `providers` is the live availability tracker
 ([PROVIDER_AVAILABILITY.md](PROVIDER_AVAILABILITY.md)) mapped to the seven contract states: `available` → `READY`,
 `rate_limit` → `THROTTLED`, `usage_window` → `COOLDOWN`, `credits_exhausted` → `CREDITS_EXHAUSTED`, an `unknown` row
 with a probe time → `CIRCUIT_OPEN`. The tracker keys rows by provider and account, so `key.engine` is the fixed value

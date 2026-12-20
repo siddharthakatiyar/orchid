@@ -122,17 +122,17 @@ def test_symlink_to_a_private_persistent_directory_is_accepted_and_checked_at_th
 def test_temporary_and_memory_backed_roots_are_refused_unless_allowed(tmp_path, monkeypatch) -> None:
     root = tmp_path / "root"
     root.mkdir(mode=0o700)
-    monkeypatch.setattr(durable, "_filesystem_type", lambda path: "tmpfs")
+    with monkeypatch.context() as filesystem:
+        filesystem.setattr(durable, "_is_ephemeral", lambda path: False)
+        filesystem.setattr(durable, "_filesystem_type", lambda path: "tmpfs")
+        with pytest.raises(RootError) as caught:
+            check_root(root)
+        assert caught.value.code == "root_ephemeral" and "tmpfs" in str(caught.value)
+        assert check_root(root, allow_ephemeral=True).path == root
+    monkeypatch.setattr(durable, "_is_ephemeral", lambda path: path == root.resolve())
     with pytest.raises(RootError) as caught:
-        check_root(root)
-    assert caught.value.code == "root_ephemeral" and "tmpfs" in str(caught.value)
-    assert check_root(root, allow_ephemeral=True).path == root
-    monkeypatch.undo()
-    with pytest.raises(RootError) as caught:  # pytest's tmp_path is under a temporary directory
-        check_root(root, create=False) if str(root.resolve()).startswith(durable.EPHEMERAL_PREFIXES) else check_root(
-            "/tmp/orchid-never-created"
-        )
-    assert caught.value.code in {"root_ephemeral", "root_missing"}
+        check_root(root, create=False)
+    assert caught.value.code == "root_ephemeral" and "temporary directory" in str(caught.value)
 
 
 def test_writable_ancestor_without_sticky_bit_is_refused(tmp_path, monkeypatch) -> None:

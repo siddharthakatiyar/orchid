@@ -94,6 +94,15 @@ class ProviderGateway:
     def __init__(self, registry: ProviderRegistry) -> None:
         self._registry = registry
 
+    def billing_mode(self, provider_name: str) -> str:
+        """Read the registered adapter's route before launch. A missing report is never billing evidence."""
+        from .mock import DeterministicMockProvider
+        adapter = self._registry.get(provider_name)
+        if isinstance(adapter, DeterministicMockProvider):
+            return "offline"
+        mode = getattr(getattr(adapter, "selected_target", None), "billing_mode", None)
+        return str(getattr(mode, "value", mode) or "unknown")
+
     def identity(self, provider_name: str) -> AdapterIdentity | None:
         """Return the registered identity without invoking or preflighting a provider."""
 

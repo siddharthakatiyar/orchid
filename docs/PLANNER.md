@@ -184,7 +184,14 @@ execution-api.v1 `event`.
 
 **`plan_submission`**: `{schema_version, kind: "plan_submission", correlation_id, repo: {url, base_ref, base_sha?,
 default_branch?}, objective, owner_notes?, max_nodes?, task_defaults: {risk?, prohibited_files, frozen_interfaces,
-non_goals, required_tests, required_commit, required_report}, provider, budget, draft?, requested_by?}`.
+non_goals, required_tests, required_commit, required_report}, provider, budget, max_total_usd?, publication?, draft?, requested_by?}`.
+
+Check the project and its runner before creating or approving a draft. If the project has no planner, supply a reviewed
+`draft` or split the request. Check `approval_blockers` against the current revision. Dependency edges that require
+a predecessor on the target branch cannot be fulfilled by PR publication alone. The owner can split the plan, remove
+the dependency if the work is independent, or explicitly choose a compatible integration policy. No implicit mode
+change is made. The shared plan ceiling `max_total_usd` applies across children in addition to the individual
+[task budgets](BUDGET.md).
 
 - `correlation_id` is the idempotency key and derives the plan id (`plan-<slug>`).
 - `provider` and `budget` are copied into every child task.

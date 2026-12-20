@@ -159,7 +159,7 @@ def score_task(spec: TaskSpec, runner: EngineRunner, *, workdir: Path, contextos
             files_changed=0, lines_changed=0, diff_ratio=None, file_overlap=None, regressions=0,
             base_passing=None, regression_rate=None, suite_level=False, seconds=round(time.monotonic() - started, 3),
             cost_usd=None, tokens_in=None, tokens_out=None, cache_hit_ratio=None,
-            error=detail + "\n" + traceback.format_exc(limit=3),
+            timed_out=isinstance(error, TimeoutError), error=detail + "\n" + traceback.format_exc(limit=3),
         )
 
 
@@ -173,6 +173,7 @@ def _score(spec: TaskSpec, clone: Path, outcome, engine_seconds: float, base: di
     ratio = overlap = None
     hidden_state, hidden_pass = ("none" if not spec.hidden_test_files else "skipped"), None
     regressions, base_passing, regression_rate, suite_level = 0, None, None, False
+    timed_out = outcome.state in {"TIMEOUT", "TIMED_OUT"}
     if result_sha:
         # Scoring runs in repositories the worker never had: the PR's tip comes from the source, the result from
         # the worker's clone, copied into a scratch repo that is deleted afterwards.
@@ -205,6 +206,7 @@ def _score(spec: TaskSpec, clone: Path, outcome, engine_seconds: float, base: di
                 result_tree = _checkout(score_repo, result_sha, work, "result")
                 base_run, base_tests = _full_suite(spec, base_tree)
                 result_run, result_tests = _full_suite(spec, result_tree)
+                timed_out |= base_run.timed_out or result_run.timed_out
                 incomplete = result_run.timed_out or result_run.code != 0
                 if base_tests is not None:
                     passing = {t for t, ok in base_tests.items() if ok}
@@ -228,7 +230,8 @@ def _score(spec: TaskSpec, clone: Path, outcome, engine_seconds: float, base: di
                     _overlay_hidden_tests(spec, score_repo, hidden_tree)
                     hidden_run = run_command(spec.full_test_command or spec.test_command, hidden_tree,
                                              spec.test_timeout_seconds)
-                    hidden_pass = hidden_run.code == 0
+                    timed_out |= hidden_run.timed_out
+                    hidden_pass = hidden_run.code == 0 and not hidden_run.timed_out
                     hidden_state = "pass" if hidden_pass else "fail"
     return TaskResult(
         **base, state=outcome.state, reason=outcome.reason, gates_passed=gates_passed, integrated=integrated,
@@ -237,7 +240,7 @@ def _score(spec: TaskSpec, clone: Path, outcome, engine_seconds: float, base: di
         diff_ratio=ratio, file_overlap=overlap, regressions=regressions, base_passing=base_passing,
         regression_rate=regression_rate, suite_level=suite_level, seconds=round(engine_seconds, 3),
         cost_usd=outcome.cost_usd, tokens_in=outcome.tokens_in, tokens_out=outcome.tokens_out,
-        cache_hit_ratio=outcome.cache_hit_ratio,
+        cache_hit_ratio=outcome.cache_hit_ratio, timed_out=timed_out,
         amended_files=amended if integrated else [],
         amendments_requested=len(outcome.scope_amendments),
         amendments_approved=sum(a["status"] == "approved" for a in outcome.scope_amendments),

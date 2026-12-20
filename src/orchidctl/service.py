@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from contracts import submission_branch
+from .evidence import REVIEW_STATUS as _REVIEW_STATUS
 from git.mirror import (
     BaseRefMissingError,
     BaseShaMissingError,
@@ -372,6 +373,21 @@ def _commit_evidence(base_sha: str) -> list[dict[str, Any]]:
     return [{"kind": "commit", "id": "base_sha", "sha256": None, "git_sha": base_sha, "path": None}]
 
 
+def receipt(ctx: Context, document: Any) -> dict[str, Any]:
+    """Find the exact confirmed document. Neither correlation alone nor a derived id proves ownership."""
+    if not isinstance(document, dict) or schema.validate(document, "task_submission") or has_unpaired_surrogate(document):
+        raise CliError("invalid_submission", "Invalid receipt lookup", EXIT_INVALID)
+    try:
+        submission = _canonical_submission(document)
+    except InvalidRepoUrlError as error:
+        raise CliError("invalid_repo_url", str(error), EXIT_INVALID) from None
+    task_id = derive_task_id(document["correlation_id"], document["revision"])
+    task = _require_task(ctx, task_id)
+    if task["contract"].get("execution_api") != submission:
+        raise _submit_conflict(task_id)
+    return task_document(ctx, task_id)
+
+
 def submit(ctx: Context, document: Any) -> tuple[dict[str, Any], bool]:
     """Accept a ``task_submission``. Returns ``(task document, created)``.
 
@@ -461,39 +477,46 @@ def _submit_conflict(task_id: str) -> CliError:
     )
 
 
-def _find_task(ctx: Context, task_id: str) -> dict[str, Any] | None:
+def _find_task(ctx: Context, task_id: str, *, with_evidence: bool = False) -> dict[str, Any] | None:
     try:
-        return ctx.store.get_task(task_id)
+        return ctx.store.get_task(task_id, with_evidence=True) if with_evidence else ctx.store.get_task(task_id)
     except NotFoundError:
         return None
 
 
 # --- task documents -------------------------------------------------------------------------
 
-_TEST_STATUS = {"succeeded": "passed", "failed": "failed", "timed_out": "failed", "start_failed": "failed", "cancelled": "blocked"}
-_REVIEW_STATUS = {"APPROVED": "passed", "CHANGES_REQUESTED": "failed", "REJECTED": "failed", "BLOCKED": "blocked"}
 
 
-def _require_task(ctx: Context, task_id: str) -> dict[str, Any]:
+
+def _require_task(ctx: Context, task_id: str, *, with_evidence: bool = False) -> dict[str, Any]:
     if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
         raise CliError("invalid_task_id", f"invalid task id {task_id!r}", EXIT_INVALID)
-    task = _find_task(ctx, task_id)
+    task = _find_task(ctx, task_id, with_evidence=with_evidence)
     if task is None:
         raise CliError("not_found", f"task {task_id} not found", EXIT_NOT_FOUND)
     return task
 
 
-def task_document(ctx: Context, task_id: str) -> dict[str, Any]:
+def _incident(row: Mapping[str, Any]) -> dict[str, Any]:
+    public = {k: row[k] for k in ("cause", "count", "first_at", "last_at", "retry_at", "progress_at")
+              if row.get(k) is not None}
+    return {**public, "escalated": bool(row["escalated"])}
+
+
+def task_document(ctx: Context, task_id: str, *, history: bool = False) -> dict[str, Any]:
     """The ``task`` document (GET /v1/tasks/{id})."""
 
-    task = _require_task(ctx, task_id)
+    from .evidence import projection
+    task = _require_task(ctx, task_id, with_evidence=True)
     submission = task["contract"].get("execution_api", {})
+    current = projection(task, history=history)
     attempts = [
         {
             "attempt_number": item["attempt_number"],
             "status": item["status"],
             "worker_id": item["worker_id"],
-            "candidate_sha": None,
+            "candidate_sha": current["sha_by_attempt"].get(item["attempt_number"]),
             "started_at": item["started_at"],
             "finished_at": item["finished_at"],
         }
@@ -508,14 +531,37 @@ def task_document(ctx: Context, task_id: str) -> dict[str, Any]:
         "revision": submission.get("revision", 1),
         "state": task["state"],
         "state_reason": task["state_reason"],
-        "attempts": {"limit": task["max_retries"] + 1, "used": len(attempts), "items": attempts},
-        "candidate": _candidate(ctx, task_id, attempts),
+        "attempts": {"limit": task["max_retries"] + 1, "used": current["used"], "items": attempts},
+        "allowance": current["allowance"],
+        "candidate": current["candidate"],
+        "candidate_status": current["candidate_status"],
+        "last_verified": current["last_verified"],
+        **({"history": current["history"]} if history else {}),
         "created_at": task["created_at"],
         "updated_at": task["updated_at"],
     }
+    if amendments := task["evidence"]["amendments"]:
+        latest = amendments[-1]
+        earlier = [p for a in amendments[:-1] if a["status"] == "approved" for p in a["paths"]]
+        document["scope_amendment"] = {
+            "gate": latest["gate"], "paths": latest["paths"], "reason": latest["reason"] or "",
+            "original": list(dict.fromkeys([*submission.get("task", {}).get("owned_files", []), *earlier])),
+            "execution_id": latest["execution_id"], "candidate_sha": latest["candidate_sha"],
+            "decision": latest["owner_decision"], "status": latest["status"],
+            "decision_reason": latest["decision_reason"] or "",
+        }
+    if submission.get("budget"):
+        from datetime import UTC, datetime
+        from policy.budget import remaining_seconds
+        budget = submission["budget"]
+        remaining = remaining_seconds(task, datetime.now(UTC))
+        document["budget_status"] = {"usd": budget.get("usd"), "remaining_seconds": remaining,
+                                     "stop_reason": task["state_reason"] if str(task["state_reason"]).startswith("budget_exhausted") else None}
+    if incidents := ctx.store.drive_incidents(task_id):
+        document["drive_incident"] = _incident(incidents[0])
     if "correlation_id" in submission:
         document["correlation_id"] = submission["correlation_id"]
-    gates = _gates(ctx, task_id)
+    gates = current["gates"]
     if gates:
         document["gates"] = gates
     plan = task["contract"].get("plan")
@@ -529,32 +575,6 @@ def task_document(ctx: Context, task_id: str) -> dict[str, Any]:
         if document["plan"]["held"] and link.get("hold_reason"):
             document["plan"]["hold_reason"] = link["hold_reason"]
     return document
-
-
-def _candidate(ctx: Context, task_id: str, attempts: list[dict[str, Any]]) -> dict[str, Any] | None:
-    worktrees = [w for w in ctx.store.list_worktrees(task_id) if w["role"] in {"implement", "revise"}]
-    shas = [
-        e["output_sha"]
-        for e in ctx.store.list_executions(task_id)
-        if e["role"] in {"implement", "revise"} and e["output_sha"] and _GIT_OID_RE.fullmatch(e["output_sha"])
-    ]
-    if not worktrees or not shas:
-        return None
-    candidate = {"sha": shas[-1], "branch": worktrees[-1]["branch"]}
-    if attempts:
-        candidate["attempt_number"] = attempts[-1]["attempt_number"]
-    return candidate
-
-
-def _gates(ctx: Context, task_id: str) -> list[dict[str, Any]]:
-    gates = [
-        {"gate": f"test:{r['test_id']}", "status": _TEST_STATUS.get(r["status"], "failed")}
-        for r in ctx.store.list_test_results(task_id)
-    ]
-    reviews = ctx.store.list_reviews(task_id)
-    if reviews:
-        gates.append({"gate": "review", "status": _REVIEW_STATUS.get(reviews[-1]["verdict"], "blocked")})
-    return gates
 
 
 def task_list(ctx: Context, *, project: str | None = None, state: str | None = None) -> dict[str, Any]:
@@ -598,6 +618,11 @@ def _provider_wait_extras(ctx: Context, event: Mapping[str, Any]) -> dict[str, A
                  if w.get("retry_at") or w.get("next_probe_at")), None)
             if isinstance(retry_at, str) and _TIMESTAMP_RE.fullmatch(retry_at):
                 extras["retry_at"] = retry_at
+            probes = [details.get("next_probe_at"), *(w.get("next_probe_at") for w in details.get("waiting_on", [])
+                                                        if isinstance(w, dict))]
+            valid = [t for t in probes if isinstance(t, str) and _TIMESTAMP_RE.fullmatch(t)]
+            if valid:
+                extras["next_probe_at"] = min(valid)
             break
         if later["event_type"] == "task_transitioned":
             break
@@ -677,6 +702,9 @@ def _contract_event(ctx: Context, event: Mapping[str, Any], revision: int) -> di
         # and the independence downgrade of a same-model last resort, as a REVIEW -> REVIEW change with its reason.
         contract_type = "state_changed"
         payload = {"from": "REVIEW", "to": "REVIEW", "reason": reason}
+    elif kind == "drive_stalled" and event["from_state"] and isinstance(reason, str):
+        contract_type = "state_changed"
+        payload = {"from": event["from_state"], "to": event["from_state"], "reason": reason}
     elif kind == "test_selection" and isinstance(reason, str):
         state_name = "INTEGRATION" if details.get("stage") == "integration" else "SELF_TEST"
         contract_type = "state_changed"
@@ -849,7 +877,8 @@ def _from_ledger(ctx: Context, action: str, task_id: str, outcome: Mapping[str, 
                           status=outcome.get("status"))
 
 
-def cancel(ctx: Context, task_id: str, *, reason: str | None = None, idempotency_key: str | None = None) -> dict[str, Any]:
+def cancel(ctx: Context, task_id: str, *, reason: str | None = None, idempotency_key: str | None = None,
+           revision_key: str | None = None) -> dict[str, Any]:
     """The ``cancel`` action: write cancel intake. The supervisor applies or refuses it.
 
     ``accepted: true`` with ``status: "pending"`` means the intent is recorded and the task state is unchanged;
@@ -860,10 +889,11 @@ def cancel(ctx: Context, task_id: str, *, reason: str | None = None, idempotency
     _require_task(ctx, task_id)
     if reason is not None and not reason.strip():
         raise CliError("invalid_reason", "reason must be non-empty when provided", EXIT_INVALID)
+    fields = {"revision_key": revision_key} if revision_key is not None else {}
     try:
         outcome = ctx.store.request_cancellation(
-            task_id, idempotency_key=idempotency_key or _new_key(), request_sha256=_digest("cancel", reason=reason),
-            reason=reason,
+            task_id, idempotency_key=idempotency_key or _new_key(), request_sha256=_digest("cancel", reason=reason, **fields),
+            reason=reason, revision_key=revision_key,
         )
     except IdempotencyConflictError as error:
         raise CliError("idempotency_conflict", str(error), EXIT_REFUSED) from None
@@ -1000,7 +1030,8 @@ def apply_action(ctx: Context, task_id: str, request: Any) -> dict[str, Any]:
     _require_task(ctx, task_id)
     action = request["action"]
     if action == "cancel":
-        return cancel(ctx, task_id, reason=request.get("reason"), idempotency_key=request["idempotency_key"])
+        return cancel(ctx, task_id, reason=request.get("reason"), idempotency_key=request["idempotency_key"],
+                      revision_key=request.get("revision_key"))
     if action == "revise":
         return revise(ctx, task_id, feedback=request["feedback"], idempotency_key=request["idempotency_key"])
     if action == "retry":
@@ -1026,7 +1057,143 @@ def _alias(value: str) -> str:
     return cleaned[:64] if _ALIAS_RE.fullmatch(cleaned[:64]) else "unknown"
 
 
-def capacity_document(ctx: Context, *, slots_total: int = 1) -> dict[str, Any]:
+def handoff_checks(ctx: Context, project_id: str, submission: Mapping[str, Any],
+                   nodes: Any = ()) -> tuple[str, list[str]]:
+    """The same publication and runner decisions for intake and a real draft's approval."""
+    from policy import PolicyStore
+    from supervisor.suites import eligibility
+
+    record = PolicyStore(ctx.store).get(project_id)
+    policy = record.policy if record else None
+    mode = policy.integration_mode.value if policy and policy.integration_mode is not None else "unconfigured"
+    publication = submission.get("publication")
+    blockers = []
+    edge = next(((parent, node["id"]) for node in nodes for parent in node.get("depends_on", [])), None)
+    if edge and (mode == "pull_request" or publication in {"pull_request", "none"}):
+        detail = "integrates through pull requests" if mode == "pull_request" else "cannot merge parent work under this publication setting"
+        blockers.append(f"{edge[0]} → {edge[1]} needs the parent on its base. This project {detail}. "
+                        "Use one bounded task or start the dependent task after verifying the parent's merge on the target branch.")
+    if publication == "pull_request" and mode != "pull_request":
+        blockers.append(f"Project {project_id} uses {mode}. Pull request publication requires a project configured for PRs. Keep local.")
+    if mode == "pull_request" and publication not in {"pull_request", "none"}:
+        blockers.append("Confirm publication permission for this pull request project before approval.")
+    if mode == "pull_request" or publication in {"pull_request", "none"}:
+        tests = (submission.get("task") or submission["task_defaults"])["required_tests"]
+        if problem := eligibility(tests, policy, require_policy=publication == "pull_request" or mode == "pull_request"):
+            blockers.append(problem)
+    return mode, blockers
+
+
+def preflight(ctx: Context, document: Any, *, loop: Any = None) -> dict[str, Any]:
+    """Check the proposed contract without fetching a mirror, creating a task or calling a worker."""
+    from . import plans
+    if not isinstance(document, dict):
+        raise CliError("invalid_submission", "Expected a submission", EXIT_INVALID)
+    plan = document.get("kind") == "plan_submission"
+    preview = document.get("kind") == "project_check"
+    errors = (schema.validate(document, "plan_submission", contract="plan") if plan
+              else schema.validate(document, "project_check" if preview else "task_submission"))
+    if not errors and preview:
+        document = {**document, "task": {"required_tests": document["required_tests"]}}
+    if not errors:
+        errors = _branch_errors(document["repo"]) if plan else _semantic_errors(document)
+    if not errors and plan:
+        probe = document.get("draft") or {"schema": "orchid.plan/v1", "nodes": [plans._PROBE_NODE]}
+        check = plans.validate_draft(plans.derive_plan_id(document["correlation_id"]), document, probe, 1)
+        errors.extend(e for e in check.errors if "draft" in document or "'probe'" not in e)
+    if errors or has_unpaired_surrogate(document):
+        raise CliError("invalid_submission", "Check the proposed contract", EXIT_INVALID, errors)
+    try:
+        project_id = _project_id(normalize_repo_url(document["repo"]["url"]).slug)
+    except InvalidRepoUrlError as error:
+        raise CliError("invalid_repo_url", str(error), EXIT_INVALID) from None
+    mode, blockers = handoff_checks(ctx, project_id, document, (document.get("draft") or {}).get("nodes", []))
+    active = loop is not None and loop.running() and ctx.store.get_control_mode()["mode"] == "RUNNING"
+    if not active:
+        blockers.append("The supervisor is paused or unavailable. Wait or keep local.")
+    planner = False
+    billing = "unconfirmed"
+    if active:
+        try:
+            if plan and loop.planner_for:
+                planner = loop.planner_for(ctx, project_id) is not None
+            options = loop.options_for(ctx, project_id)
+            gateway = options.get("gateway")
+            if gateway is not None:
+                modes = {gateway.billing_mode(options.get(k)) for k in ("implementation_provider", "review_provider")}
+                billing = next(iter(modes)) if len(modes) == 1 else "mixed"
+                if not modes <= {"subscription", "offline"}:
+                    blockers.append("Only verified unmetered routes can start without a provider-enforced paid-call bound.")
+            elif options.get("configured_execution") is not None:
+                billing = "selected at dispatch"
+            else:
+                billing = "offline"
+        except Exception:
+            blockers.append("Check the worker configuration for this project or keep local.")
+    if plan and "draft" not in document and not planner:
+        blockers.append("Planner unavailable for this project. Supply a draft or send one smaller task.")
+    return {"schema_version": schema.SCHEMA_VERSION, "kind": "preflight", "project_id": project_id,
+            "integration_mode": mode, "base_ref": document["repo"]["base_ref"], "planner": planner,
+            "billing": billing, "blockers": blockers}
+
+
+def capabilities_document(*, planner: bool = False, dispatch: bool = False) -> dict[str, Any]:
+    """Use the loaded schema pair. A file deployment cannot change a running server's contract."""
+    import hashlib
+    import json
+
+    def digest(document: Mapping[str, Any]) -> str:
+        return hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    return {
+        "schema_version": schema.SCHEMA_VERSION, "kind": "capabilities",
+        "contracts": {"execution": digest(schema.load_schema()), "plan": digest(schema.load_plan_schema())},
+        "features": ["task", "publication", "revise", "revision_receipts", "revision_withdrawal", "retry", "pause", "resume", "approve", "scope_amendment", "scope_snapshot",
+                     "candidate_evidence", "dispatch_status", "preflight", "attempt_budget", "bounded_spend", "wall_clock", "events_by_task", "task_receipts", "plan_draft", "plan_generate", "plan_actions", "cancel"],
+        "planner": planner, "dispatch": dispatch,
+    }
+
+
+def _dispatch_snapshot(ctx, loop, providers, next_probe):
+    """Observe without calling pending(), which may itself reconcile a fault."""
+    from contracts.limits import format_utc, parse_utc
+    from .loop import DRIVEN_STATES
+
+    phase, active, updated = loop.activity if loop else ("offline", None, None)
+    live = bool(loop and loop.running())
+    control = ctx.store.get_control_mode()["mode"]
+    now = loop.now() if loop else None
+    waiting = len(ctx.store.list_tasks(state=TaskState.PROVIDER_WAIT))
+    queued = [row for row, _ in ctx.store.drive_candidates(DRIVEN_STATES) if row["id"] != active]
+    if active:
+        row = ctx.store.get_task(active)
+        phase = row["state"].lower() if row else phase
+    age = None
+    if queued and now:
+        age = max(0, int((now - min(parse_utc(row["created_at"]) for row in queued)).total_seconds()))
+    if control != "RUNNING":
+        state = control.lower()
+    elif not live:
+        state = "offline"
+    elif phase in ("fault", "starting"):
+        state = phase
+    elif phase != "idle":
+        state = "busy"
+    elif updated is None or (now - updated).total_seconds() > max(30, loop.interval * 3):
+        state = "stale"
+    elif waiting and not any(p["status"] == "READY" for p in providers):
+        state = "provider_wait"
+    elif queued:
+        state = "queued"
+    else:
+        state = "idle"
+    return {"status": state, "can_start": state == "idle", "parallelism": 1, "loop_running": live,
+            "stage": phase, "task_id": active, "heartbeat": format_utc(updated) if updated else None,
+            "queued": len(queued), "oldest_request_seconds": age, "provider_wait": waiting,
+            "next_probe_at": format_utc(next_probe) if next_probe else None}
+
+
+def capacity_document(ctx: Context, *, slots_total: int = 1, loop: Any = None) -> dict[str, Any]:
     """The ``capacity`` document (GET /v1/capacity): worker slots and the live provider-availability tracker.
 
     Tracker rows are keyed ``(provider, account)``, so ``engine`` is reported as ``tracker`` (the tracker does
@@ -1041,7 +1208,10 @@ def capacity_document(ctx: Context, *, slots_total: int = 1) -> dict[str, Any]:
     running = len(ctx.store.list_tasks(state=TaskState.RUNNING))
     store = AvailabilityStore(ctx.store)
     providers: list[dict[str, Any]] = []
+    next_probe = None
     for record in store.list_records():
+        if record.status.value != "available" and record.next_probe_at:
+            next_probe = min(next_probe, record.next_probe_at) if next_probe else record.next_probe_at
         entry: dict[str, Any] = {
             "key": {"engine": "tracker", "provider": _alias(record.provider), "account": record.account[:128] or "default"},
             "probe_count": record.probe_count,
@@ -1064,11 +1234,17 @@ def capacity_document(ctx: Context, *, slots_total: int = 1) -> dict[str, Any]:
             entry.update(status="CIRCUIT_OPEN", reason_code=_alias(record.reason or "probe_failed"),
                          retry_at=format_utc(record.next_probe_at))
         providers.append(entry)
+    dispatch = _dispatch_snapshot(ctx, loop, providers, next_probe)
+    running = max(running, int(dispatch["task_id"] is not None))
+    incidents = {row["subject"][1:]: _incident(row) for row in ctx.store.drive_incidents()
+                 if row["subject"] in (":plans", ":waits")}
     return {
+        **({"reconcilers": incidents} if incidents else {}),
         "schema_version": schema.SCHEMA_VERSION,
         "kind": "capacity",
         "observed_at": format_utc(store.now()),
-        "workers": {"slots_total": slots_total, "slots_free": max(0, slots_total - running), "running": running},
+        "workers": {"slots_total": slots_total, "slots_free": int(dispatch["can_start"] and not running), "running": running},
+        "dispatch": dispatch,
         "providers": providers,
     }
 

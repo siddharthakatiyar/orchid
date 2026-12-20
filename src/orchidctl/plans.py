@@ -214,7 +214,16 @@ def _document(plan: Mapping[str, Any]) -> dict[str, Any]:
 def plan_document(ctx: Context, plan_id: str) -> dict[str, Any]:
     """The ``plan`` document (GET /v1/plans/{id})."""
 
-    return _document(_require(ctx, plan_id))
+    plan = _require(ctx, plan_id)
+    doc = _document(plan)
+    mode, blockers = service.handoff_checks(ctx, plan["project_id"], plan["submission"], doc["nodes"])
+    doc["integration_mode"] = mode
+    for key in ("publication", "budget", "max_total_usd"):
+        if key in plan["submission"]:
+            doc[key] = plan["submission"][key]
+    if doc["status"] == "DRAFT":
+        doc["approval_blockers"] = blockers
+    return doc
 
 
 def plan_list(ctx: Context, *, status: str | None = None) -> dict[str, Any]:
@@ -271,23 +280,10 @@ def apply_action(ctx: Context, plan_id: str, request: Any) -> dict[str, Any]:
 
 
 def _approve_refusal(ctx: Context, plan: Mapping[str, Any]) -> str | None:
-    """Why this plan cannot be approved for its project, or ``None``. A pull-request project integrates nothing locally,
-    so a dependent would start from the plan's base without its dependencies' work: a plan with dependency edges is
-    refused there (one without edges is a set of independent tasks and is fine)."""
-
-    from config.schema import IntegrationMode
-    from policy import PolicyStore
-
     current = next((item for item in plan["revisions"] if item["revision"] == plan["revision"]), None)
     draft = (current or {}).get("draft") or {}
-    if not any(node.get("depends_on") for node in draft.get("nodes", [])):
-        return None
-    record = PolicyStore(ctx.store).get(plan["project_id"])
-    if record is not None and record.policy.integration_mode is IntegrationMode.PULL_REQUEST:
-        return ("project " + plan["project_id"] + " integrates through pull requests, so a dependent task would start "
-                "without its dependencies' work; plans with depends_on need local integration (integration_mode "
-                "local_ff). Revise the plan without dependency edges, or change the project's policy")
-    return None
+    _, blockers = service.handoff_checks(ctx, plan["project_id"], plan["submission"], draft.get("nodes", []))
+    return " ".join(blockers) or None
 
 
 def _request(action: str, revision: int, key: str | None, **fields: Any) -> dict[str, Any]:

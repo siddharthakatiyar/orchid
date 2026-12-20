@@ -666,7 +666,10 @@ def authorized_worktree_write_paths(request: Any) -> tuple[Path, ...]:
     worktree = Path(request.worker.worktree_path).resolve(strict=True)
     selected: set[Path] = set()
     for raw in request.worker.task.get("owned_files", ()):
-        candidates = worktree.glob(raw) if has_magic(raw) else (worktree / raw,)
+        # On Python 3.11 and 3.12 a terminal ** only enumerates directories.
+        # Spell out the final component so recursive file ownership is portable.
+        pattern = raw + "/*" if raw == "**" or raw.endswith("/**") else raw
+        candidates = worktree.glob(pattern) if has_magic(pattern) else (worktree / pattern,)
         for candidate in candidates:
             if (
                 not candidate.exists()
