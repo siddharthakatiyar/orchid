@@ -266,6 +266,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._read_deadline = self._write_deadline = time.monotonic() + READ_DEADLINE + WRITE_DEADLINE
 
     def handle_one_request(self) -> None:
+        self._body_read = False
         now = time.monotonic()
         self._read_deadline = now + READ_DEADLINE
         self._write_deadline = now + READ_DEADLINE + WRITE_DEADLINE
@@ -299,6 +300,13 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        # An early refusal can leave the POST body in the input buffer. The next
+        # request must start on a new connection, and the client needs to know.
+        if not self.close_connection and not self._body_read:
+            lengths = self.headers.get_all("Content-Length", ())
+            self.close_connection = "Transfer-Encoding" in self.headers or any(s.strip() != "0" for s in lengths)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         for name, value in (headers or {}).items():
             self.send_header(name, value)
         self.end_headers()
@@ -322,6 +330,7 @@ class _Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").strip()
         name = host.rsplit(":", 1)[0] if not host.startswith("[") else host[1:].split("]", 1)[0]
         if name not in {"localhost", "127.0.0.1", "::1"} and not _is_loopback_ip(name):
+            self.close_connection = True
             self._error(403, "forbidden_host", "the Host header must be a loopback name")
             return False
         header = self.headers.get("Authorization") or ""
@@ -329,6 +338,7 @@ class _Handler(BaseHTTPRequestHandler):
         # Always run the comparison, so a missing or malformed header costs the same as a wrong token.
         valid = self.server.token_ok(presented.strip() if scheme.lower() == "bearer" else "")
         if not valid or scheme.lower() != "bearer" or not presented.strip():
+            self.close_connection = True
             self._error(401, "unauthorized", "a valid bearer token is required",
                         headers={"WWW-Authenticate": 'Bearer realm="orchid"'})
             return False
@@ -352,6 +362,7 @@ class _Handler(BaseHTTPRequestHandler):
         if len(data) != length:
             self.close_connection = True
             raise _HttpError(400, "invalid_request", "request body is shorter than Content-Length")
+        self._body_read = True
         _check_json_depth(data)
         try:
             document = json.loads(data.decode("utf-8"), parse_constant=_reject_constant, parse_float=_parse_float)
@@ -372,7 +383,6 @@ class _Handler(BaseHTTPRequestHandler):
     def _handle(self, method: str) -> None:
         try:
             if not self._authorized():
-                self.close_connection = True
                 return
             try:
                 parts = urlsplit(self.path)

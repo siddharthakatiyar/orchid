@@ -40,6 +40,7 @@ curl -H "Authorization: Bearer $(cat ~/.orchid-api-token)" http://127.0.0.1:8765
 - **No TLS, no scopes, one token.** Loopback plus one token is the Phase 1–2 model; per-principal scopes and TLS
   belong to the hosted phases.
 - Request bodies are limited to 1 MiB and need a single ASCII-decimal `Content-Length` (chunked is refused with 411).
+  If a request is rejected before its body is read, the response includes `Connection: close`. Reconnect before the next request.
   JSON objects and arrays may nest up to 128 levels. Deeper bodies return `400 invalid_json` on every supported Python version.
   Errors never include tracebacks, and repository credentials are redacted from messages. An unexpected failure is a
   generic `500 internal_error` ("internal error"): the exception text is never sent to the client.

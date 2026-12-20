@@ -486,6 +486,7 @@ def test_cli_documents_validate_for_every_contract_kind(env, capsys) -> None:
 def test_serve_command_listens_and_answers(env, tmp_path) -> None:
     import subprocess
     import sys
+    from contextlib import closing
 
     token = tmp_path / "tok"
     token.write_text(TOKEN)
@@ -500,13 +501,14 @@ def test_serve_command_listens_and_answers(env, tmp_path) -> None:
         line = child.stdout.readline()
         url = json.loads(line)["url"]
         host, port = url.removeprefix("http://").rsplit(":", 1)
-        connection = http.client.HTTPConnection(host, int(port), timeout=10)
-        connection.request("GET", "/v1/capacity", headers={"Authorization": f"Bearer {TOKEN}"})
-        assert connection.getresponse().status == 200
-        connection.close()
+        with closing(http.client.HTTPConnection(host, int(port), timeout=10)) as connection:
+            connection.request("GET", "/v1/capacity", headers={"Authorization": f"Bearer {TOKEN}"})
+            with connection.getresponse() as response:
+                assert response.status == 200
+                assert_valid(json.loads(response.read()), "capacity")
     finally:
         child.terminate()
-        child.wait(timeout=10)
+        child.communicate(timeout=10)
 
 
 def test_worker_settings_auth_and_safe_discovery(env, monkeypatch):
@@ -626,3 +628,32 @@ def test_targeted_revision_withdrawal_never_cancels_another_revision(api, env, o
         assert api.post(path, {**revision, "idempotency_key": "v2"})[0] == 200
         assert api.post(path, stop)[1]["status"] == "applied"
         assert env.store.begin_revision(TASK)["idempotency_key"] == "v2"
+
+
+@pytest.mark.parametrize("path,extra,status,closed", [
+    ("/v1/capacity", {}, 405, True),
+    ("/v1/not-found", {}, 404, True),
+    ("/v1/tasks", {"X-Orchid-Contracts": "outdated"}, 409, True),
+    ("/v1/tasks", {}, 400, False),  # Body fully consumed before schema validation.
+])
+def test_reusing_http_client_after_rejected_request(api, path, extra, status, closed):
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    connection = http.client.HTTPConnection(api.host, api.port, timeout=5)
+    try:
+        # Prime this connection with a consumed request. The next read must
+        # track the new body independently.
+        connection.request("POST", "/v1/tasks", body=b"{}", headers=headers)
+        first = connection.getresponse()
+        assert first.status == 400 and not first.will_close
+        first.read()
+        connection.request("POST", path, body=b"{}", headers={**headers, **extra})
+        response = connection.getresponse()
+        assert response.status == status
+        assert_valid(json.loads(response.read()), "error")
+        connection.request("GET", "/v1/capacity", headers={**headers, "Content-Length": "0"})
+        followup = connection.getresponse()
+        assert followup.status == 200 and not followup.will_close
+        assert_valid(json.loads(followup.read()), "capacity")
+        assert response.will_close is closed
+    finally:
+        connection.close()
