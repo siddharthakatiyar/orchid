@@ -514,8 +514,12 @@ class DeterministicVerifier:
             inherit = False
         if tuple(command) == GO_SUITE:
             env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR") if key in os.environ}
-            env.update(GOPROXY="off", GOENV="off", GOWORK="off", GIT_TERMINAL_PROMPT="0")
+            env.update(GOPROXY="off", GOENV="off", GOWORK="off", GIT_TERMINAL_PROMPT="0", GOFLAGS="-v")
             inherit = False
+        elif command and Path(command[0]).name == "go" and command[1:2] == ["test"]:
+            # Request per-test output without rewriting the policy-approved argv.
+            flags = (env or {}).get("GOFLAGS", os.environ.get("GOFLAGS", "") if inherit else "")
+            env = {**(env or {}), "GOFLAGS": f"{flags} -v".strip()}
         handle = self.runner.start(
             tuple(command),
             cwd=worktree,

@@ -4,6 +4,7 @@ Classification never grants permission. The exact original argv must pass the pr
 """
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -56,6 +57,39 @@ def evidence(row: Mapping[str, Any]) -> dict[str, Any] | None:
     return summary(kind, "\n".join(chunks), row.get("exit_code"))
 
 
+def _go_counts(text: str) -> tuple[int, int, int]:
+    """Count leaf results in completed packages. Go reports 'ok' even for all-skipped packages."""
+    events = []
+    complete = set()
+    package_index = 0
+    for line in text.splitlines():
+        if line.startswith("{"):
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(event, dict) or not isinstance(event.get("Package"), str):
+                continue
+            package = event["Package"]
+            action = event.get("Action")
+            name = event.get("Test")
+            if isinstance(name, str) and name and action in ("pass", "skip", "fail"):
+                events.append((package, name, action))
+            elif action == "pass" and name is None:
+                complete.add(package)
+        elif match := re.match(r"^[ \t]*--- (PASS|SKIP|FAIL): (\S+) \(", line):
+            events.append((package_index, match[2], match[1].lower()))
+        elif re.match(r"^ok\s+\S+", line):
+            if "[no tests" not in line:
+                complete.add(package_index)
+            package_index += 1
+
+    # A parent with only skipped subtests can itself report PASS.
+    parents = {(pkg, name.rpartition("/")[0]) for pkg, name, _ in events if "/" in name}
+    leaves = [action for pkg, name, action in events if pkg in complete and (pkg, name) not in parents]
+    return leaves.count("pass"), leaves.count("skip"), len(complete)
+
+
 def summary(kind: str, text: str, exit_code: int | None) -> dict[str, Any]:
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
     def matches(pattern: str) -> list[int]:
@@ -66,7 +100,8 @@ def summary(kind: str, text: str, exit_code: int | None) -> dict[str, Any]:
         counts = matches(r"^Ran (\d+) tests?\b")
         if counts:
             collected = counts[-1]
-            skipped = sum(matches(r"\bskipped=(\d+)"))
+            text = re.split(r"^Ran \d+ tests?\b", text, flags=re.M)[-1]
+            skipped = sum(matches(r"\b(?:skipped|expected failures)=(\d+)"))
             passed = max(0, collected - skipped) if re.search(r"^OK(?:\s|$)", text, re.M) else 0
     elif kind == "pytest":
         lines = [line for line in text.splitlines() if re.search(r"\b\d+ (?:passed|failed|skipped|xfailed|deselected)\b", line)]
@@ -79,13 +114,9 @@ def summary(kind: str, text: str, exit_code: int | None) -> dict[str, Any]:
         skipped = sum(matches(r"\b(\d+) ignored\b"))
         collected = passed + skipped + sum(matches(r"\b(\d+) failed\b"))
     elif kind == "go":
-        # A non-verbose go test reports packages rather than individual counts.
-        packages = [line for line in text.splitlines() if re.match(r"^ok\s+\S+", line) and "[no tests" not in line]
-        counts = len(re.findall(r"^--- PASS: ", text, re.M))
-        passed = counts or None
-        skipped = text.count("--- SKIP: ") or None
-        return {"runner": kind, "passed": passed, "skipped": skipped, "collected": None, "packages": len(packages),
-                "exit_code": exit_code, "exercised": bool(packages) and exit_code == 0 and (bool(counts) or not skipped)}
+        passed, skipped, packages = _go_counts(text)
+        return {"runner": kind, "passed": passed, "skipped": skipped, "collected": None, "packages": packages,
+                "exit_code": exit_code, "exercised": bool(passed) and exit_code == 0}
     else:
         # node:test (TAP or spec), Jest, Vitest, Mocha and Bun.
         summaries = [s for s in text.splitlines() if re.match(r"^\s*Tests(?::|\s)", s)]

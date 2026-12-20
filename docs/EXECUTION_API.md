@@ -40,6 +40,7 @@ curl -H "Authorization: Bearer $(cat ~/.orchid-api-token)" http://127.0.0.1:8765
 - **No TLS, no scopes, one token.** Loopback plus one token is the Phase 1–2 model; per-principal scopes and TLS
   belong to the hosted phases.
 - Request bodies are limited to 1 MiB and need a single ASCII-decimal `Content-Length` (chunked is refused with 411).
+  JSON objects and arrays may nest up to 128 levels. Deeper bodies return `400 invalid_json` on every supported Python version.
   Errors never include tracebacks, and repository credentials are redacted from messages. An unexpected failure is a
   generic `500 internal_error` ("internal error"): the exception text is never sent to the client.
 - **Bounded resources.** At most 32 requests run concurrently; further connections get `503 overloaded`
@@ -270,7 +271,11 @@ integration. Omitting permission blocks publication, including retries of older 
 `none` allows a verified candidate but stops before any integration or publication. The remote task
 remains BLOCKED with reason `review_complete_without_publication`. Retrying cannot widen its permission. Plan children
 inherit the approved plan's ceiling. An approved project must authorize a behavioral test command.
-Formatting, syntax checks and test collection alone cannot satisfy this check.
+Each required suite needs evidence of a passing test in both candidate and integration results. Formatting,
+syntax checks, collection, skips and expected failures alone cannot satisfy this check. For Go tests the
+verifier requests verbose output through `GOFLAGS` while preserving the authorized command. A package
+can report `ok` even when every test skipped. The verifier counts individual leaf results from verbose
+or JSON output. A policy that suppresses per-test output cannot produce this evidence.
 
 Set `"integration_mode": "pull_request"` in the repository's existing [standing policy](POLICY.md)
 with `orchidctl policy set --project <project-id> <policy.json>`. Use the submission's `project_id`.
