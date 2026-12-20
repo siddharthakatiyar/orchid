@@ -47,6 +47,7 @@ TOKEN_ENV = "ORCHID_API_TOKEN"
 TOKEN_FILE_ENV = "ORCHID_API_TOKEN_FILE"
 MIN_TOKEN_LENGTH = 16
 MAX_BODY_BYTES = 1024 * 1024
+_MAX_JSON_DEPTH = 128
 DEFAULT_PORT = 8765
 MAX_TOKEN_FILE_BYTES = 4096
 MAX_HANDLERS = 32  # concurrent request threads; further connections get 503 overloaded
@@ -351,6 +352,7 @@ class _Handler(BaseHTTPRequestHandler):
         if len(data) != length:
             self.close_connection = True
             raise _HttpError(400, "invalid_request", "request body is shorter than Content-Length")
+        _check_json_depth(data)
         try:
             document = json.loads(data.decode("utf-8"), parse_constant=_reject_constant, parse_float=_parse_float)
         except UnicodeDecodeError:
@@ -604,6 +606,28 @@ class _DeadlineWriter(io.RawIOBase):
         handler.connection.settimeout(min(handler.timeout, remaining))
         handler.connection.sendall(data)
         return len(data)
+
+
+def _check_json_depth(data: bytes) -> None:
+    """Bound container nesting before decoding, independent of Python's recursion limit."""
+    if data.count(b"[") + data.count(b"{") <= _MAX_JSON_DEPTH:
+        return
+    depth = 0
+    quoted = escaped = False
+    for byte in data:
+        if escaped:
+            escaped = False
+        elif quoted and byte == ord("\\"):
+            escaped = True
+        elif byte == ord('"'):
+            quoted = not quoted
+        elif not quoted:
+            if byte in b"[{":
+                depth += 1
+                if depth > _MAX_JSON_DEPTH:
+                    raise _HttpError(400, "invalid_json", "request body is not valid JSON: nested too deeply")
+            elif byte in b"]}":
+                depth -= 1
 
 
 def _reject_constant(name: str) -> Any:

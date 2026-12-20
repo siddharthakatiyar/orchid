@@ -611,3 +611,12 @@ def test_an_invalid_derived_id_is_rejected_before_any_repository_or_database_cha
     assert ctx.store.list_tasks() == []
     with pytest.raises(Exception):
         ctx.store.get_project("example.test-acme-api")
+
+
+@pytest.mark.parametrize("depth,code", [(128, "invalid_submission"), (129, "invalid_json")])
+def test_json_depth_is_independent_of_runtime_recursion_limits(api, depth, code):
+    # Brackets, escaped quotes and braces inside strings must not change the structural depth.
+    body = (b'{"a":' + b"[" * (depth - 1) + json.dumps('["\\{' * 200).encode() + b"]" * (depth - 1) + b"}")
+    status, document, _ = _raw(api, _request_bytes("POST", "/v1/tasks", body=body, length=str(len(body)).encode()))
+    assert status == 400 and document["code"] == code
+    assert_valid(document, "error")
