@@ -322,6 +322,7 @@ def test_repo_credential_for_private_publication(pr_rig, monkeypatch, tmp_path):
 @pytest.mark.parametrize("cause", ["deadline", "cancel"])
 def test_stop_during_required_tests_prevents_publication(pr_rig, monkeypatch, tmp_path, cause):
     import sqlite3
+    from contextlib import closing
     from supervisor.verification import DeterministicVerifier
 
     store = pr_rig.ctx.store
@@ -333,7 +334,7 @@ def test_stop_during_required_tests_prevents_publication(pr_rig, monkeypatch, tm
         if kwargs["stage"] == "integration":
             passed.append(result)
             if cause == "deadline":
-                with sqlite3.connect(store.database_path) as conn:
+                with closing(sqlite3.connect(store.database_path)) as conn, conn:
                     conn.execute("UPDATE task_attempts SET started_at='2000-01-01T00:00:00Z' WHERE task_id=?", (TASK,))
             else:
                 receipt = service.cancel(pr_rig.ctx, TASK, idempotency_key="stop-during-tests")

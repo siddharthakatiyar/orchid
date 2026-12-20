@@ -393,7 +393,8 @@ def test_wall_clock_survives_restart_and_stops_review(rig: Rig, monkeypatch):
         calls.append(request.worker.role)
         result = original(self, request, cancellation)
         import sqlite3
-        with sqlite3.connect(rig.ctx.store.database_path) as conn:
+        from contextlib import closing
+        with closing(sqlite3.connect(rig.ctx.store.database_path)) as conn, conn:
             conn.execute("UPDATE task_attempts SET started_at='2000-01-01T00:00:00Z' WHERE task_id=?", (TASK,))
         return result
     monkeypatch.setattr(ProviderGateway, "invoke", advance)
