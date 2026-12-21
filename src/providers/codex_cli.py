@@ -33,6 +33,7 @@ from execution.process import (
     ProcessState,
 )
 
+from ._work_rules import CODE_COMMENT_RULE
 from .base import PreflightResult
 from .codex_launch import CODEX_PARENT_PATH, require_ordinary_controller
 from .codex_permissions import (
@@ -607,6 +608,7 @@ def build_codex_prompt(
     rules = (
         "Remain inside the assigned worktree.",
         "Remain inside the immutable ticket scope.",
+        CODE_COMMENT_RULE,
         "Do not modify prohibited files.",
         "Do not reveal credentials or inspect control-plane credential stores.",
         "Do not change control-plane configuration.",

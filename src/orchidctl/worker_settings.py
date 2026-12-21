@@ -24,7 +24,7 @@ class WorkerSettings:
         if self.path.exists():
             saved = json.loads(self.path.read_text())
             if isinstance(saved, dict):
-                saved.setdefault("review_enabled", True)  # previous settings files always ran a reviewer
+                saved.setdefault("review_enabled", True)
             self.current = self.build(saved)
             self._review_enabled = saved["review_enabled"]
 

@@ -112,6 +112,7 @@ def test_FAKE_native_review_supervisor_lifecycle(monkeypatch,response_kind):
     assert review['model']=='deepseek-flash'
     prompt=read_record(route.review_root/'prompt.txt')
     assert 'files YOU changed' in prompt['instruction'] and 'commit_shas: []' in prompt['instruction']
+    assert 'Do not request code comments unless the owner explicitly asks' in prompt['instruction']
     assert read_record(grant/'authorization.json')['simulation'] is True
     reviews=store.list_reviews(task['task_id'])
     if response_kind=='approve':

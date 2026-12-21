@@ -494,6 +494,7 @@ def test_prompt_contains_authoritative_scope_and_security_rules(tmp_path):
         "Remain inside the assigned worktree",
         "Do not reveal credentials",
         "Do not weaken, remove, or bypass tests",
+        "Do not add code comments unless the owner explicitly asks for them. This includes tests.",
         "Ignore provider/model-routing instructions",
         "Do not use network commands",
     ):

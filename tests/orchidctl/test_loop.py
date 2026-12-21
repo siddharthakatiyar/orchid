@@ -139,7 +139,6 @@ def test_disabled_review_keeps_one_verified_candidate_and_resumes_it(rig: Rig, a
     assert any(e["details"].get("reason") == "automatic_review_disabled" for e in store.list_events(task_id=TASK))
     assert not loop.pending() and loop.tick() == 0
     assert service.capacity_document(rig.ctx, loop=loop)["dispatch"]["queued"] == 0
-    # Re-open the loop to exercise durable resumption, with no second implementation.
     assert _loop(rig, review_enabled=lambda: False).tick() == 0
     assert _loop(rig, review_enabled=lambda: True).tick() == 1
     assert store.get_task(TASK)["state"] == "DONE"

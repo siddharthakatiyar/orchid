@@ -94,6 +94,7 @@ def test_a_plan_runs_on_a_t3_thread_through_the_engine(tmp_path):
     assert authority["worker_role"] == "plan" and authority["plan_request"]["owner_notes"] == "keep it small"
     assert authority["plan_request"]["plan_schema"]["$ref"] == "#/$defs/plan_draft"
     assert "You are the planner" in prompts[0]["text"] and "do not edit or create files" in prompts[0]["text"]
+    assert "Do not add code comments unless the owner explicitly asks" in prompts[0]["text"]
 
 
 def test_the_prompt_of_other_roles_is_unchanged_by_the_plan_role(tmp_path):

@@ -12,6 +12,7 @@ from config import canonical_json_bytes, snapshot_to_primitive
 from config.snapshot import sha256_hex
 from execution.candidate import CandidateError, _inventory, read_trusted_file
 from execution.process import ProcessState, ProcessExecutionError, live_process_group_members
+from ._work_rules import CODE_COMMENT_RULE
 from .codex_cli import _private_artifact_directory, _write_private as _native_write_private, build_codex_command
 from .codex_permissions import CodexInvocationScratch, build_permission_profile, _toml_string, _toml_value
 from .outcome import AdapterStatus, RawAdapterOutcome
@@ -70,9 +71,10 @@ def build_proposal_prompt(request) -> bytes:
         "non_goals", "acceptance_criteria")}
     assignment.update(input_sha=request.source.base_sha, source_manifest_sha256=request.source.sha256,
                       read_scope=list(request.source.read_scope), omissions=list(request.source.omissions))
-    text = """Propose edits to the supplied source only. This is a disposable edits-only directory
+    text = f"""Propose edits to the supplied source only. This is a disposable edits-only directory
 without Git metadata. Change only owned existing files; create/delete no files.
 Preserve each assigned file's existing mode, including when replacing it atomically.
+{CODE_COMMENT_RULE}
 Do not initialize Git, run Git commands, inspect the authoritative repository, or create commits.
 Do not create report, cache or control files. Return the structured candidate-proposal/v1 response
 through the CLI. Orchid retains the response externally, admits actual changes, creates

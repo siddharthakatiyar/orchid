@@ -20,6 +20,8 @@ from execution.candidate import CandidateError
 from execution.candidate_demo import prepare_candidate_fixture, EDITABLE_UNIT, INDEPENDENT_GREETING
 from execution.candidate_proposal import prepare_candidate_proposal, run_candidate_proposal
 from providers.base import PreflightResult
+from providers.codex_proposal import build_proposal_prompt
+from providers.codex_qualification import managed_proposal_code_binding
 from providers.outcome import AdapterStatus
 from providers.proposal import validate_proposal, proposal_schema, verify_proposal_link
 from tests.execution.test_candidate_checks import SimulatedRunner
@@ -205,6 +207,17 @@ def native_dir(operation):
 
 def assert_no_candidate(operation):
     assert not operation.request.inputs.git.text('for-each-ref', '--format=%(refname)', 'refs/orchid/candidates/')
+
+
+@pytest.mark.parametrize("scaffolds", [False, True])
+def test_proposal_comment_rule_precedes_the_assignment(tmp_path, monkeypatch, scaffolds):
+    operation = prepared(tmp_path, monkeypatch, mount_scaffolds=scaffolds)
+    prompt = build_proposal_prompt(operation.request).decode()
+    rules, assignment = prompt.split("Mandatory assignment:\n", 1)
+    assert "Do not add code comments unless the owner explicitly asks for them. This includes tests." in rules
+    assert ("mount scaffolds" in rules) is scaffolds
+    assert "Do not add code comments" not in assignment
+    assert "providers/_work_rules.py" in managed_proposal_code_binding()
 
 
 @pytest.mark.linux_only

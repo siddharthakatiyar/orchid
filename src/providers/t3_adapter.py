@@ -37,6 +37,7 @@ from contracts import (
 from contracts.limits import MAX_RESET_HORIZON
 from contracts.review_report import ReviewReportPathError, write_review_report
 
+from ._work_rules import CODE_COMMENT_RULE
 from .base import PreflightResult
 from .outcome import AdapterArtifact, AdapterStatus, RawAdapterOutcome
 from .t3_approvals import ApprovalAuthorizer, ApprovalVerdict, DeclineAllAuthorizer, build_query
@@ -274,6 +275,7 @@ _COMMAND_RULE = (
     "and . _ / : @ + , = -): no quotes, globs, ~, {}, ! or % (so no `--format=%B`, `--pretty=format:...` or `HEAD~1`)."
 )
 _SHARED_RULES = (
+    CODE_COMMENT_RULE,
     "Do not modify prohibited files, weaken tests, or touch control-plane configuration or credentials.",
     "Run only commands the ticket authorizes. Every tool use is checked by the control plane; a declined request is final, "
     "so report it instead of working around it.",

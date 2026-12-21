@@ -1176,8 +1176,6 @@ class TruthSliceSupervisor:
                 details={"verification_artifact_id": artifact["id"]},
             )
             if self.review_enabled and not self.review_enabled():
-                # Keep the verified SHA in REVIEW. No reviewer execution, vote, approval
-                # or publication exists until the owner enables review again.
                 held = self.store.transition_task(
                     task_id, TaskState.REVIEW, reason="automatic_review_disabled",
                     evidence=[self._artifact_evidence(artifact, "test_result"),
