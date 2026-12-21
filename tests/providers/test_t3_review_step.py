@@ -183,6 +183,7 @@ def test_the_review_prompt_carries_the_control_planes_test_results_and_forbids_r
     ]  # results only: control-plane log paths and digests are not handed to the worker
     rules = text[text.index("\n\nRules:"):]
     assert "Do not run the required tests" in rules
+    assert "Do not add code comments unless the owner explicitly asks" in rules
     # the verifier runs in the implementation worktree, not a sandbox on the candidate: name the results for what they are
     assert "trusted test results for this candidate" in rules and "SELF_TEST" not in rules and "sandbox on" not in rules
     assert "exact candidate in its own" not in rules
@@ -211,6 +212,13 @@ def test_the_implementation_prompt_keeps_its_rules(tmp_path):
         permitted_tools=("filesystem.write",), timeout_seconds=30.0, maximum_attempts=1, input_sha=BASE,
     )
     text = build_t3_prompt(ProviderRequest("invoke-impl", worker, "t3-claude"))
+    rules = text.split("\n\nRules:", 1)[1]
+    assert rules.count("Do not add code comments unless the owner explicitly asks for them.") == 1
+    assert "This includes tests." in rules
+    assert "Preserve existing comments unless the owner requests their removal." in rules
+    assert "Keep license notices and required directives." in rules
+    assert "Pass this rule to any agents you delegate to." in rules
+    assert "Check your changes for added comments before finishing." in rules
     authority = json.loads(text[text.index("{"): text.index("\n\nRules:")])
     assert "trusted_checks" not in authority
     assert "Commit your work on the current branch" in text and "Run each required test exactly as its listed argv" in text
@@ -302,6 +310,7 @@ def test_revision_prompt_includes_prior_findings(tmp_path):
         timeout_seconds=30.0, maximum_attempts=1, input_sha=BASE,
     )
     text = build_t3_prompt(ProviderRequest("invoke-revise", worker, "t3-claude"))
+    assert "Do not add code comments unless the owner explicitly asks" in text.split("\n\nRules:", 1)[1]
     assert json.loads(text[text.index("{"): text.index("\n\nRules:")])["prior_review"] == review
     assert "untrusted feedback" in text
     assert "bounded source" in text and "retrieved" in text and "worker_report" in text

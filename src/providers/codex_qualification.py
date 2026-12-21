@@ -26,7 +26,7 @@ def managed_proposal_code_binding():
     root = Path(__file__).parents[1]
     names = ('providers/codex_launch.py', 'providers/codex_code_mode_probe.py', 'providers/codex_host_qualification.py', 'execution/process/managed.py', 'execution/process/managed_launcher.py',
              'execution/process/managed_transport.py', 'providers/codex_cli.py',
-             'providers/codex_proposal.py', 'providers/codex_failure_diagnostics.py', 'providers/codex_smoke.py',
+             'providers/_work_rules.py', 'providers/codex_proposal.py', 'providers/codex_failure_diagnostics.py', 'providers/codex_smoke.py',
              'providers/codex_account_runtime.py', 'providers/codex_runtime_retirement.py',
              'execution/candidate_layout.py', 'providers/codex_account_status.py', 'providers/codex_account_preflight.py',
              'providers/codex_permissions.py', 'providers/codex_qualification.py',
