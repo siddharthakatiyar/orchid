@@ -262,6 +262,7 @@ class TruthSliceSupervisor:
         integration_mode: IntegrationMode | None = None,
         remote_run_prober=None,
         review_selector=None,
+        review_enabled: Callable[[], bool] | None = None,
         dependency_cache_root: str | Path | None = None,
         implementation_selector=None,
     ) -> None:
@@ -367,6 +368,7 @@ class TruthSliceSupervisor:
         # Optional ranked reviewer chain (supervisor.review_fallback): when set, each review step picks the first ready
         # candidate and falls over on a provider limit instead of using ``review_provider`` alone.
         self.review_selector = review_selector
+        self.review_enabled = review_enabled
         # Optional ranked implementers (supervisor.implementation_routing): when set, each attempt picks the best ready
         # candidate and, if the task may switch, continues on the next one from a checkpoint after a provider limit.
         self.implementation_selector = implementation_selector
@@ -496,6 +498,8 @@ class TruthSliceSupervisor:
             self._reconcile_amendments(contract_task)
             task = self._effective_task(contract_task)
             state = TaskState(durable["state"])
+            if state is TaskState.REVIEW and self.review_enabled and not self.review_enabled():
+                return self._outcome(str(task["task_id"]), reason="automatic_review_disabled")
             if state in {TaskState.READY, TaskState.RUNNING, TaskState.SELF_TEST, TaskState.RETRYABLE}:
                 from supervisor.review_continuation import enforce_review_only
                 enforce_review_only(self, task, role='implement')
@@ -1171,6 +1175,18 @@ class TruthSliceSupervisor:
                 verification_key,
                 details={"verification_artifact_id": artifact["id"]},
             )
+            if self.review_enabled and not self.review_enabled():
+                # Keep the verified SHA in REVIEW. No reviewer execution, vote, approval
+                # or publication exists until the owner enables review again.
+                held = self.store.transition_task(
+                    task_id, TaskState.REVIEW, reason="automatic_review_disabled",
+                    evidence=[self._artifact_evidence(artifact, "test_result"),
+                              self._commit_evidence("candidate", result.candidate_sha)],
+                    unless_stopped=True,
+                )
+                if held["state"] == TaskState.REVIEW.value:
+                    self._after_transition(TaskState.REVIEW)
+                return None
             self._prepare_review(task, result.to_dict(), artifact)
             return None
         self.store.finish_action(
@@ -1481,10 +1497,11 @@ class TruthSliceSupervisor:
             payload={"diff_path": str(diff_path), "diff_sha256": diff_hash, "context_path": str(context_path), "context_sha256": context_hash},
         )
         self.worktrees.make_execution_read_only(task_id, execution_id)
+        resuming = self.store.get_task(task_id)["state"] == TaskState.REVIEW.value
         action = self._plan_action(
             task_id,
             kind="DISPATCH_REVIEWER",
-            from_state=("REVIEW" if self.store.review_continuation(task_id) else "SELF_TEST"),
+            from_state="REVIEW" if resuming else "SELF_TEST",
             to_state="REVIEW",
             input_key=(candidate_sha + ':' + execution_id if self.store.review_continuation(task_id) else candidate_sha),
             reason_code="candidate_verified",
@@ -1495,7 +1512,7 @@ class TruthSliceSupervisor:
             ],
             details={"review_execution_id": execution_id},
         )
-        if self.store.review_continuation(task_id) is not None:
+        if resuming:
             self.store.finish_action(action['idempotency_key'], details={'review_request_sha256': request_hash})
             return
         transitioned = self.store.transition_task(

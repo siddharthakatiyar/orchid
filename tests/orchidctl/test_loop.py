@@ -124,6 +124,38 @@ def test_an_ordinary_api_task_is_accepted_by_the_supervisor_and_runs_to_done(rig
     assert rig.ctx.store.get_artifact(f"ticket-{TASK}")["kind"] == "task_contract"
 
 
+def test_disabled_review_keeps_one_verified_candidate_and_resumes_it(rig: Rig, api: Client) -> None:
+    api.post("/v1/tasks", rig.submission())
+    loop = _loop(rig, review_enabled=lambda: False)
+    assert loop.tick() == 1
+    store = rig.ctx.store
+    task = store.get_task(TASK)
+    assert task["state"] == "REVIEW"
+    before = service.task_document(rig.ctx, TASK)
+    assert before["candidate"] and before["last_verified"] == before["candidate"]
+    assert not store.list_reviews(TASK) and store.get_integration_result(TASK) is None
+    assert not any(e["role"] == "review" for e in store.list_executions(TASK))
+    assert not any(a["kind"] == "DISPATCH_REVIEWER" for a in store.list_actions(TASK))
+    assert any(e["details"].get("reason") == "automatic_review_disabled" for e in store.list_events(task_id=TASK))
+    assert not loop.pending() and loop.tick() == 0
+    assert service.capacity_document(rig.ctx, loop=loop)["dispatch"]["queued"] == 0
+    # Re-open the loop to exercise durable resumption, with no second implementation.
+    assert _loop(rig, review_enabled=lambda: False).tick() == 0
+    assert _loop(rig, review_enabled=lambda: True).tick() == 1
+    assert store.get_task(TASK)["state"] == "DONE"
+    assert len(store.get_task(TASK)["attempts"]) == 1
+    assert [r["candidate_sha"] for r in store.list_reviews(TASK)] == [before["candidate"]["sha"]]
+
+
+def test_a_held_review_can_still_be_cancelled(rig: Rig, api: Client) -> None:
+    api.post("/v1/tasks", rig.submission())
+    loop = _loop(rig, review_enabled=lambda: False)
+    assert loop.tick() == 1 and rig.ctx.store.get_task(TASK)["state"] == "REVIEW"
+    assert service.cancel(rig.ctx, TASK)["accepted"]
+    assert loop.tick() == 1 and rig.ctx.store.get_task(TASK)["state"] == "CANCELLED"
+    assert not rig.ctx.store.list_reviews(TASK)
+
+
 def test_a_high_risk_api_task_stops_at_the_human_gate(rig: Rig, api: Client) -> None:
     document = rig.submission()
     document["task"]["risk"] = "high_risk"

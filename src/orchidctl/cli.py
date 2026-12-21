@@ -641,6 +641,7 @@ def _cmd_serve(ctx: Context, args: argparse.Namespace) -> int:
             options_for = settings.options_for
         loop = SupervisorLoop(
             ctx, options_for, interval=args.loop_interval,
+            review_enabled=settings.review_enabled if settings else None,
             remote_run_prober=getattr(engine, "remote_run_prober", None),
             planner_for=settings.planner_for if settings and engine.plan else _loop_planner(args.loop_plan, engine),
         )

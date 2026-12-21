@@ -94,6 +94,7 @@ class SupervisorLoop:
     # The plan role (docs/PLANNER.md). Without one, plans written by hand still execute; a plan waiting for a generated
     # draft stays GENERATING until a loop with a planner runs.
     planner_for: PlannerFor | None = None
+    review_enabled: Callable[[], bool] | None = None
     _executor: Any = field(default=None, init=False)
     _reconciler: ProviderWaitReconciler | None = field(default=None, init=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
@@ -119,6 +120,8 @@ class SupervisorLoop:
         now = self.clock()
         work = []
         for task, cancelling in self.ctx.store.drive_candidates(DRIVEN_STATES):
+            if not cancelling and task["state"] == "REVIEW" and self.review_enabled and not self.review_enabled():
+                continue
             failure = self._failures.get(task["id"])
             if failure and failure.version is not None and failure.version != task["version"]:
                 self._recovered(task["id"])
@@ -310,7 +313,8 @@ class SupervisorLoop:
             # RETRYABLE task with a pending ``retry`` becomes READY inside the supervisor's own pass.
             prepare_integration_branch(project["repo_path"], ticket)
             supervisor = service.build_supervisor(
-                self.ctx, task["project_id"], project["repo_path"], **dict(self.options_for(self.ctx, task["project_id"]))
+                self.ctx, task["project_id"], project["repo_path"], review_enabled=self.review_enabled,
+                **dict(self.options_for(self.ctx, task["project_id"]))
             )
             supervisor.availability.clock = self.now  # one clock for retry_at and the probe schedule
             outcome = supervisor.run(ticket)

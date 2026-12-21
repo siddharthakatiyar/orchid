@@ -78,6 +78,26 @@ def test_the_single_implementer_form_runs_exactly_as_before():
     assert "implementation_selector" not in options and options["implementation_provider"] == "t3-claudeAgent"
 
 
+def test_ranked_policy_allows_only_the_review_switch_in_worker_settings(tmp_path, monkeypatch):
+    from orchidctl.worker_settings import WorkerSettings
+    engine = T3Engine(parse_t3_config(table()), Secret(TOKEN))
+    settings = WorkerSettings(engine, tmp_path)
+
+    async def discover():
+        return [dict(instance=i.instance_id, model=m, family=i.provider_family)
+                for i in engine.config.instances for m in i.models]
+
+    monkeypatch.setattr(settings, "discover", discover)
+    initial = settings.document()["settings"]
+    off = dict(initial, review_enabled=False)
+    assert settings.document({"previous": initial, "settings": off})["settings"] == off
+    restored = WorkerSettings(engine, tmp_path)
+    assert not restored.review_enabled() and restored.current is engine
+    with pytest.raises(ValueError, match="Ranked"):
+        settings.document({"previous": off, "settings": dict(off, timeout=off["timeout"] + 1)})
+    assert settings.document({"previous": off, "settings": initial})["settings"] == initial
+
+
 def test_ranked_implementers_parse_with_priors_and_the_first_is_the_primary():
     document = table(implementation={"allow_switch": True, "candidates": [
         dict(CLAUDE), {**CODEX, "prior": 1.5, "risk": {"high_risk": -3}, "size": {"large": 2}},

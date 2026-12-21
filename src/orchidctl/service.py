@@ -1164,7 +1164,10 @@ def _dispatch_snapshot(ctx, loop, providers, next_probe):
     control = ctx.store.get_control_mode()["mode"]
     now = loop.now() if loop else None
     waiting = len(ctx.store.list_tasks(state=TaskState.PROVIDER_WAIT))
-    queued = [row for row, _ in ctx.store.drive_candidates(DRIVEN_STATES) if row["id"] != active]
+    review_enabled = getattr(loop, "review_enabled", None)
+    held = review_enabled is not None and not review_enabled()
+    queued = [row for row, cancelling in ctx.store.drive_candidates(DRIVEN_STATES)
+              if row["id"] != active and (cancelling or row["state"] != "REVIEW" or not held)]
     if active:
         row = ctx.store.get_task(active)
         phase = row["state"].lower() if row else phase
