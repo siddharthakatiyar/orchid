@@ -563,6 +563,8 @@ class _Handler(BaseHTTPRequestHandler):
             raise _HttpError(409, "invalid_settings", "Refresh models and check the selected roles and timeout") from None
         except Exception:
             raise _HttpError(503, "settings_unavailable", "Worker settings are unavailable") from None
+        if change is not None:
+            self.server.intake_written()
         self._send(200, {"schema_version": service.schema.SCHEMA_VERSION, **result})
 
     def _preflight(self, query: dict[str, list[str]]) -> None:

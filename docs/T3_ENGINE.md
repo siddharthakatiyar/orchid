@@ -627,6 +627,14 @@ It atomically stores the result in worker-settings.json under the state root for
 A running supervisor keeps its original gateway. Ranked implementation policies remain host-managed.
 If a host configuration change removes a selected model, restore defaults before changing the host.
 
+The boolean `review_enabled` is true by default, including for settings saved before the field existed.
+Set it to false to stop new automatic reviews across this server. The reviewer order and independence
+rules are retained. Ranked hosts accept this switch while keeping model routing under host control.
+An in-flight review can finish. A newly verified candidate waits unpublished in `REVIEW` with reason
+`automatic_review_disabled`. It has no reviewer vote and uses no worker slot. Cancellation still works.
+Saving true wakes the loop and resumes eligible candidates at the verified commit. Task wall-clock
+budgets continue to apply while paused.
+
 The timeout is in seconds (60–7200). Automatic settlement defaults to on. After the second terminal
 snapshot, Orchid sends thread.settle with expectedLatestRunId. A later run invalidates the request.
 Settlement preserves history and has no effect on the verdict or the retry budget.

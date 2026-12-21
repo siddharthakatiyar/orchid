@@ -465,3 +465,44 @@ def test_worker_settings_are_live_persistent_and_validate_choices(tmp_path, monk
     assert WorkerSettings(base, tmp_path).current.config.provider_timeout_seconds == 900
     with pytest.raises(ValueError, match="Stale"):
         settings.document({"previous": previous, "settings": previous})
+
+
+def test_review_switch_survives_restart_and_preserves_unavailable_reviewers(tmp_path, monkeypatch):
+    from orchidctl.worker_settings import WorkerSettings
+    base = T3Engine(parse_t3_config(table()), Secret(TOKEN))
+    legacy = WorkerSettings.selection(base)
+    assert legacy.pop("review_enabled") is True
+    (tmp_path / "worker-settings.json").write_text(json.dumps(legacy))
+    settings = WorkerSettings(base, tmp_path)
+    choices = [dict(instance=i.instance_id, model=m, family=i.provider_family)
+               for i in base.config.instances for m in i.models]
+
+    async def discover():
+        return [c for c in choices if c["instance"] != base.review.instance_id]
+
+    monkeypatch.setattr(settings, "discover", discover)
+    before = settings.document()["settings"]
+    assert before["review_enabled"] is True
+    for bad in [False, None, "off", 0]:
+        invalid = dict(before, review_enabled=bad)
+        if bad is False:
+            invalid["reviewers"] = []
+        with pytest.raises(ValueError):
+            settings.document({"previous": before, "settings": invalid})
+    off = dict(before, review_enabled=False)
+    assert settings.document({"previous": before, "settings": off})["settings"] == off
+    assert not settings.review_enabled()
+    restored = WorkerSettings(base, tmp_path)
+    assert not restored.review_enabled() and restored.current.review_chain == base.review_chain
+    with pytest.raises(ValueError, match="Stale"):
+        settings.document({"previous": before, "settings": before})
+    with pytest.raises(ValueError, match="unavailable"):
+        settings.document({"previous": off, "settings": before})
+    assert not settings.review_enabled()
+
+    async def restored_choices():
+        return choices
+
+    monkeypatch.setattr(settings, "discover", restored_choices)
+    assert settings.document({"previous": off, "settings": before})["settings"] == before
+    assert settings.review_enabled()
