@@ -97,13 +97,15 @@ def provider_call_request(target: Any, *, escalation: bool = False) -> ActionReq
     """The facts of a routed provider call that a policy speaks about."""
 
     billing = str(getattr(target.billing_mode, "value", target.billing_mode))
+    estimate = _approved_estimate(target, billing)
     return ActionRequest(
         kind="provider_call",
         engine=target.engine_alias,
         provider=target.provider_alias,
         billing_mode=billing,
         runtime_seconds=float(target.timeout_seconds),
-        estimated_usd=_approved_estimate(target, billing),
+        estimated_usd=estimate,
+        approved_t3_estimate=target.engine_alias == "t3" and estimate is not None,
         escalation=escalation,
     )
 

@@ -17,7 +17,7 @@ Budget policy is applied on each supervisor pass. The final decision uses the se
 
 1. A precheck can stop work at an exhausted cap. A forecast may rule out a call. Only an explicitly approved T3 route can reserve an estimate.
 2. A selected subscription or offline route can run without a paid reservation, subject to the other applicable checks. An unknown billing mode blocks dispatch.
-3. Paid calls need a task ceiling and, for plan children, a plan ceiling. The default requires a provider-enforced bound. T3 implementation and review can instead use an owner-approved per-attempt estimate under [the T3 policy](T3_ENGINE.md#metered-workers). Actual spend can exceed the estimate and any remaining allowance.
+3. Paid calls need a task ceiling unless the owner approved T3 estimated spend. Plan children also need a plan ceiling. The default requires a provider-enforced bound. T3 implementation and review can instead use an owner-approved per-attempt estimate under [the T3 policy](T3_ENGINE.md#metered-workers). Actual spend can exceed the estimate and any remaining allowance.
 4. The reservation path checks reported costs and outstanding reservations for the task, project day and plan inside one SQLite write transaction. Duplicate invocation IDs and reservations exceeding any applicable allowance are refused. An unreported reservation stays held across restart and UTC rollover.
 5. A matching cost report settles the reservation. Recorded costs remain in the event log. Unreported amounts must be treated as unknown, including when assessing benchmark costs. An unreported reservation needs reconciliation before its allowance can be reused.
 

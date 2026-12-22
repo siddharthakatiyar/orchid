@@ -272,6 +272,7 @@ class ActionRequest:
     # The directory a command runs in (an attempt worktree). Path arguments of commands with built-in argument rules
     # must stay inside it; without one, those paths are judged lexically (no absolute path, no ``~``, no ``..`` escape).
     worktree: str | None = None
+    approved_t3_estimate: bool = False
 
 
 @dataclass(frozen=True)
@@ -335,9 +336,11 @@ def evaluate(policy: ProjectPolicy, request: ActionRequest) -> Decision:
     if request.billing_mode == "api":
         if "paid_api_spend" in policy.human_grant_required:
             reasons.append("paid_api_spend_needs_grant")
-        elif request.estimated_usd is None or not policy.budget.max_usd_per_task:
+        elif request.estimated_usd is None or (
+            not policy.budget.max_usd_per_task and not (request.engine == "t3" and request.approved_t3_estimate)
+        ):
             reasons.append("budget_not_established")
-        elif request.estimated_usd > policy.budget.max_usd_per_task:
+        elif policy.budget.max_usd_per_task and request.estimated_usd > policy.budget.max_usd_per_task:
             reasons.append("budget_exceeded")
     if request.escalation and "escalation" in policy.human_grant_required:
         reasons.append("escalation_needs_grant")

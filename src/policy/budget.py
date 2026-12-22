@@ -99,14 +99,15 @@ class BudgetGuard:
         """Reserve a provider bound or approved estimate under a single SQLite write lock. Never reuse an invocation ID."""
         if billing_mode in ("subscription", "offline"):
             return self.check(task, role, billing_mode=billing_mode)
-        if bound_usd is None and approved_estimate is not None:
+        estimated = bound_usd is None and approved_estimate is not None
+        if estimated:
             bound_usd = approved_estimate
         if billing_mode != "api" or not invocation or not _amount(bound_usd) or not bound_usd:
             return BudgetVerdict("call", message="no verified unmetered route or provider-enforced paid-call bound")
-        return self._decide(task, role, billing_mode, (invocation, bound_usd))
+        return self._decide(task, role, billing_mode, (invocation, bound_usd), estimated=estimated)
 
     def _decide(self, task: Mapping[str, Any], role: str, billing: str,
-                reservation: tuple[str, float] | None) -> BudgetVerdict | None:
+                reservation: tuple[str, float] | None, *, estimated: bool = False) -> BudgetVerdict | None:
         task_cap = task_limit_usd(task, self.policy)
         daily = (self.policy.max_usd_per_day or None) if self.policy else None
         estimate = self.estimate(task, role) if self.estimate else None
@@ -128,7 +129,7 @@ class BudgetGuard:
                 if reservation and spent + reservation[1] > limit:
                     return BudgetVerdict(scope, limit, spent, message=f"the paid-call reservation exceeds the remaining {scope} allowance")
             if reservation:
-                if task_cap is None or (window["plan_id"] and window["plan_cap"] is None):
+                if (task_cap is None and not (estimated and self.policy is not None)) or (window["plan_id"] and window["plan_cap"] is None):
                     return BudgetVerdict("call", message="paid work needs a task allowance and a shared ceiling for plan children")
             elif billing not in {"precheck", "subscription", "offline"}:
                 return BudgetVerdict("call", message="unknown or paid billing needs a bounded reservation")

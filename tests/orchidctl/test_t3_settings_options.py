@@ -88,7 +88,7 @@ def test_invalid_options_do_not_persist(tmp_path):
         assert not settings.path.exists()
 
 
-@pytest.mark.parametrize("case", ["approved", "no_policy_grant", "no_guard", "overrun", "unknown", "ranked", "reviewer", "unaffordable"])
+@pytest.mark.parametrize("case", ["approved", "no_policy_grant", "no_guard", "overrun", "unknown", "ranked", "reviewer", "unaffordable", "unlimited"])
 def test_metered_worker_requires_policy_and_reservation(tmp_path, case):
     from orchidctl.service import budget_guard_for
 
@@ -103,7 +103,7 @@ def test_metered_worker_requires_policy_and_reservation(tmp_path, case):
         "allowed_engines": ["t3"], "allowed_providers": [provider_alias("claudeAgent"), provider_alias("codex")],
         "test_commands": [" ".join(fixture.ticket["required_tests"][0]["command"][:3])],
         "max_runtime_seconds": 3600, "human_grant_required": grants,
-        "budget": {"max_usd_per_task": 1, "max_usd_per_day": 3},
+        "budget": {} if case == "unlimited" else {"max_usd_per_task": 1, "max_usd_per_day": 3},
     }, actor="owner", reason="test")
     worker = demo_t3_worker(fixture, LocalProcessRunner(tmp_path / "logs"))
 
