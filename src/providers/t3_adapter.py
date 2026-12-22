@@ -43,6 +43,7 @@ from .outcome import AdapterArtifact, AdapterStatus, RawAdapterOutcome
 from .t3_approvals import ApprovalAuthorizer, ApprovalVerdict, DeclineAllAuthorizer, build_query
 from .t3_client import Secret, T3Client, T3Error
 from .t3_config import T3EngineConfig, T3InstanceDescriptor, t3_availability_key
+from .t3_options import model_options, valid_options
 from .t3_protocol import (
     METHOD_DISPATCH_COMMAND,
     METHOD_GET_CONFIG,
@@ -586,6 +587,7 @@ class T3ThreadAdapter:
         config: T3EngineConfig,
         instance_id: str,
         model: str | None = None,
+        model_options: tuple[tuple[str, str | bool], ...] = (),
         authorizer: ApprovalAuthorizer | Callable[[ProviderRequest], ApprovalAuthorizer] | None = None,
         availability: Any | None = None,
         clock: Callable[[], datetime] | None = None,
@@ -598,6 +600,7 @@ class T3ThreadAdapter:
         self.config = config
         self.instance_id = instance_id
         self.model = model or selected_target.native_model_id
+        self.model_options = model_options
         self._authorizer = authorizer or DeclineAllAuthorizer()  # an authorizer, or a per-request factory
         self._availability = availability
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -630,6 +633,11 @@ class T3ThreadAdapter:
         return self.config.descriptor(self.instance_id)
 
     @property
+    def launch_options(self):
+        fixed = self.descriptor.options if self.descriptor else ()
+        return (*fixed, *({"id": key, "value": value} for key, value in self.model_options))
+
+    @property
     def availability_key(self) -> str:
         provider, account = t3_availability_key(self.instance_id, self.model)
         return f"{provider}/{account}"
@@ -640,7 +648,7 @@ class T3ThreadAdapter:
             return PreflightResult("misconfigured", "t3_instance_undeclared")
         if not descriptor.enabled:
             return PreflightResult("disabled", "t3_instance_disabled")
-        if self.model not in descriptor.models:
+        if not descriptor.accepts_model(self.model):
             return PreflightResult("misconfigured", "t3_model_not_declared")
         if not descriptor.supports_restricted_mode:
             return PreflightResult("misconfigured", "t3_restricted_mode_unsupported")
@@ -733,6 +741,8 @@ class T3ThreadAdapter:
             # are not this attempt's. Nothing is sent, nothing is written into this checkout.
             return AdapterStatus.MISCONFIGURED, "t3_attempt_binding_mismatch", {}
         state.binding = expected
+        if getattr(self.selected_target, "billing_mode", None) == "api" and self._dispatch_guard is None:
+            return AdapterStatus.MISCONFIGURED, "t3_policy_blocked", {}
         if self._dispatch_guard is not None:
             try:
                 refusal = self._dispatch_guard(request)
@@ -778,6 +788,7 @@ class T3ThreadAdapter:
             "instance_id": self.instance_id,
             "model": self.model,
             "role": worker.role,
+            **({"model_options": dict(self.model_options)} if self.model_options else {}),
         }
 
     def remote_run_record(self, request: ProviderRequest, state: _AttemptState) -> dict[str, Any]:
@@ -826,6 +837,8 @@ class T3ThreadAdapter:
         command_id = safe_id(execution_id, label="execution_id")
         state = _AttemptState.load(path, command_id)
         expected = {key: record.get(key) for key in _BINDING_KEYS}
+        if "model_options" in record:
+            expected["model_options"] = record["model_options"]
         if state.loaded and state.binding != expected:
             # Not this run's record (no binding, or another checkout / project / instance / model / role under the same
             # execution id, e.g. a state directory shared across projects): neither its thread nor its final report is
@@ -865,6 +878,11 @@ class T3ThreadAdapter:
         worktree, project = record.get("worktree_path"), record.get("project_id")
         if not isinstance(worktree, str) or project != self.config.project_id:
             return None
+        from .t3_options import parse_options
+        options = parse_options(record.get("model_options", {}))
+        fixed = self.descriptor.options if self.descriptor else ()
+        if {entry["id"] for entry in fixed}.intersection(dict(options)):
+            return None
         payload = launch_payload(
             command_id=str(record.get("launch_command_id") or state.command_id),
             project_id=self.config.project_id,
@@ -873,7 +891,7 @@ class T3ThreadAdapter:
             model=self.model,
             worktree_path=worktree,
             branch=record.get("branch") if isinstance(record.get("branch"), str) else None,
-            options=(self.descriptor.options if self.descriptor else ()),
+            options=(*fixed, *({"id": key, "value": value} for key, value in options)),
         )
         async with T3Client(self.config.url, token) as client:
             await self._check_server(client, token)
@@ -1038,9 +1056,17 @@ class T3ThreadAdapter:
             # Restart after the run already finished: no connection needed.
             return await self._finish(request, None, state, ThreadView(), cancelled=False, terminal=state.final)
         async with T3Client(self.config.url, token) as client:
-            await self._check_server(client, token)
+            server = await self._check_server(client, token)
             self._live(cancellation, deadline)
             if state.thread_id is None:
+                descriptor = self.descriptor
+                if descriptor and (self.model_options or self.model not in descriptor.models):
+                    providers = (server or {}).get("providers") or []
+                    models = [m for p in providers if isinstance(p, dict) and p.get("instanceId") == self.instance_id
+                              and p.get("enabled") is True and p.get("status") == "ready"
+                              for m in p.get("models") or [] if isinstance(m, dict) and m.get("slug") == self.model]
+                    if len(models) != 1 or not valid_options(self.model_options, model_options(models[0], descriptor.options)):
+                        raise _Stop(AdapterStatus.MISCONFIGURED, "t3_model_options_unavailable")
                 # Durable before the thread can exist: this attempt's own record (binding, prompt ``unsent``), so a launch
                 # that fails or is lost leaves evidence that no prompt was sent, and recovery can conclude the thread idle.
                 state.save()
@@ -1108,7 +1134,7 @@ class T3ThreadAdapter:
                 state.save()
         raise T3Error("t3_call_failed", _PREVIOUSLY_REJECTED)
 
-    async def _check_server(self, client: T3Client, token: Secret | None) -> None:
+    async def _check_server(self, client: T3Client, token: Secret | None) -> Mapping[str, Any] | None:
         """Run on every connection before it is used: refuses auto-routing and any server version the owner did not
         approve (``[t3] accepted_server_versions``)."""
 
@@ -1137,6 +1163,8 @@ class T3ThreadAdapter:
                 AdapterStatus.MISCONFIGURED, "t3_version_not_pinned", server_version=_safe_version(reported, token)
             )
 
+        return config
+
     async def _launch(
         self, client: T3Client, request: ProviderRequest, state: _AttemptState
     ) -> tuple[str, ThreadView]:
@@ -1149,7 +1177,7 @@ class T3ThreadAdapter:
             model=self.model,
             worktree_path=str(worker.worktree_path),
             branch=worker.branch,
-            options=(self.descriptor.options if self.descriptor else ()),
+            options=self.launch_options,
         )
         result = await client.call(METHOD_LAUNCH_THREAD, payload)
         if not isinstance(result, Mapping) or not isinstance(result.get("threadId"), str):
@@ -1492,7 +1520,8 @@ class T3ThreadAdapter:
         return ProviderUsage(
             input_tokens=sum(turn.input_tokens for turn in turns),
             output_tokens=sum(turn.output_tokens for turn in turns),
-            cost_usd=sum(costs) if all(cost is not None for cost in costs) else None,
+            cost_usd=sum(costs) if all(turn.complete and turn.cost_usd is not None and
+                                       0 <= turn.cost_usd < float("inf") for turn in turns) else None,
             provider_reported=True,
         )
 

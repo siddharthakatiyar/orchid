@@ -15,10 +15,10 @@ Budget policy is applied on each supervisor pass. The final decision uses the se
 
 ## Before a provider invocation
 
-1. A precheck can stop work at an exhausted cap. An estimate may rule out a call. It cannot authorize spending.
+1. A precheck can stop work at an exhausted cap. A forecast may rule out a call. Only an explicitly approved T3 route can reserve an estimate.
 2. A selected subscription or offline route can run without a paid reservation, subject to the other applicable checks. An unknown billing mode blocks dispatch.
-3. A paid API route needs a positive provider-enforced upper bound and a task ceiling. A plan child also needs the plan ceiling. **No current production adapter supplies that bound.** Setting the dollar limit higher will not enable such a route.
-4. The reservation path checks reported costs and outstanding reservations for the task, project day and plan inside one SQLite write transaction. Duplicate invocation IDs and bounds exceeding any applicable allowance are refused. An unreported reservation stays held across restart and UTC rollover.
+3. Paid calls need a task ceiling and, for plan children, a plan ceiling. The default requires a provider-enforced bound. T3 implementation and review can instead use an owner-approved per-attempt estimate under [the T3 policy](T3_ENGINE.md#metered-workers). Actual spend can exceed the estimate and any remaining allowance.
+4. The reservation path checks reported costs and outstanding reservations for the task, project day and plan inside one SQLite write transaction. Duplicate invocation IDs and reservations exceeding any applicable allowance are refused. An unreported reservation stays held across restart and UTC rollover.
 5. A matching cost report settles the reservation. Recorded costs remain in the event log. Unreported amounts must be treated as unknown, including when assessing benchmark costs. An unreported reservation needs reconciliation before its allowance can be reused.
 
 An exhausted limit blocks the task. The owner can inspect `budget_status` on the task document and the reason on the event. A retry repeats admission with the current policy. A new submission is required to change a fixed contract. No automatic increase is made.

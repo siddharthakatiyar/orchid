@@ -103,6 +103,20 @@ class ProviderGateway:
         mode = getattr(getattr(adapter, "selected_target", None), "billing_mode", None)
         return str(getattr(mode, "value", mode) or "unknown")
 
+    def approved_estimate(self, provider_name: str, store: Any, project_id: str) -> float | None:
+        from policy import gate
+        from .t3_adapter import T3ThreadAdapter
+
+        adapter = self._registry.get(provider_name)
+        if not isinstance(adapter, T3ThreadAdapter) or adapter._dispatch_guard is None:
+            return None
+        target = adapter.selected_target
+        if target.billing_mode != "api" or not target.allow_estimated_spend or target.provider_alias != provider_name:
+            return None
+        call = gate.provider_call_request(target)
+        result = gate.authorize(store, project_id, call, per_call_grant=False)
+        return call.estimated_usd if result.source == gate.STANDING_POLICY else None
+
     def identity(self, provider_name: str) -> AdapterIdentity | None:
         """Return the registered identity without invoking or preflighting a provider."""
 

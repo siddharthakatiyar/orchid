@@ -186,8 +186,7 @@ first, ties in list order. The first one that passes is used:
 - not already tried in this attempt;
 - not out of credit (`credits_exhausted` in the tracker, see "Credit exhaustion") and not limited until a time still in the
   future (`t3/<instance>/<model>`, as for reviewers);
-- not API-billed, unless the standing policy allows that spend (owner decision 12: never spend without asking). The T3
-  engine refuses `billing_mode = "api"` at load today, so this is a second gate;
+- not API-billed, unless the standing policy allows that spend (owner decision 12: never spend without asking). The host must also approve estimated spending.
 - adapter preflight passes; the submission's `provider.constraints` allow it (`allowed_providers`, `allowed_models`,
   `denied_models`; wire aliases are lower-case, so `t3-claudeAgent` is written `t3_claudeagent` there); and the project's
   standing policy allows the provider call.
@@ -310,9 +309,7 @@ the owner can.
    attempt's runtime, the instance's `billing_mode`) must be inside the project's standing policy, as on the native path.
    Otherwise nothing is sent to T3 (not even a connection), a `policy_authorization` artifact records the refusal, and the
    attempt is `MISCONFIGURED` (`t3_policy_blocked`), which blocks the task for a human instead of retrying it.
-   The T3 engine supports **subscription (plan-billed) instances only for now**: `billing_mode` may be omitted or
-   `"subscription"`; `"api"` is refused when the config is loaded, because this check has no per-call cost estimate and
-   an API-billed call could never satisfy a standing policy's budget rule.
+   Billing defaults to subscription. See [metered workers](#metered-workers) for explicit API approval.
 1. `server.getConfig`: refuse (`MISCONFIGURED`, `t3_auto_routing_enabled`) if `loadBalancingEnabled`,
    `snoozeLimitedThreads`, `autoResumeLimitedThreads` or `continueThreadsAfterServerUpdate` is on anywhere in the visible
    config (a project override included). **`continueThreadsAfterServerUpdate` defaults to on in 0.1.15**: on a T3 restart it
@@ -613,12 +610,36 @@ worker's file edits and the test run were accepted by the standing policy, a `cd
 `command_unreadable`, and the next prompt wording (plain argv, `--trailer`, no `cd`, no attribution trailers) made the worker comply.
 T3 writes its own checkpoint commits under `refs/t3/orchestration-v2/checkpoints/` into the repository.
 
+### Metered workers
+
+For an API-billed implementation or review instance, explicitly set all three fields on that instance.
+The amount below is illustrative. Choose an estimate per attempt for the models allowed on that route.
+
+```toml
+billing_mode = "api"
+allow_estimated_spend = true
+estimated_usd = 0.50
+```
+
+The project policy must allow T3 and the exact provider, establish a positive per-task budget and
+omit `paid_api_spend` from `human_grant_required`. Preserve the remaining grant requirements.
+A plan child needs a shared plan budget. Planning itself remains unmetered only.
+
+**Actual spending can exceed the estimate and the budget.** Admission reserves the estimate before
+each attempt, including retries and fallback. A reported cost replaces the reservation even if higher.
+In `budget_status.metered_attempts`, a null `reported_usd` means the cost remains unknown and the
+reservation stays held across restarts and day changes. See [budget accounting](BUDGET.md).
+
 ### Worker settings
 
 With the T3 loop enabled, authenticated GET /v1/worker-settings returns the current settings, host
 defaults and ready T3 models. Only models both reported by server.getConfig and listed on an enabled
 instance in the host configuration appear. To make another model selectable, include its exact slug in
-that instance's models array. Keep provider families and billing modes accurate. A mixed-provider
+that instance's models array. Alternatively, set `discover_models = true` on an instance to accept
+all its advertised models. The host still needs a default model. The `unavailable` list explains
+missing configuration, disabled instances and readiness. Each choice exposes supported boolean
+and select controls. Role settings may include an `options` object keyed by control ID. Fixed host
+options take precedence and cannot be edited. Orchid checks selections at save and launch. Keep provider families and billing modes accurate. A mixed-provider
 gateway should only list models belonging to the family declared for that instance.
 
 POST the previous settings as `previous` and the entire proposed selection as `settings` to the same

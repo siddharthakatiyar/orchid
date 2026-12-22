@@ -73,6 +73,8 @@ class T3RoleTarget:
     native_model_id: str
     timeout_seconds: float
     billing_mode: str = "subscription"
+    estimated_usd: float | None = None
+    allow_estimated_spend: bool = False
 
 
 class T3Engine:
@@ -112,6 +114,10 @@ class T3Engine:
         self.review: T3RoleBinding = self.review_chain[0] if self.review_chain else self.last_resort  # type: ignore[assignment]
         # The optional plan role (``[t3.roles.plan]``, docs/PLANNER.md): a read-only run in its own gateway.
         self.plan: T3RoleBinding | None = config.role("plan")
+        if self.plan is not None:
+            plan_descriptor = config.descriptor(self.plan.instance_id)
+            if plan_descriptor is None or plan_descriptor.billing_mode != "subscription":
+                raise T3EngineError("t3 plan role supports subscription billing only")
         problems = [f"{binding.role} {binding.instance_id}: {code}" for binding, code in self.preflight() if code]
         if problems:
             raise T3EngineError("t3 engine is not ready: " + ", ".join(problems))
@@ -126,6 +132,8 @@ class T3Engine:
             native_model_id=binding.model,
             timeout_seconds=self.config.provider_timeout_seconds,
             billing_mode=descriptor.billing_mode,
+            estimated_usd=descriptor.estimated_usd,
+            allow_estimated_spend=descriptor.allow_estimated_spend,
         )
 
     def _dispatch_guard(self, ctx: Any, project_id: str, binding: T3RoleBinding):
@@ -139,6 +147,12 @@ class T3Engine:
             call = policy_gate.provider_call_request(target)
             result = policy_gate.authorize(ctx.store, project_id, call, per_call_grant=False)
             if result.source == policy_gate.STANDING_POLICY:
+                if target.billing_mode == "api" and not any(
+                    row["invocation_id"] == request.invocation_id and row["reported_usd"] is None
+                    and row["estimated_usd"] == call.estimated_usd
+                    for row in ctx.store.metered_attempts(str(request.worker.task_id))
+                ):
+                    return "metered_reservation_missing"
                 return None
             try:
                 policy_gate.record_authorization(
@@ -146,6 +160,7 @@ class T3Engine:
                     artifact_id=f"policy-authorization-{request.invocation_id}", stage=request.worker.role, result=result,
                     subject={"kind": "provider_call", "role": request.worker.role, "engine": call.engine,
                              "provider": call.provider, "billing_mode": call.billing_mode,
+                             **({"estimated_usd": call.estimated_usd} if call.estimated_usd is not None else {}),
                              "invocation_id": request.invocation_id},
                 )
             except Exception:
@@ -158,7 +173,7 @@ class T3Engine:
     def _adapter(self, binding: T3RoleBinding, config: T3EngineConfig, **kwargs: Any) -> T3ThreadAdapter:
         return T3ThreadAdapter(
             selected_target=self._target(binding), config=config, instance_id=binding.instance_id,
-            model=binding.model, token=self._token, **kwargs,
+            model=binding.model, token=self._token, model_options=binding.options, **kwargs,
         )
 
     def preflight(self) -> list[tuple[T3RoleBinding, str | None]]:
@@ -283,6 +298,9 @@ class T3Engine:
 
         if self.plan is None:
             return None
+        descriptor = self.config.descriptor(self.plan.instance_id)
+        if descriptor is None or descriptor.billing_mode != "subscription":
+            return None
         from planner.generate import GatewayPlanner
 
         config = replace(
@@ -323,7 +341,7 @@ class T3Engine:
         instance_id, model = record.get("instance_id"), record.get("model")
         descriptor = self.config.descriptor(str(instance_id))
         project = record.get("project_id")
-        if record.get("engine") != "t3" or descriptor is None or model not in descriptor.models or not project:
+        if record.get("engine") != "t3" or descriptor is None or not isinstance(model, str) or not descriptor.accepts_model(model) or not project:
             return False
         state_path = record.get("state_path")
         config = replace(

@@ -404,3 +404,19 @@ def test_wall_clock_survives_restart_and_stops_review(rig: Rig, monkeypatch):
     assert task["state"] == "BLOCKED" and calls == ["implement"]
     assert task["budget_status"]["remaining_seconds"] == 0 and "wall clock" in task["budget_status"]["stop_reason"]
     assert_valid(task, "task")
+
+
+def test_task_budget_discloses_unsettled_and_over_estimate_attempts(rig: Rig):
+    submit(rig, usd=1)
+    guard = BudgetGuard(rig.ctx.store)
+    assert not guard.reserve(state(rig.ctx), "implement", "paid", billing_mode="api", approved_estimate=0.3)
+    doc = service.task_document(rig.ctx, TASK)
+    assert_valid(doc, "task")
+    assert doc["budget_status"]["metered_attempts"] == [
+        {"invocation_id": "paid", "estimated_usd": 0.3, "reported_usd": None}
+    ]
+    report_cost(rig.ctx.store, 1.2, "paid")
+    doc = service.task_document(rig.ctx, TASK)
+    assert_valid(doc, "task")
+    assert doc["budget_status"]["metered_attempts"][0]["reported_usd"] == 1.2
+    assert guard.reserve(state(rig.ctx), "review", "next", billing_mode="api", approved_estimate=0.1).scope == "task"

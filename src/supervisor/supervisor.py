@@ -219,7 +219,7 @@ class _ConfiguredCallOutcome:
     budget_stop: str | None = None
 
 
-def _implementer_refusal(selector: Any, candidate: ImplementerCandidate, task: Mapping[str, Any]) -> str | None:
+def _implementer_refusal(selector: Any, candidate: ImplementerCandidate, task: Mapping[str, Any], supervisor: Any = None) -> str | None:
     """Why ``candidate`` may not implement ``task`` whatever its availability (``None`` when it may): the selector's
     refusal (preflight, constraints, policy), or an API-billed candidate the policy does not allow to spend."""
 
@@ -228,6 +228,9 @@ def _implementer_refusal(selector: Any, candidate: ImplementerCandidate, task: M
     except Exception:
         refusal = "selector_error"
     if refusal is None and candidate.billing_mode != "subscription":
+        if (candidate.billing_mode == "api" and getattr(supervisor, "budget_guard", None) is not None
+                and supervisor.gateway.approved_estimate(candidate.provider, supervisor.store, task["project_id"])):
+            return None
         return "api_billing_needs_approval"  # a selector that forgot the policy check: never spend unasked
     if refusal and candidate.billing_mode != "subscription" and not str(refusal).startswith("api_billing"):
         return f"api_billing_needs_approval:{refusal}"
@@ -675,16 +678,16 @@ class TruthSliceSupervisor:
             raise BudgetStop("budget_exhausted: wall clock expired since first attempt")
         return True
 
-    def _admit_provider(self, task_id, role, invocation, billing, token):
-        """The final dispatch check uses the selected adapter, including every fallback.
-
-        Current production adapters do not enforce a paid-call bound. Refuse those routes
-        until an adapter can guarantee its own ceiling. Never turn a price estimate into a grant.
-        """
+    def _admit_provider(self, task_id, role, invocation, billing, token, provider=None):
         if self.budget_guard is None:
+            if billing == "api":
+                raise BudgetStop("budget_exhausted: metered T3 routes require budget accounting")
             return None
         durable = self.store.get_task(task_id)
-        denied = self.budget_guard.reserve(durable, role, invocation, billing_mode=billing)
+        estimate = None
+        if billing == "api" and provider:
+            estimate = self.gateway.approved_estimate(provider, self.store, durable["project_id"])
+        denied = self.budget_guard.reserve(durable, role, invocation, billing_mode=billing, approved_estimate=estimate)
         if denied:
             raise BudgetStop(denied.reason)
         remaining = remaining_seconds(durable, self.budget_guard.now())
@@ -2198,7 +2201,7 @@ class TruthSliceSupervisor:
                 reason, until = blocked
                 skipped.append({**entry, "reason": reason, **({"retry_at": stamp(until)} if until else {})})
                 continue
-            refusal = _implementer_refusal(self.implementation_selector, candidate, task)
+            refusal = _implementer_refusal(self.implementation_selector, candidate, task, self)
             if refusal:
                 skipped.append({**entry, "reason": refusal})
                 continue
@@ -2218,7 +2221,7 @@ class TruthSliceSupervisor:
             if candidate.provider in exclude:
                 continue
             blocked = unavailable(self.availability, candidate, now)
-            if blocked is None or _implementer_refusal(self.implementation_selector, candidate, task) is not None:
+            if blocked is None or _implementer_refusal(self.implementation_selector, candidate, task, self) is not None:
                 continue
             reason, until = blocked
             if reason == "credits_exhausted":
@@ -3860,9 +3863,10 @@ class TruthSliceSupervisor:
                 self._register_token(request.worker.execution_id, token)
                 timer = None
                 try:
-                    if self.budget_guard is not None:
+                    if self.budget_guard is not None or isinstance(self.gateway, ProviderGateway):
                         timer = self._admit_provider(task_id, request.worker.role, request.invocation_id,
-                                                     self.gateway.billing_mode(request.provider_name), token)
+                                                     self.gateway.billing_mode(request.provider_name), token,
+                                                     request.provider_name)
                     if token.cancelled:
                         raise ClaimUnavailableError('provider dispatch stopped')
                     raw = self.gateway.invoke(request, token)
