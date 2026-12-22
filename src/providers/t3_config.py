@@ -62,6 +62,7 @@ from __future__ import annotations
 import errno
 import ipaddress
 import json
+import math
 import os
 import re
 import stat
@@ -92,6 +93,10 @@ MAX_TOKEN_FILE_BYTES = 4096
 _TABLE_KEYS = frozenset({
     "url", "project_id", "token_env", "token_file", "state_dir", "approval_timeout_seconds", "require_server_config",
     "allow_plaintext_network", "provider_timeout_seconds", "instances", "roles", "project_ids", "accepted_server_versions",
+})
+_INSTANCE_KEYS = frozenset({
+    "instance_id", "provider_family", "models", "approval_support", "enabled", "options",
+    "discover_models", "billing_mode", "estimated_usd", "allow_estimated_spend",
 })
 
 
@@ -160,17 +165,55 @@ class T3InstanceDescriptor:
     # API-billed instance could never pass a standing policy's budget rule (budget_not_established).
     billing_mode: str = "subscription"
 
+    discover_models: bool = False
+    estimated_usd: float | None = None
+    allow_estimated_spend: bool = False
+
+    def accepts_model(self, model: str) -> bool:
+        return isinstance(model, str) and (model in self.models or (self.discover_models and bool(_MODEL.fullmatch(model))))
+
     def __post_init__(self) -> None:
+        if type(self.discover_models) is not bool:
+            raise ContractValidationError("discover_models must be a boolean")
+        if type(self.allow_estimated_spend) is not bool:
+            raise ContractValidationError(
+                f"t3 instance {self.instance_id}: allow_estimated_spend must be true or false"
+            )
         if not _NAME.fullmatch(self.instance_id or ""):
             raise ContractValidationError("t3 instance_id is not a valid name")
         # Families decide reviewer independence: "Anthropic" and "anthropic " are the same family.
         object.__setattr__(self, "provider_family", independence_key(self.provider_family or ""))
         if not _NAME.fullmatch(self.provider_family):
             raise ContractValidationError("t3 provider_family is not a valid name")
-        if self.billing_mode != "subscription":
+        if type(self.billing_mode) is not str or self.billing_mode not in ("subscription", "api"):
             raise ContractValidationError(
                 f"t3 instance {self.instance_id}: billing_mode {self.billing_mode!r} is not supported; "
-                "the T3 engine supports subscription billing only for now"
+                "expected 'subscription' or 'api'"
+            )
+        if self.estimated_usd is not None:
+            if isinstance(self.estimated_usd, bool) or not isinstance(self.estimated_usd, (int, float)):
+                raise ContractValidationError(
+                    f"t3 instance {self.instance_id}: estimated_usd must be a finite positive number"
+                )
+            try:
+                estimate = float(self.estimated_usd)
+            except OverflowError:
+                estimate = math.inf
+            if not math.isfinite(estimate) or estimate <= 0:
+                raise ContractValidationError(
+                    f"t3 instance {self.instance_id}: estimated_usd must be a finite positive number"
+                )
+            object.__setattr__(self, "estimated_usd", estimate)
+        if self.billing_mode == "subscription":
+            if self.allow_estimated_spend or self.estimated_usd is not None:
+                raise ContractValidationError(
+                    f"t3 instance {self.instance_id}: subscription billing must not set "
+                    "estimated_usd or allow_estimated_spend"
+                )
+        elif not self.allow_estimated_spend or self.estimated_usd is None:
+            raise ContractValidationError(
+                f"t3 instance {self.instance_id}: api billing requires allow_estimated_spend = true and a finite "
+                "positive estimated_usd; otherwise subscription billing only"
             )
         if not self.models or not all(_MODEL.fullmatch(model) for model in self.models):
             raise ContractValidationError(f"t3 instance {self.instance_id} needs at least one valid model")
@@ -192,7 +235,7 @@ class T3InstanceDescriptor:
         return t3_availability_key(self.instance_id, model)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "instance_id": self.instance_id,
             "provider_family": self.provider_family,
             "models": list(self.models),
@@ -200,6 +243,10 @@ class T3InstanceDescriptor:
             "enabled": self.enabled,
             "billing_mode": self.billing_mode,
         }
+        if self.billing_mode == "api":
+            data["estimated_usd"] = self.estimated_usd
+            data["allow_estimated_spend"] = self.allow_estimated_spend
+        return data
 
 
 def independence_key(value: Any) -> str:
@@ -219,6 +266,7 @@ class T3RoleBinding:
     role: str
     instance_id: str
     model: str
+    options: tuple[tuple[str, str | bool], ...] = ()
 
     def __post_init__(self) -> None:
         if self.role not in ROLE_NAMES:
@@ -440,9 +488,14 @@ class T3EngineConfig:
             raise ContractValidationError(
                 f"t3 role {binding.role}: instance {binding.instance_id} does not declare approval-required"
             )
-        if binding.model not in descriptor.models:
+        if not descriptor.accepts_model(binding.model):
             raise ContractValidationError(
                 f"t3 role {binding.role}: model {binding.model} is not declared for {binding.instance_id}"
+            )
+        if binding.role == "plan" and descriptor.billing_mode != "subscription":
+            raise ContractValidationError(
+                f"t3 role plan: instance {binding.instance_id} uses {descriptor.billing_mode} billing; "
+                "plan role supports subscription billing only"
             )
 
     def role(self, name: str) -> T3RoleBinding | None:
@@ -534,6 +587,12 @@ def parse_t3_config(data: Mapping[str, Any]) -> T3EngineConfig:
     for raw in table.get("instances", []):
         if not isinstance(raw, Mapping):
             raise ContractValidationError("each t3 instance must be an object")
+        unknown_instance = sorted(set(raw) - _INSTANCE_KEYS)
+        if unknown_instance:
+            raise ContractValidationError(f"unknown t3 instance keys: {unknown_instance}")
+        raw_billing = raw.get("billing_mode", "subscription")
+        if type(raw_billing) is not str:
+            raise ContractValidationError("t3 instance billing_mode must be 'subscription' or 'api'")
         descriptors.append(
             T3InstanceDescriptor(
                 instance_id=str(raw.get("instance_id", "")),
@@ -542,7 +601,10 @@ def parse_t3_config(data: Mapping[str, Any]) -> T3EngineConfig:
                 approval_support=tuple(raw.get("approval_support", (RESTRICTED_RUNTIME_MODE,))),
                 enabled=bool(raw.get("enabled", True)),
                 options=tuple(dict(item) for item in raw.get("options", ())),
-                billing_mode=str(raw.get("billing_mode", "subscription")),
+                discover_models=raw.get("discover_models", False),
+                billing_mode=raw_billing,
+                estimated_usd=raw.get("estimated_usd"),
+                allow_estimated_spend=raw.get("allow_estimated_spend", False),
             )
         )
     if "token" in table:
@@ -680,7 +742,7 @@ def eligible_instances(
             for item in descriptors
             if item.enabled
             and (item.supports_restricted_mode or not require_restricted_mode)
-            and (model is None or model in item.models)
+            and (model is None or item.accepts_model(model))
             and item.provider_family not in excluded
         ),
         key=lambda item: item.instance_id,

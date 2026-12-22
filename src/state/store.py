@@ -1042,6 +1042,21 @@ class StateStore:
         ).fetchone()
         return _json_from_db(row["details_json"]) if row is not None else None
 
+    def metered_attempts(self, task_id: str) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """SELECT r.invocation_id,r.bound_usd AS estimated_usd,
+                          json_extract(e.details_json,'$.usd') AS reported_usd
+                   FROM budget_reservations r
+                   LEFT JOIN events e ON e.task_id=r.task_id AND e.event_type='cost_recorded'
+                       AND json_extract(e.details_json,'$.dedup_key')=r.invocation_id
+                   WHERE r.task_id=? ORDER BY r.reserved_at""", (task_id,),
+            )
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
     def budget_window(
         self, task_id: str, *, midnight: str, decide: Callable[[dict[str, Any]], T],
         reservation: tuple[str, float] | None = None,

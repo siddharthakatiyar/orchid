@@ -84,8 +84,8 @@ def test_ranked_policy_allows_only_the_review_switch_in_worker_settings(tmp_path
     settings = WorkerSettings(engine, tmp_path)
 
     async def discover():
-        return [dict(instance=i.instance_id, model=m, family=i.provider_family)
-                for i in engine.config.instances for m in i.models]
+        return [dict(instance=i.instance_id, model=m, family=i.provider_family, controls=[])
+                for i in engine.config.instances for m in i.models], []
 
     monkeypatch.setattr(settings, "discover", discover)
     initial = settings.document()["settings"]

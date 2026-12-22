@@ -557,6 +557,8 @@ def task_document(ctx: Context, task_id: str, *, history: bool = False) -> dict[
         remaining = remaining_seconds(task, datetime.now(UTC))
         document["budget_status"] = {"usd": budget.get("usd"), "remaining_seconds": remaining,
                                      "stop_reason": task["state_reason"] if str(task["state_reason"]).startswith("budget_exhausted") else None}
+    if attempts := ctx.store.metered_attempts(task_id):
+        document.setdefault("budget_status", {"usd": None, "remaining_seconds": None, "stop_reason": None})["metered_attempts"] = attempts
     if incidents := ctx.store.drive_incidents(task_id):
         document["drive_incident"] = _incident(incidents[0])
     if "correlation_id" in submission:
@@ -1120,10 +1122,14 @@ def preflight(ctx: Context, document: Any, *, loop: Any = None) -> dict[str, Any
             options = loop.options_for(ctx, project_id)
             gateway = options.get("gateway")
             if gateway is not None:
-                modes = {gateway.billing_mode(options.get(k)) for k in ("implementation_provider", "review_provider")}
+                routes = [(options.get(k), gateway.billing_mode(options.get(k)))
+                          for k in ("implementation_provider", "review_provider")]
+                modes = {mode for _, mode in routes}
                 billing = next(iter(modes)) if len(modes) == 1 else "mixed"
-                if not modes <= {"subscription", "offline"}:
-                    blockers.append("Only verified unmetered routes can start without a provider-enforced paid-call bound.")
+                if any(mode not in {"subscription", "offline"} and not (
+                        mode == "api" and gateway.approved_estimate(name, ctx.store, project_id))
+                       for name, mode in routes):
+                    blockers.append("Choose a verified unmetered route or approve estimated T3 spend in host and project policy.")
             elif options.get("configured_execution") is not None:
                 billing = "selected at dispatch"
             else:

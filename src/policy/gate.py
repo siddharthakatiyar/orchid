@@ -7,6 +7,7 @@ have: no policy means "defer", and the existing per-call mechanism applies untou
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -77,16 +78,32 @@ def allows_escalation(store: StateStore, project_id: str) -> bool:
     return record is not None and "escalation" not in record.policy.human_grant_required
 
 
+def _approved_estimate(target: Any, billing_mode: str) -> float | None:
+    if billing_mode != "api":
+        return None
+    if getattr(target, "allow_estimated_spend", False) is not True:
+        return None
+    raw = getattr(target, "estimated_usd", None)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        value = float(raw)
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
 def provider_call_request(target: Any, *, escalation: bool = False) -> ActionRequest:
     """The facts of a routed provider call that a policy speaks about."""
 
-    billing = getattr(target.billing_mode, "value", target.billing_mode)
+    billing = str(getattr(target.billing_mode, "value", target.billing_mode))
     return ActionRequest(
         kind="provider_call",
         engine=target.engine_alias,
         provider=target.provider_alias,
-        billing_mode=str(billing),
+        billing_mode=billing,
         runtime_seconds=float(target.timeout_seconds),
+        estimated_usd=_approved_estimate(target, billing),
         escalation=escalation,
     )
 

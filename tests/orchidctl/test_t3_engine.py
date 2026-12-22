@@ -446,8 +446,8 @@ def test_worker_settings_are_live_persistent_and_validate_choices(tmp_path, monk
     settings = WorkerSettings(base, tmp_path)
 
     async def discover():
-        return [dict(instance=i.instance_id, model=m, family=i.provider_family)
-                for i in base.config.instances for m in i.models]
+        return [dict(instance=i.instance_id, model=m, family=i.provider_family, controls=[])
+                for i in base.config.instances for m in i.models], []
 
     monkeypatch.setattr(settings, "discover", discover)
     previous = settings.document()["settings"]
@@ -474,11 +474,11 @@ def test_review_switch_survives_restart_and_preserves_unavailable_reviewers(tmp_
     assert legacy.pop("review_enabled") is True
     (tmp_path / "worker-settings.json").write_text(json.dumps(legacy))
     settings = WorkerSettings(base, tmp_path)
-    choices = [dict(instance=i.instance_id, model=m, family=i.provider_family)
+    choices = [dict(instance=i.instance_id, model=m, family=i.provider_family, controls=[])
                for i in base.config.instances for m in i.models]
 
     async def discover():
-        return [c for c in choices if c["instance"] != base.review.instance_id]
+        return [c for c in choices if c["instance"] != base.review.instance_id], []
 
     monkeypatch.setattr(settings, "discover", discover)
     before = settings.document()["settings"]
@@ -501,7 +501,7 @@ def test_review_switch_survives_restart_and_preserves_unavailable_reviewers(tmp_
     assert not settings.review_enabled()
 
     async def restored_choices():
-        return choices
+        return choices, []
 
     monkeypatch.setattr(settings, "discover", restored_choices)
     assert settings.document({"previous": off, "settings": before})["settings"] == before

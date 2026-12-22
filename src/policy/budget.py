@@ -1,7 +1,6 @@
 """Orchid admission uses the actual billing route, durable time and reserved plus reported spend.
 
-Only a provider-enforced upper bound may be reserved. Advisory estimates can stop a route early
-but can never authorize a metered launch. Subscription and deterministic offline routes are explicit.
+Explicitly approved T3 estimates can be reserved. Ordinary forecasts never authorize spending. Subscription and deterministic offline routes are explicit.
 """
 
 from __future__ import annotations
@@ -96,10 +95,12 @@ class BudgetGuard:
         return self._decide(task, role, billing_mode, None)
 
     def reserve(self, task: Mapping[str, Any], role: str, invocation: str, *, billing_mode: str,
-                bound_usd: float | None = None) -> BudgetVerdict | None:
-        """Reserve a guaranteed upper bound under a single SQLite write lock. Never reuse an invocation ID."""
+                bound_usd: float | None = None, approved_estimate: float | None = None) -> BudgetVerdict | None:
+        """Reserve a provider bound or approved estimate under a single SQLite write lock. Never reuse an invocation ID."""
         if billing_mode in ("subscription", "offline"):
             return self.check(task, role, billing_mode=billing_mode)
+        if bound_usd is None and approved_estimate is not None:
+            bound_usd = approved_estimate
         if billing_mode != "api" or not invocation or not _amount(bound_usd) or not bound_usd:
             return BudgetVerdict("call", message="no verified unmetered route or provider-enforced paid-call bound")
         return self._decide(task, role, billing_mode, (invocation, bound_usd))
@@ -125,7 +126,7 @@ class BudgetGuard:
                 if spent > 0 and spent >= limit or estimate is not None and spent + estimate > limit:
                     return BudgetVerdict(scope, limit, spent, estimate)
                 if reservation and spent + reservation[1] > limit:
-                    return BudgetVerdict(scope, limit, spent, message=f"the paid-call bound exceeds the remaining {scope} allowance")
+                    return BudgetVerdict(scope, limit, spent, message=f"the paid-call reservation exceeds the remaining {scope} allowance")
             if reservation:
                 if task_cap is None or (window["plan_id"] and window["plan_cap"] is None):
                     return BudgetVerdict("call", message="paid work needs a task allowance and a shared ceiling for plan children")

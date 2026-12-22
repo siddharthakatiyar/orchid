@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import tempfile
 import threading
 from dataclasses import replace
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from providers.t3_client import T3Client
 from providers.t3_config import T3RoleBinding
+from providers.t3_options import model_options, parse_options, valid_options
 from providers.t3_protocol import METHOD_GET_CONFIG
 from .t3_engine import T3Engine
 
@@ -41,7 +43,8 @@ class WorkerSettings:
     @staticmethod
     def selection(engine, review_enabled=True):
         def pair(binding):
-            return {"instance": binding.instance_id, "model": binding.model}
+            return {"instance": binding.instance_id, "model": binding.model,
+                    **({"options": dict(binding.options)} if binding.options else {})}
         return {
             "implementation": pair(engine.implementation),
             "reviewers": [pair(item) for item in engine.review_chain],
@@ -54,18 +57,49 @@ class WorkerSettings:
     async def discover(self):
         async with T3Client(self.base.config.url, self.base._token) as client:
             config = await client.call(METHOD_GET_CONFIG, {})
-        choices = []
+        choices = {}
+        providers = {}
+        advertised = {}
         for provider in config["providers"]:
-            instance = self.base.config.descriptor(provider.get("instanceId"))
-            if not (instance and instance.enabled and instance.supports_restricted_mode
-                    and provider.get("enabled") and provider.get("status") == "ready"):
+            if not isinstance(provider, dict):
                 continue
-            for item in provider.get("models", []):
-                slug = item.get("slug")
-                if slug in instance.models:
-                    choices.append({"instance": instance.instance_id, "model": slug,
-                                    "family": instance.provider_family})
-        return choices
+            key = provider.get("instanceId")
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", key):
+                continue
+            instance = self.base.config.descriptor(key)
+            if instance is None:
+                advertised[key] = sorted({
+                    m["slug"] for m in provider.get("models") or [] if isinstance(m, dict)
+                    and isinstance(m.get("slug"), str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", m["slug"])
+                })
+            if provider.get("enabled") is not True:
+                reason = "Disabled in T3"
+            elif provider.get("status") != "ready":
+                reason = "Not ready in T3"
+            elif not instance:
+                reason = "Not configured on this Orchid host"
+            elif not instance.enabled:
+                reason = "Disabled on this Orchid host"
+            elif not instance.supports_restricted_mode:
+                reason = "Restricted execution unavailable"
+            else:
+                reason = "No permitted models available"
+                for item in provider.get("models") or []:
+                    if not isinstance(item, dict) or not isinstance(item.get("slug"), str) or not instance.accepts_model(item["slug"]):
+                        continue
+                    slug = item["slug"]
+                    reason = ""
+                    choices[key, slug] = {
+                        "instance": key, "model": slug, "family": instance.provider_family,
+                        **({"estimated_usd": instance.estimated_usd} if instance.billing_mode == "api" else {}),
+                        "billing": instance.billing_mode, "controls": model_options(item, instance.options),
+                    }
+            providers[key] = reason
+        for declared in self.base.config.instances:
+            providers.setdefault(declared.instance_id, "Not reported by T3")
+        unavailable = [{"instance": k, "reason": v, **({"models": advertised[k]} if advertised.get(k) else {})}
+                       for k, v in providers.items() if v]
+        return list(choices.values()), unavailable
 
     def build(self, values):
         if not isinstance(values, dict) or values.keys() != self.selection(self.base).keys():
@@ -82,10 +116,10 @@ class WorkerSettings:
             raise ValueError("Invalid timeout or settlement switch")
 
         def binding(role, item):
-            if (not isinstance(item, dict) or set(item) != {"instance", "model"}
-                    or not all(isinstance(v, str) for v in item.values())):
+            if (not isinstance(item, dict) or set(item) - {"options"} != {"instance", "model"}
+                    or not all(isinstance(item[k], str) for k in ("instance", "model"))):
                 raise ValueError("Invalid model selection")
-            return T3RoleBinding(role, item["instance"], item["model"])
+            return T3RoleBinding(role, item["instance"], item["model"], parse_options(item.get("options", {})))
 
         roles = [binding("implementation", values["implementation"])]
         if self.base.plan:
@@ -105,7 +139,7 @@ class WorkerSettings:
     def document(self, change=None):
         async def fetch():
             return await asyncio.wait_for(self.discover(), 6)
-        choices = asyncio.run(fetch())
+        choices, unavailable = asyncio.run(fetch())
         with self.lock:
             if change is not None:
                 if not isinstance(change, dict) or set(change) != {"previous", "settings"}:
@@ -114,11 +148,12 @@ class WorkerSettings:
                     raise ValueError("Stale settings")
                 candidate = self.build(change["settings"])
                 enabled = change["settings"]["review_enabled"]
-                available = {(c["instance"], c["model"]) for c in choices}
+                available = {(c["instance"], c["model"]): c["controls"] for c in choices}
                 for role, _ in candidate.preflight():
-                    if role.role == "review" and not enabled:
+                    if role.role == "review" and not enabled and role in self.current.review_chain:
                         continue
-                    if (role.instance_id, role.model) not in available:
+                    controls = available.get((role.instance_id, role.model))
+                    if controls is None or not valid_options(role.options, controls):
                         raise ValueError("Model unavailable")
                 with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent, delete=False) as f:
                     json.dump(self.selection(candidate, enabled), f)
@@ -129,5 +164,5 @@ class WorkerSettings:
                 self._review_enabled = enabled
             return {"kind": "worker_settings", "settings": self.selection(self.current, self._review_enabled),
                     "defaults": self.selection(self.base), "choices": choices,
-                    "ranked": bool(self.base.implementation_candidates),
+                    "unavailable": unavailable, "ranked": bool(self.base.implementation_candidates),
                     "last_resort": self.current.last_resort is not None}
