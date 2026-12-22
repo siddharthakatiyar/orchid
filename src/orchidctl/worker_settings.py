@@ -67,11 +67,10 @@ class WorkerSettings:
             if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", key):
                 continue
             instance = self.base.config.descriptor(key)
-            if instance is None:
-                advertised[key] = sorted({
-                    m["slug"] for m in provider.get("models") or [] if isinstance(m, dict)
-                    and isinstance(m.get("slug"), str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", m["slug"])
-                })
+            advertised[key] = sorted({
+                m["slug"] for m in provider.get("models") or [] if isinstance(m, dict)
+                and isinstance(m.get("slug"), str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", m["slug"])
+            })
             if provider.get("enabled") is not True:
                 reason = "Disabled in T3"
             elif provider.get("status") != "ready":
@@ -94,6 +93,10 @@ class WorkerSettings:
                         **({"estimated_usd": instance.estimated_usd} if instance.billing_mode == "api" else {}),
                         "billing": instance.billing_mode, "controls": model_options(item, instance.options),
                     }
+            if not reason:
+                advertised[key] = [slug for slug in advertised[key] if (key, slug) not in choices]
+                if advertised[key]:
+                    reason = "Outside this host’s model allowlist"
             providers[key] = reason
         for declared in self.base.config.instances:
             providers.setdefault(declared.instance_id, "Not reported by T3")

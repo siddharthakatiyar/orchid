@@ -51,7 +51,8 @@ def test_safe_provider_options_round_trip_and_real_launch(tmp_path):
         settings = make_settings(server, tmp_path)
         doc = settings.document()
         assert TOKEN not in json.dumps(doc)
-        assert {p["instance"] for p in doc["unavailable"]} == {"extra", "offline"}
+        assert {p["instance"] for p in doc["unavailable"] if "allowlist" not in p["reason"]} == {"extra", "offline"}
+        assert all(p["models"] == ["new-model"] for p in doc["unavailable"] if "allowlist" in p["reason"])
         assert next(p for p in doc["unavailable"] if p["instance"] == "extra")["models"] == ["gemini-4-neon"]
         assert [m["instance"] for m in doc["choices"] if m["model"] == "new-model"] == ["claudeAgent"]
         assert [o["id"] for o in doc["choices"][0]["controls"]] == ["thought_level", "fast"]

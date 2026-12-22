@@ -546,7 +546,8 @@ def test_worker_settings_auth_and_safe_discovery(env, monkeypatch):
         assert client.post(path, {}, token=None)[0] == 401
         status, doc = client.get(path)
         assert status == 200 and doc["kind"] == "worker_settings"
-        assert len(doc["choices"]) == 3 and TOKEN not in json.dumps(doc) and "unknown" not in json.dumps(doc)
+        assert len(doc["choices"]) == 3 and TOKEN not in json.dumps(doc) and "unknown" not in json.dumps(doc["choices"])
+        assert [item["models"] for item in doc["unavailable"]] == [["unknown"]] * 3
         previous = doc["settings"]
         change = {"previous": previous, "settings": dict(previous, settle=False)}
         assert client.post(path, change)[0] == 200
