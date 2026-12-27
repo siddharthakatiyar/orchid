@@ -621,9 +621,10 @@ allow_estimated_spend = true
 estimated_usd = 0.50
 ```
 
-The project policy must allow T3 and the exact provider, establish a positive per-task budget and
-omit `paid_api_spend` from `human_grant_required`. Preserve the remaining grant requirements.
-A plan child needs a shared plan budget. Planning itself remains unmetered only.
+The project policy must allow T3 and the exact provider and omit `paid_api_spend` from `human_grant_required`. Preserve the remaining grant requirements.
+For explicitly approved T3 workers, zero or omitted project caps mean unlimited. Use positive
+`budget.max_usd_per_task` and `budget.max_usd_per_day` independently to limit admission.
+An explicit zero on a submission still prevents paid work. A plan child needs a shared plan budget. Planning itself remains unmetered only.
 
 **Actual spending can exceed the estimate and the budget.** Admission reserves the estimate before
 each attempt, including retries and fallback. A reported cost replaces the reservation even if higher.

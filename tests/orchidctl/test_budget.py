@@ -420,3 +420,13 @@ def test_task_budget_discloses_unsettled_and_over_estimate_attempts(rig: Rig):
     assert_valid(doc, "task")
     assert doc["budget_status"]["metered_attempts"][0]["reported_usd"] == 1.2
     assert guard.reserve(state(rig.ctx), "review", "next", billing_mode="api", approved_estimate=0.1).scope == "task"
+
+
+@pytest.mark.parametrize("limit, scope", [(0, "task"), (None, "day")])
+def test_t3_estimated_spend_respects_independent_limits(rig: Rig, limit, scope):
+    submit(rig, usd=limit)
+    guard = BudgetGuard(rig.ctx.store, Budget(max_usd_per_day=1))
+    task = state(rig.ctx)
+    if limit is None:
+        assert guard.reserve(task, "implement", "first", billing_mode="api", approved_estimate=0.6) is None
+    assert guard.reserve(task, "implement", "next", billing_mode="api", approved_estimate=0.5).scope == scope

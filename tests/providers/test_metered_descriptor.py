@@ -244,10 +244,8 @@ def test_provider_call_request_and_standing_policy_enforce_metered_rules(tmp_pat
     assert denied_grant.decision.reasons == ("paid_api_spend_needs_grant",)
 
     PolicyStore(store).set("acme", policy_doc(budget={}), actor="owner", reason="no budget")
-    denied_unestablished = gate.authorize(store, "acme", api_call, per_call_grant=False)
-    assert denied_unestablished.source == gate.BLOCKED
-    assert denied_unestablished.decision is not None
-    assert denied_unestablished.decision.reasons == ("budget_not_established",)
+    unlimited = gate.authorize(store, "acme", api_call, per_call_grant=False)
+    assert unlimited.source == gate.STANDING_POLICY
 
     PolicyStore(store).set(
         "acme",
